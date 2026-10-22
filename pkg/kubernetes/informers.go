@@ -299,6 +299,13 @@ func (im *InformerManager) InitVolumeAttachmentInformer() {
 	im.volumeAttachmentSynced = im.volumeAttachmentInformer.HasSynced
 }
 
+// GetVolumeAttachmentInformer returns the shared informer for registering indexes
+// before Listen, and for looking up attachments without an API-wide list.
+func (im *InformerManager) GetVolumeAttachmentInformer() cache.SharedIndexInformer {
+	im.InitVolumeAttachmentInformer()
+	return im.volumeAttachmentInformer
+}
+
 // AddVolumeAttachmentListener hooks up add, update, delete callbacks.
 func (im *InformerManager) AddVolumeAttachmentListener(ctx context.Context, add func(obj interface{}),
 	update func(oldObj, newObj interface{}), remove func(obj interface{})) error {

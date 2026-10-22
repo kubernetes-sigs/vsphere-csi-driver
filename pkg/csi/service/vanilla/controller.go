@@ -1856,6 +1856,10 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 					"failed to find VirtualMachine for node:%q. Error: %v", req.NodeId, err)
 			}
 			log.Debugf("Found VirtualMachine for node:%q.", req.NodeId)
+			vc, err := getVCenterManagerForVCenter(ctx, c).GetVirtualCenter(ctx, nodevm.VirtualCenterHost)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, err
+			}
 			// faultType is returned from manager.AttachVolume.
 			diskUUID, faultType, err := common.AttachVolumeUtil(ctx, volumeManager, nodevm, req.VolumeId,
 				false)
@@ -1863,8 +1867,18 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to attach disk: %+q with node: %q err %+v", req.VolumeId, req.NodeId, err)
 			}
+			// AttachVolume has established the vCenter connection. Persist its
+			// identity with the VM reference using the existing publish response,
+			// without another vCenter lookup or a separate Kubernetes write.
+			identity, err := common.AttachmentVMIdentity(vc, nodevm)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, err
+			}
 			publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
 			publishInfo[common.AttributeFirstClassDiskUUID] = common.FormatDiskUUID(diskUUID)
+			for key, value := range identity {
+				publishInfo[key] = value
+			}
 		}
 		log.Infof("ControllerPublishVolume successful with publish context: %v", publishInfo)
 		return &csi.ControllerPublishVolumeResponse{
@@ -1916,7 +1930,8 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				logger.RedactCSIRequest(req), err)
 		}
 
-		_, volumeManager, err := getVCenterAndVolumeManagerForVolumeID(ctx, c, req.VolumeId, volumeInfoService)
+		originalVolumeID := req.VolumeId
+		vcHost, volumeManager, err := getVCenterAndVolumeManagerForVolumeID(ctx, c, req.VolumeId, volumeInfoService)
 		if err != nil {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to get volume manager for volume Id: %q. Error: %v", req.VolumeId, err)
@@ -1958,23 +1973,14 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		}
 		// Block Volume.
 		volumeType = prometheus.PrometheusBlockVolumeType
-		var nodevm *cnsvsphere.VirtualMachine
-		// if node is not yet updated to run the release of the driver publishing Node VM UUID as Node ID
-		// look up Node by name
-		nodevm, err = c.nodeMgr.GetNodeVMByNameOrUUID(ctx, req.NodeId)
-		if err == node.ErrNodeNotFound {
-			log.Infof("Performing node VM lookup using node VM UUID: %q", req.NodeId)
-			nodevm, err = c.nodeMgr.GetNodeVMByUuid(ctx, req.NodeId)
-		}
+		nodevm, err := c.getVMForUnpublish(ctx, originalVolumeID, req.NodeId, vcHost)
 		if err != nil {
-			if err == cnsvsphere.ErrVMNotFound {
-				log.Infof("Virtual Machine for Node ID: %v is not present in the VC Inventory. "+
-					"Marking ControllerUnpublishVolume for Volume: %q as successful.", req.NodeId, req.VolumeId)
-				return &csi.ControllerUnpublishVolumeResponse{}, "", nil
-			} else {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to find VirtualMachine for node:%q. Error: %v", req.NodeId, err)
-			}
+			return nil, csifault.CSIInternalFault, err
+		}
+		if nodevm == nil {
+			log.Infow("Saved VM reference no longer exists in its vCenter; completing unpublish",
+				"nodeID", req.NodeId, "volumeID", req.VolumeId)
+			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 		}
 		faultType, err = common.DetachVolumeUtil(ctx, volumeManager, nodevm, req.VolumeId)
 		if err != nil {

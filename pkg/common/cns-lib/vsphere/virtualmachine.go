@@ -149,40 +149,43 @@ func GetUUIDFromVMReference(ctx context.Context, vc *VirtualCenter, vmRef types.
 // In this case, this function searches for virtual machines whose BIOS UUID
 // matches the given uuid.
 func GetVirtualMachineByUUID(ctx context.Context, uuid string, instanceUUID bool) (*VirtualMachine, error) {
-	log := logger.GetLogger(ctx)
-	log.Infof("Initiating asynchronous datacenter listing with uuid %s", uuid)
-	var nodeVM *VirtualMachine
+	log := logger.GetLogger(ctx).With("vmUUID", uuid, "instanceUUID", instanceUUID)
+	log.Info("Looking up VM across datacenters")
+	var lookupErrors []error
 
 	for _, vc := range GetVirtualCenterManager(ctx).GetAllVirtualCenters() {
+		vcLog := log.With("vCenter", vc.Config.Host)
 		dcs, err := vc.GetDatacenters(ctx)
 		if err != nil {
-			return nil, logger.LogNewErrorf(log, "failed to fetch datacenters for vc %v with err: %v", vc.Config.Host, err)
+			vcLog.Errorw("Failed to fetch datacenters", "error", err)
+			return nil, errors.Join(errors.New("failed to fetch datacenters"), err)
 		}
 
 		for _, dc := range dcs {
+			dcLog := vcLog.With("datacenter", dc.Reference())
 			if vm, err := dc.GetVirtualMachineByUUID(ctx, uuid, instanceUUID); err != nil {
 				if errors.Is(err, ErrVMNotFound) {
 					// Didn't find VM on this DC, so, continue searching on other DCs.
-					log.Warnf("Couldn't find VM given uuid %s on DC %v with err: %v, continuing search", uuid, dc, err)
+					dcLog.Warnw("VM not found in datacenter; continuing search", "error", err)
 					continue
 				}
-				// Some serious error occurred, so stop the async function.
-				log.Errorf("Failed finding VM given uuid %s on DC %v with err: %v", uuid, dc, err)
+				// Keep searching, but do not turn a failed lookup into a
+				// definitive absence if none of the other datacenters finds it.
+				dcLog.Errorw("Failed to find VM in datacenter", "error", err)
+				lookupErrors = append(lookupErrors, err)
 			} else {
-				// Virtual machine was found, so stop the async function.
-				log.Infof("Found VM %v given uuid %s on DC %v", vm, uuid, dc)
-				nodeVM = vm
-				break
+				// A positive match does not require querying other vCenters.
+				dcLog.Infow("Found VM", "vmMoRef", vm.Reference())
+				return vm, nil
 			}
 		}
 	}
 
-	if nodeVM != nil {
-		log.Infof("Returning VM %v for UUID %s", nodeVM, uuid)
-		return nodeVM, nil
+	if len(lookupErrors) != 0 {
+		return nil, errors.Join(lookupErrors...)
 	}
 
-	log.Errorf("Returning VM not found err for UUID %s", uuid)
+	log.Error("VM not found in any datacenter")
 	return nil, ErrVMNotFound
 }
 

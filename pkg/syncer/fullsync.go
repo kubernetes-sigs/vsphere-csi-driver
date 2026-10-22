@@ -252,6 +252,10 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 		return err
 	}
 
+	// Older attachments lack the VM reference needed to verify deletion during
+	// detach. Backfill while the VM is accessible; failures retry next full sync.
+	backfillAttachmentVMIdentities(ctx, metadataSyncer, vcenter, k8sPVs)
+
 	// Ensure a ClusterStoragePolicyInfo CR exists for every storage policy on the VC, even if no
 	// StorageClass/VolumeAttributesClass references it yet. Reuses the VC instance fetched above.
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {

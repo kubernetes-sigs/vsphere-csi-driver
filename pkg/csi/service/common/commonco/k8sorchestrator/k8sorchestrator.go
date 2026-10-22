@@ -482,6 +482,14 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 		}
 	}
 
+	if controllerClusterFlavor == cnstypes.CnsClusterFlavorVanilla && serviceMode != "node" &&
+		operationMode != operationModeWebHookServer {
+		if err := k8sOrchestratorInstance.informerManager.GetVolumeAttachmentInformer().AddIndexers(
+			cache.Indexers{attachmentNodeIndex: attachmentNodeIndexFunc}); err != nil {
+			log.Errorw("Failed to index volume attachments", "error", err)
+			return nil, errors.Join(errors.New("failed to index volume attachments"), err)
+		}
+	}
 	k8sOrchestratorInstance.informerManager.Listen()
 	atomic.StoreUint32(&k8sOrchestratorInstanceInitialized, 1)
 	log.Info("k8sOrchestratorInstance initialized")
@@ -2240,6 +2248,9 @@ func (c *K8sOrchestrator) GetFakeAttachedVolumes(ctx context.Context, volumeIDs 
 // GetVolumeAttachment returns the VA object by using the given volumeId & nodeName
 func (c *K8sOrchestrator) GetVolumeAttachment(ctx context.Context, volumeId string, nodeName string) (
 	*storagev1.VolumeAttachment, error) {
+	if c.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
+		return c.getVolumeAttachmentByNodeID(ctx, volumeId, nodeName)
+	}
 	log := logger.GetLogger(ctx)
 	sha256Res := sha256.Sum256([]byte(fmt.Sprintf("%s%s%s", volumeId, common.VSphereCSIDriverName, nodeName)))
 	sha256VaName := fmt.Sprintf("csi-%x", sha256Res)
