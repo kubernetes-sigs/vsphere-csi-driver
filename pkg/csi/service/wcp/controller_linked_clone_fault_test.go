@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -30,7 +31,12 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -44,6 +50,10 @@ const (
 	notSupportedFaultType = "vim25:NotSupported"
 	lcCryptoReason        = "Crypto ops are not supported when creating Linked Clone FCD."
 	fullCloneVolumeID     = "full-clone-volume"
+
+	// The PVC that the requests of newLinkedCloneRequestBuilder are for.
+	linkedClonePVCName      = "linked-clone-pvc"
+	linkedClonePVCNamespace = "default"
 )
 
 // createOutcome is what one CreateVolume call returns.
@@ -54,10 +64,12 @@ type createOutcome struct {
 }
 
 // createCall records one CreateVolume call: whether the create spec carried a VolumeId, as it does with CSI
-// transaction support, and whether it asked for a linked clone of the snapshot.
+// transaction support, whether it asked for a linked clone of the snapshot, and whether the PVC already had the
+// record of the fallback to a full clone when it was made.
 type createCall struct {
-	carriedVolumeID bool
-	linkedClone     bool
+	carriedVolumeID  bool
+	linkedClone      bool
+	fallbackRecorded bool
 }
 
 // scriptedCreateVolumeManager returns scripted outcomes from CreateVolume, one for each call; the last outcome repeats.
@@ -66,6 +78,8 @@ type scriptedCreateVolumeManager struct {
 	cnsvolume.Manager
 	outcomes []createOutcome
 	calls    []createCall
+	// fallbackRecorded reports whether the PVC has the record of the fallback to a full clone, if it is set.
+	fallbackRecorded func() bool
 }
 
 func (m *scriptedCreateVolumeManager) CreateVolume(_ context.Context, spec *cnstypes.CnsVolumeCreateSpec,
@@ -73,6 +87,9 @@ func (m *scriptedCreateVolumeManager) CreateVolume(_ context.Context, spec *cnst
 	call := createCall{carriedVolumeID: spec.VolumeId != nil}
 	if source, ok := spec.VolumeSource.(*cnstypes.CnsSnapshotVolumeSource); ok {
 		call.linkedClone = source.LinkedClone
+	}
+	if m.fallbackRecorded != nil {
+		call.fallbackRecorded = m.fallbackRecorded()
 	}
 	i := min(len(m.calls), len(m.outcomes)-1)
 	m.calls = append(m.calls, call)
@@ -90,6 +107,46 @@ func (s *recordingVolumeInfoService) CreateVolumeInfoWithPolicyInfo(_ context.Co
 	_ *resource.Quantity, isLinkedClone bool) error {
 	s.linkedClone = append(s.linkedClone, isLinkedClone)
 	return nil
+}
+
+// useLinkedClonePVC makes the controller use a new fake Kubernetes client, until the test ends, that has the linked
+// clone PVC that the requests of newLinkedCloneRequestBuilder are for, and returns it. annotations are the annotations
+// that the PVC has before the request. Each test has its own client, as the controller is shared between tests, and
+// as the fallback leaves a record on the PVC. objects are added to the client.
+func useLinkedClonePVC(t *testing.T, ct *controllerTest, annotations map[string]string,
+	objects ...runtime.Object) *fake.Clientset {
+	t.Helper()
+	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name:        linkedClonePVCName,
+		Namespace:   linkedClonePVCNamespace,
+		Annotations: annotations,
+	}}
+	client := fake.NewClientset(append(objects, pvc)...)
+	original := ct.controller.k8sClient
+	ct.controller.k8sClient = client
+	t.Cleanup(func() { ct.controller.k8sClient = original })
+	return client
+}
+
+// fallbackRecordedOn returns whether the linked clone PVC has the record of the fallback to a full clone. A PVC that
+// does not exist has none.
+func fallbackRecordedOn(t *testing.T, client *fake.Clientset) bool {
+	t.Helper()
+	pvc, err := client.CoreV1().PersistentVolumeClaims(linkedClonePVCNamespace).Get(ctx, linkedClonePVCName,
+		metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pvc.Annotations[common.AnnKeyLinkedCloneFallback] == "true"
+}
+
+// failOn makes the verb on PVCs fail with err in the client.
+func failOn(client *fake.Clientset, verb string, err error) {
+	client.PrependReactor(verb, "persistentvolumeclaims",
+		func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, err })
 }
 
 // newLinkedCloneRequestBuilder returns a function that builds linked clone CreateVolumeRequests, from one snapshot of
@@ -166,8 +223,8 @@ func newLinkedCloneRequestBuilder(t *testing.T, ct *controllerTest,
 			Name:          volumeName,
 			CapacityRange: &csi.CapacityRange{RequiredBytes: 1 * common.GbInBytes},
 			Parameters: map[string]string{
-				common.AttributePvcName:             "linked-clone-pvc",
-				common.AttributePvcNamespace:        "default",
+				common.AttributePvcName:             linkedClonePVCName,
+				common.AttributePvcNamespace:        linkedClonePVCNamespace,
 				common.AttributeStorageClassName:    "linked-clone-sc",
 				common.AttributeIsLinkedCloneKey:    "true",
 				common.AttributeStoragePolicyID:     profileID,
@@ -215,20 +272,38 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 		stretchSupervisor bool
 		// notLinkedClone removes the linked clone parameter from the request.
 		notLinkedClone bool
+		// pvcAnnotations are the annotations of the PVC before the request.
+		pvcAnnotations map[string]string
 		outcomes       []createOutcome
 		wantCode       codes.Code
 		wantFaultType  string
 		wantMsg        string
 		wantCalls      []createCall
+		// wantFallbackRecorded is whether the PVC has the record of the fallback to a full clone afterwards.
+		wantFallbackRecorded bool
 		// wantLinkedCloneInfos records, for each CnsVolumeInfo created, whether it is recorded as a linked clone.
 		wantLinkedCloneInfos []bool
 	}{
 		{
-			name:                 "linked clone not supported: a full clone is created, and recorded as one",
+			name:              "linked clone not supported: a full clone is created, and recorded as one",
+			stretchSupervisor: true,
+			outcomes:          []createOutcome{typed, fullClone},
+			wantCode:          codes.OK,
+			wantCalls: []createCall{
+				{carriedVolumeID: true, linkedClone: true},
+				{carriedVolumeID: true, fallbackRecorded: true},
+			},
+			wantFallbackRecorded: true,
+			wantLinkedCloneInfos: []bool{false},
+		},
+		{
+			name:                 "the fallback was recorded by an earlier attempt: a full clone is created at once",
 			stretchSupervisor:    true,
-			outcomes:             []createOutcome{typed, fullClone},
+			pvcAnnotations:       map[string]string{common.AnnKeyLinkedCloneFallback: "true"},
+			outcomes:             []createOutcome{fullClone},
 			wantCode:             codes.OK,
-			wantCalls:            []createCall{{carriedVolumeID: true, linkedClone: true}, {carriedVolumeID: true}},
+			wantCalls:            []createCall{{carriedVolumeID: true, fallbackRecorded: true}},
+			wantFallbackRecorded: true,
 			wantLinkedCloneInfos: []bool{false},
 		},
 		{
@@ -239,8 +314,9 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 			wantCalls: []createCall{
 				{carriedVolumeID: true, linkedClone: true},
 				{linkedClone: true},
-				{carriedVolumeID: true},
+				{carriedVolumeID: true, fallbackRecorded: true},
 			},
+			wantFallbackRecorded: true,
 			wantLinkedCloneInfos: []bool{false},
 		},
 		{
@@ -250,7 +326,10 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 			wantCode:          codes.Internal,
 			wantFaultType:     "vim.fault.CnsFault",
 			wantMsg:           internalMsg,
-			wantCalls:         []createCall{{carriedVolumeID: true, linkedClone: true}, {carriedVolumeID: true}},
+			wantCalls: []createCall{
+				{carriedVolumeID: true, linkedClone: true}, {carriedVolumeID: true, fallbackRecorded: true},
+			},
+			wantFallbackRecorded: true,
 		},
 		{
 			name:          "generic NotSupported: no full clone is created",
@@ -296,6 +375,7 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 				delete(req.Parameters, common.AttributeIsLinkedCloneKey)
 			}
 			original := proto.Clone(req)
+			client := useLinkedClonePVC(t, ct, tt.pvcAnnotations)
 
 			originalStretch := isPodVMOnStretchSupervisorFSSEnabled
 			originalManager := ct.controller.manager.VolumeManager
@@ -306,7 +386,11 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 				volumeInfoService = originalVolumeInfoService
 			})
 			isPodVMOnStretchSupervisorFSSEnabled = tt.stretchSupervisor
-			scripted := &scriptedCreateVolumeManager{Manager: originalManager, outcomes: tt.outcomes}
+			scripted := &scriptedCreateVolumeManager{
+				Manager:          originalManager,
+				outcomes:         tt.outcomes,
+				fallbackRecorded: func() bool { return fallbackRecordedOn(t, client) },
+			}
 			ct.controller.manager.VolumeManager = scripted
 			infos := &recordingVolumeInfoService{}
 			volumeInfoService = infos
@@ -335,8 +419,171 @@ func TestCreateBlockVolumeLinkedCloneNotSupportedFault(t *testing.T) {
 			if !reflect.DeepEqual(infos.linkedClone, tt.wantLinkedCloneInfos) {
 				t.Errorf("CnsVolumeInfo recorded as linked clone = %v, want %v", infos.linkedClone, tt.wantLinkedCloneInfos)
 			}
+			if got := fallbackRecordedOn(t, client); got != tt.wantFallbackRecorded {
+				t.Errorf("fallback recorded on the PVC = %v, want %v", got, tt.wantFallbackRecorded)
+			}
 			if !proto.Equal(req, original) {
 				t.Errorf("the fallback changed the caller's request: %+v, want %+v", req, original)
+			}
+		})
+	}
+}
+
+// scriptCreateVolume makes the CreateVolume calls of the controller return outcomes, with the PodVMOnStretchSupervisor
+// feature on, until the test ends. It returns the records of the calls and of the CnsVolumeInfos created.
+func scriptCreateVolume(t *testing.T, ct *controllerTest, client *fake.Clientset,
+	outcomes ...createOutcome) (*scriptedCreateVolumeManager, *recordingVolumeInfoService) {
+	t.Helper()
+	originalStretch := isPodVMOnStretchSupervisorFSSEnabled
+	originalManager := ct.controller.manager.VolumeManager
+	originalVolumeInfoService := volumeInfoService
+	t.Cleanup(func() {
+		isPodVMOnStretchSupervisorFSSEnabled = originalStretch
+		ct.controller.manager.VolumeManager = originalManager
+		volumeInfoService = originalVolumeInfoService
+	})
+	isPodVMOnStretchSupervisorFSSEnabled = true
+	scripted := &scriptedCreateVolumeManager{
+		Manager:          originalManager,
+		outcomes:         outcomes,
+		fallbackRecorded: func() bool { return fallbackRecordedOn(t, client) },
+	}
+	ct.controller.manager.VolumeManager = scripted
+	infos := &recordingVolumeInfoService{}
+	volumeInfoService = infos
+	return scripted, infos
+}
+
+// TestCreateBlockVolumeLinkedCloneFallbackRetry verifies that the retry of a linked clone request, that fell back to a
+// full clone, creates a full clone again. The retry still asks for a linked clone, and the idempotency feature returns
+// the full clone that the first attempt created, so without the record of the fallback the full clone would be treated
+// as a linked clone.
+func TestCreateBlockVolumeLinkedCloneFallbackRetry(t *testing.T) {
+	ct := getControllerTest(t)
+	newRequest := newLinkedCloneRequestBuilder(t, ct, map[string]bool{common.FCDTransactionSupport: true})
+	typed := createOutcome{
+		faultType: csifault.VimFaultCnsLinkedCloneNotSupported,
+		err:       errors.New("linked clone is not supported (" + csifault.VimFaultCnsLinkedCloneNotSupported + ")"),
+	}
+	// The full clone fails, for example because the request ran out of time while the full clone was still being made.
+	fullCloneFails := createOutcome{faultType: "vim.fault.CnsFault", err: errors.New("failed to create volume")}
+	fullClone := createOutcome{info: &cnsvolume.CnsVolumeInfo{
+		VolumeID: cnstypes.CnsVolumeId{Id: fullCloneVolumeID},
+		Clusters: []vim25types.ManagedObjectReference{
+			{Type: "ClusterComputeResource", Value: clusterComputeResourceMoIds[0]},
+		},
+	}}
+	client := useLinkedClonePVC(t, ct, nil)
+	scripted, infos := scriptCreateVolume(t, ct, client, typed, fullCloneFails, fullClone)
+	req := newRequest("pvc-" + uuid.New().String())
+
+	if _, _, err := ct.controller.createBlockVolume(ctx, req, true, clusterComputeResourceMoIds); err == nil {
+		t.Fatal("expected the first attempt to fail, as its full clone fails")
+	}
+	if !fallbackRecordedOn(t, client) {
+		t.Fatal("expected the fallback to be recorded on the PVC by the first attempt")
+	}
+
+	resp, _, err := ct.controller.createBlockVolume(ctx, req, true, clusterComputeResourceMoIds)
+	if err != nil {
+		t.Fatalf("expected the retry to succeed: %v", err)
+	}
+
+	if resp.Volume.VolumeId != fullCloneVolumeID {
+		t.Errorf("expected volume %q, got %q", fullCloneVolumeID, resp.Volume.VolumeId)
+	}
+	if _, ok := resp.Volume.VolumeContext[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]; ok {
+		t.Errorf("a full clone must not carry the linked clone attribute: %v", resp.Volume.VolumeContext)
+	}
+	wantCalls := []createCall{
+		{carriedVolumeID: true, linkedClone: true},
+		{carriedVolumeID: true, fallbackRecorded: true},
+		// The retry asks for a full clone at once.
+		{carriedVolumeID: true, fallbackRecorded: true},
+	}
+	if !reflect.DeepEqual(scripted.calls, wantCalls) {
+		t.Errorf("CreateVolume calls = %+v, want %+v", scripted.calls, wantCalls)
+	}
+	if want := []bool{false}; !reflect.DeepEqual(infos.linkedClone, want) {
+		t.Errorf("CnsVolumeInfo recorded as linked clone = %v, want %v", infos.linkedClone, want)
+	}
+}
+
+// TestCreateBlockVolumeLinkedCloneFallbackRecordFailures verifies that the fallback to a full clone does not go on when
+// it cannot be recorded on the PVC, and that a request that cannot find out whether it was recorded fails.
+func TestCreateBlockVolumeLinkedCloneFallbackRecordFailures(t *testing.T) {
+	ct := getControllerTest(t)
+	newRequest := newLinkedCloneRequestBuilder(t, ct, map[string]bool{common.FCDTransactionSupport: true})
+	typed := createOutcome{
+		faultType: csifault.VimFaultCnsLinkedCloneNotSupported,
+		err:       errors.New("linked clone is not supported (" + csifault.VimFaultCnsLinkedCloneNotSupported + ")"),
+	}
+	fullClone := createOutcome{info: &cnsvolume.CnsVolumeInfo{
+		VolumeID: cnstypes.CnsVolumeId{Id: fullCloneVolumeID},
+		Clusters: []vim25types.ManagedObjectReference{
+			{Type: "ClusterComputeResource", Value: clusterComputeResourceMoIds[0]},
+		},
+	}}
+
+	tests := []struct {
+		name string
+		// prepare changes the client before the request.
+		prepare func(t *testing.T, client *fake.Clientset)
+		// wantCalls is the CreateVolume calls: the full clone is not created when the fallback is not recorded.
+		wantCalls []createCall
+		wantMsg   string
+	}{
+		{
+			name: "the fallback cannot be recorded: the full clone is not created",
+			prepare: func(t *testing.T, client *fake.Clientset) {
+				failOn(client, "patch", errors.New("patch denied"))
+			},
+			wantCalls: []createCall{{carriedVolumeID: true, linkedClone: true}},
+			wantMsg:   "the fallback to a full clone could not be recorded on PVC default/linked-clone-pvc",
+		},
+		{
+			name: "the PVC does not exist: the fallback cannot be recorded, the full clone is not created",
+			prepare: func(t *testing.T, client *fake.Clientset) {
+				err := client.CoreV1().PersistentVolumeClaims(linkedClonePVCNamespace).Delete(ctx, linkedClonePVCName,
+					metav1.DeleteOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCalls: []createCall{{carriedVolumeID: true, linkedClone: true}},
+			wantMsg:   "the fallback to a full clone could not be recorded on PVC default/linked-clone-pvc",
+		},
+		{
+			name: "the PVC cannot be read: nothing is created",
+			prepare: func(t *testing.T, client *fake.Clientset) {
+				failOn(client, "get", errors.New("get denied"))
+			},
+			wantMsg: "failed to determine if PVC default/linked-clone-pvc fell back to a full clone",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := useLinkedClonePVC(t, ct, nil)
+			scripted, infos := scriptCreateVolume(t, ct, client, typed, fullClone)
+			tt.prepare(t, client)
+
+			resp, faultType, err := ct.controller.createBlockVolume(ctx, newRequest("pvc-"+uuid.New().String()), true,
+				clusterComputeResourceMoIds)
+
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("expected code %v, got %v: %v (response %+v)", codes.Internal, status.Code(err), err, resp)
+			}
+			if st, _ := status.FromError(err); !strings.Contains(st.Message(), tt.wantMsg) {
+				t.Errorf("expected a message with %q, got %q", tt.wantMsg, st.Message())
+			}
+			if faultType != csifault.CSIInternalFault {
+				t.Errorf("expected fault type %q, got %q", csifault.CSIInternalFault, faultType)
+			}
+			if !reflect.DeepEqual(scripted.calls, tt.wantCalls) {
+				t.Errorf("CreateVolume calls = %+v, want %+v", scripted.calls, tt.wantCalls)
+			}
+			if len(infos.linkedClone) != 0 {
+				t.Errorf("expected no CnsVolumeInfo, got %v", infos.linkedClone)
 			}
 		})
 	}

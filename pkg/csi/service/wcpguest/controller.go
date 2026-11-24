@@ -795,6 +795,16 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			}
 		}
 
+		// When CNS cannot create the linked clone that the guest PVC asks for, the supervisor creates a full clone and
+		// records that on the supervisor PVC, which keeps its linked clone annotation. The volume is then not a linked
+		// clone, and its PV must not carry the linked clone attribute: it would block deleting the VolumeSnapshot that
+		// the full clone was created from, for as long as the PV exists.
+		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) {
+			log.Infof("CreateVolume: the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
+				"not adding the linked clone attribute to the volume", pvcNamespace, pvcName)
+			isLinkedCloneRequest = false
+		}
+
 		if isLinkedCloneRequest {
 			// Add a linked clone attribute to PV to be able to determine the volume is a LinkedClone even if the PVC
 			// is deleted.

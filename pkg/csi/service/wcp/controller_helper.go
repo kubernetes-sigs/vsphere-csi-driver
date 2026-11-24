@@ -18,6 +18,7 @@ package wcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -119,6 +120,47 @@ func fullCloneRequest(req *csi.CreateVolumeRequest) *csi.CreateVolumeRequest {
 		}
 	}
 	return fullClone
+}
+
+// recordLinkedCloneFallback records on the PVC that CSI creates a full clone for it instead of the linked clone it asks
+// for. The retries of CreateVolume for the PVC still carry the linked clone parameter, so without the record they
+// would treat the full clone as a linked clone. It is called before the full clone is created, so that the record is
+// there for every retry that can find the full clone.
+//
+// It adds one annotation with a merge patch, so it neither conflicts with other writers of the PVC nor touches
+// anything else on it, and it is safe to repeat.
+func (c *controller) recordLinkedCloneFallback(ctx context.Context, pvcName, pvcNamespace string) error {
+	if pvcName == "" || pvcNamespace == "" {
+		return fmt.Errorf("the PVC name %q or namespace %q is empty", pvcName, pvcNamespace)
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{common.AnnKeyLinkedCloneFallback: "true"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Patch(ctx, pvcName, types.MergePatchType,
+		patch, metav1.PatchOptions{})
+	return err
+}
+
+// isLinkedCloneFallbackRecorded returns true if recordLinkedCloneFallback was called for the PVC. It reads the PVC
+// from the API server, because a read from the informer cache can miss a record that was just written. A PVC that does
+// not exist, or that cannot be named, has no record: createBlockVolume handles a missing PVC where it needs one.
+func (c *controller) isLinkedCloneFallbackRecorded(ctx context.Context, pvcName, pvcNamespace string) (bool, error) {
+	if pvcName == "" || pvcNamespace == "" {
+		return false, nil
+	}
+	pvc, err := c.k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return common.IsLinkedCloneFallback(pvc), nil
 }
 
 // validateWCPDeleteVolumeRequest is the helper function to validate

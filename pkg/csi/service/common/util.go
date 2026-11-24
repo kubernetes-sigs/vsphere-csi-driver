@@ -723,3 +723,10 @@ var changeIDPattern = regexp.MustCompile(`^[0-9a-f]{2}(?: [0-9a-f]{2}){7}-[0-9a-
 func IsValidChangeId(changeID string) bool {
 	return changeIDPattern.MatchString(changeID)
 }
+
+// IsLinkedCloneFallback reports whether the PVC has the record that CSI creates a full clone for it, because CNS cannot
+// create the linked clone that the PVC asks for (see AnnKeyLinkedCloneFallback). Such a PVC keeps its linked clone
+// annotation, but its volume is not a linked clone.
+func IsLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
+	return pvc != nil && pvc.Annotations[AnnKeyLinkedCloneFallback] == "true"
+}

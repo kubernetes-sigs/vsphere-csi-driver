@@ -747,6 +747,23 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		}
 	}
 
+	// A retry of a linked clone request, for a PVC that fell back to a full clone, still asks for a linked clone. The
+	// full clone may already exist, and the idempotency feature then returns it for this request: treated as a
+	// linked clone, it would get the linked clone attribute and CnsVolumeInfo. So repeat the full clone request that
+	// the fallback made, which does not ask for a linked clone.
+	if isLinkedCloneRequest {
+		fellBack, err := c.isLinkedCloneFallbackRecorded(ctx, pvcName, pvcNamespace)
+		if err != nil {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+				"failed to determine if PVC %s/%s fell back to a full clone. Error: %+v", pvcNamespace, pvcName, err)
+		}
+		if fellBack {
+			log.Infof("PVC %s/%s fell back to a full clone, creating volume %q as a full clone",
+				pvcNamespace, pvcName, req.Name)
+			return c.createBlockVolume(ctx, fullCloneRequest(req), isWorkloadDomainIsolationEnabled, clusterMoIds)
+		}
+	}
+
 	// Host-local provisioning requires the supports_host_local_storage capability to be enabled
 	// on the supervisor. If the request is marked host-local but the capability is off, reject it.
 	if isHostLocalRequest && !isHostLocalStorageSupportEnabled {
@@ -1270,11 +1287,20 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			// for a linked clone cannot know beforehand whether it is supported, so create a full clone of the
 			// snapshot instead of failing the request.
 			//
+			// Record the decision on the PVC before the full clone is created: the retries of this request, which still
+			// ask for a linked clone, must create the full clone again and not treat it as a linked clone. If it cannot
+			// be recorded, fail the request: nothing was created yet, so the retry tries the linked clone again.
+			//
 			// Repeat the request without the linked clone parameter: this chooses the datastores and hosts for a full
 			// clone, and the volume is not recorded as a linked clone. That request is not a linked clone request, so
 			// it cannot fall back again. If the full clone fails too, its error is returned.
 			log.Warnf("linked clone is not supported for volume %q, creating a full clone instead. Reason: %v",
 				req.Name, err)
+			if recordErr := c.recordLinkedCloneFallback(ctx, pvcName, pvcNamespace); recordErr != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"linked clone is not supported for volume %q, and the fallback to a full clone could not be "+
+						"recorded on PVC %s/%s. Error: %+v", req.Name, pvcNamespace, pvcName, recordErr)
+			}
 			return c.createBlockVolume(ctx, fullCloneRequest(req), isWorkloadDomainIsolationEnabled, clusterMoIds)
 		}
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
