@@ -589,6 +589,11 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 	go fullSyncUpdateVolumes(ctx, updateSpecArray, metadataSyncer, &wg, volManager, vc)
 	wg.Wait()
 
+	// Run after the other updates so that a slow or failing backfill never delays them.
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsCnsVolumeAffinityEnabled {
+		fullSyncBackfillAffinity(ctx, volumesWithMetadata, k8sPVs, containerCluster, volManager, vc)
+	}
+
 	cleanupCnsMaps(k8sPVMap, vc)
 	log.Debugf("FullSync for VC %s: cnsDeletionMap at end of cycle: %v", vc, cnsDeletionMap)
 	log.Debugf("FullSync for VC %s: cnsCreationMap at end of cycle: %v", vc, cnsCreationMap)

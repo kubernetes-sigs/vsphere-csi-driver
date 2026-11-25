@@ -222,4 +222,12 @@ var (
 		Name: "vsphere_csi_cbt_sessions_rejected_total",
 		Help: "Total number of CBT sessions rejected because the concurrent session limit was reached.",
 	}, []string{"method"})
+
+	// CnsVolumeAffinityPendingGaugeVec is a gauge metric that tracks, per vCenter, the
+	// number of block volumes whose PV names zones but for which CNS returned no zones in
+	// the most recent full sync. It falls to zero once the backfill has caught up.
+	CnsVolumeAffinityPendingGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "vsphere_cns_volume_affinity_pending",
+		Help: "Number of CNS volumes whose PV names zones that CNS does not return, per vCenter.",
+	}, []string{"vc"})
 )
