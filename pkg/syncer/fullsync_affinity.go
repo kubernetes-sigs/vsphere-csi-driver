@@ -49,10 +49,18 @@ const (
 	affinityBackfillMaxConsecutiveFailures = 3
 )
 
+// affinityAttempt records what full sync last sent for a volume.
+type affinityAttempt struct {
+	at    time.Time
+	zones bool
+	host  bool
+}
+
 var (
 	// affinityBackfillAttempted records, per VC, when full sync last sent affinity for a
-	// volume. It is in memory only: a restart makes full sync look at every volume again.
-	affinityBackfillAttempted = map[commontypes.FQDN]map[string]time.Time{}
+	// volume and which parts. It is in memory only: a restart makes full sync look at every
+	// volume again.
+	affinityBackfillAttempted = map[commontypes.FQDN]map[string]affinityAttempt{}
 	affinityBackfillMu        sync.Mutex
 )
 
@@ -61,41 +69,65 @@ func cnsAffinityHasZones(vol cnstypes.CnsVolume) bool {
 	return vol.Metadata.Affinity != nil && len(vol.Metadata.Affinity.Zones) > 0
 }
 
-// getAffinityBackfillSpecs returns the metadata updates that give volumes their zones
-// when the PV names zones and CNS returns none. That is every volume registered before
-// the capability was enabled, and any volume whose first update did not reach CNS.
+// cnsAffinityHasHost reports whether CNS already returns a host for the volume.
+func cnsAffinityHasHost(vol cnstypes.CnsVolume) bool {
+	return vol.Metadata.Affinity != nil && vol.Metadata.Affinity.Host != nil
+}
+
+// getAffinityBackfillSpecs returns the metadata updates that give volumes the affinity
+// their PV names and CNS does not return. That is every volume registered before the
+// capability was enabled, and any volume whose first update did not reach CNS.
 //
-// The spec carries only the container cluster and the affinity. It leaves out the entity
-// metadata, so the other full sync updates are not repeated, and CNS keeps what it
-// holds. The specs are cut at affinityBackfillMaxPerCycle, taking volumes not yet tried
-// first, in volume ID order.
-// pending is the number of volumes that need affinity, before the cut and before
-// skipping volumes tried within affinityBackfillAttemptTTL.
+// Each spec carries only what CNS lacks: the zones when it returns none, and the host of
+// a host-local volume when it returns none, so a value CNS already holds is never sent
+// again. The host is sent only when hostMoIDs resolves the PV's node. A node that is not
+// in the map yet is left for a later cycle and never guessed. The spec carries the
+// container cluster and the affinity but no entity metadata, so the other full sync
+// updates are not repeated.
+//
+// The specs are cut at affinityBackfillMaxPerCycle, taking volumes not yet tried first,
+// in volume ID order. pending is the number of volumes that need affinity, before the cut
+// and before skipping volumes tried within affinityBackfillAttemptTTL.
 func getAffinityBackfillSpecs(ctx context.Context, cnsVolumeList []cnstypes.CnsVolume,
 	k8sPVs []*v1.PersistentVolume, containerCluster cnstypes.CnsContainerCluster,
-	vc commontypes.FQDN, now time.Time) (specs []cnstypes.CnsVolumeMetadataUpdateSpec, pending int) {
+	vc commontypes.FQDN, now time.Time, hostMoIDs map[string]string) (
+	specs []cnstypes.CnsVolumeMetadataUpdateSpec, pending int) {
 	log := logger.GetLogger(ctx)
 	flavor := cnstypes.CnsClusterFlavor(containerCluster.ClusterFlavor)
 
-	zonesByVolume := make(map[string]*cnstypes.CnsVolumeAffinity, len(k8sPVs))
+	wanted := make(map[string]*cnstypes.CnsVolumeAffinity, len(k8sPVs))
 	for _, pv := range k8sPVs {
 		if pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle == "" || pv.DeletionTimestamp != nil ||
 			shouldSkipFVSMetadataPushSupervisor(pv) {
 			continue
 		}
-		if affinity := getCnsVolumeAffinity(pv, flavor); affinity != nil {
-			zonesByVolume[pv.Spec.CSI.VolumeHandle] = affinity
+		if affinity := getCnsVolumeAffinity(pv, flavor, hostMoIDs); affinity != nil {
+			wanted[pv.Spec.CSI.VolumeHandle] = affinity
 		}
 	}
-	if len(zonesByVolume) == 0 {
+	if len(wanted) == 0 {
 		return nil, 0
 	}
 
+	// missing holds, per volume, the part of the wanted affinity that CNS lacks.
+	missing := make(map[string]*cnstypes.CnsVolumeAffinity)
 	var candidates []string
 	for _, vol := range cnsVolumeList {
-		if _, ok := zonesByVolume[vol.VolumeId.Id]; !ok || cnsAffinityHasZones(vol) {
+		want, ok := wanted[vol.VolumeId.Id]
+		if !ok {
 			continue
 		}
+		need := &cnstypes.CnsVolumeAffinity{}
+		if !cnsAffinityHasZones(vol) {
+			need.Zones = want.Zones
+		}
+		if want.Host != nil && !cnsAffinityHasHost(vol) {
+			need.Host = want.Host
+		}
+		if len(need.Zones) == 0 && need.Host == nil {
+			continue
+		}
+		missing[vol.VolumeId.Id] = need
 		candidates = append(candidates, vol.VolumeId.Id)
 	}
 	pending = len(candidates)
@@ -106,13 +138,13 @@ func getAffinityBackfillSpecs(ctx context.Context, cnsVolumeList []cnstypes.CnsV
 	// volumes that CNS keeps refusing then cannot hold back the volumes behind it: once
 	// their retry interval is over they queue after every volume not yet tried.
 	sort.Slice(candidates, func(i, j int) bool {
-		lastI, triedI := affinityBackfillAttempted[vc][candidates[i]]
-		lastJ, triedJ := affinityBackfillAttempted[vc][candidates[j]]
+		attemptI, triedI := affinityBackfillAttempted[vc][candidates[i]]
+		attemptJ, triedJ := affinityBackfillAttempted[vc][candidates[j]]
 		switch {
 		case triedI != triedJ:
 			return !triedI
-		case triedI && !lastI.Equal(lastJ):
-			return lastI.Before(lastJ)
+		case triedI && !attemptI.at.Equal(attemptJ.at):
+			return attemptI.at.Before(attemptJ.at)
 		default:
 			return candidates[i] < candidates[j]
 		}
@@ -123,8 +155,12 @@ func getAffinityBackfillSpecs(ctx context.Context, cnsVolumeList []cnstypes.CnsV
 				"%d volume(s) need affinity", vc, affinityBackfillMaxPerCycle, pending)
 			break
 		}
-		if last, tried := affinityBackfillAttempted[vc][volumeID]; tried &&
-			now.Sub(last) < affinityBackfillAttemptTTL {
+		need := missing[volumeID]
+		// Skip a volume only when everything it needs was already sent within the interval.
+		// A host that could not be resolved earlier is not held back by the zones sent then.
+		if attempt, tried := affinityBackfillAttempted[vc][volumeID]; tried &&
+			now.Sub(attempt.at) < affinityBackfillAttemptTTL &&
+			(len(need.Zones) == 0 || attempt.zones) && (need.Host == nil || attempt.host) {
 			continue
 		}
 		specs = append(specs, cnstypes.CnsVolumeMetadataUpdateSpec{
@@ -132,7 +168,7 @@ func getAffinityBackfillSpecs(ctx context.Context, cnsVolumeList []cnstypes.CnsV
 			Metadata: cnstypes.CnsVolumeMetadata{
 				ContainerCluster:      containerCluster,
 				ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
-				Affinity:              zonesByVolume[volumeID],
+				Affinity:              need,
 			},
 		})
 	}
@@ -140,13 +176,23 @@ func getAffinityBackfillSpecs(ctx context.Context, cnsVolumeList []cnstypes.CnsV
 }
 
 // markAffinityBackfillAttempted records that affinity was sent for the volume at now.
-func markAffinityBackfillAttempted(vc commontypes.FQDN, volumeID string, now time.Time) {
+// What was sent is added to what an attempt still inside the retry interval recorded.
+func markAffinityBackfillAttempted(vc commontypes.FQDN, volumeID string, now time.Time,
+	sent *cnstypes.CnsVolumeAffinity) {
 	affinityBackfillMu.Lock()
 	defer affinityBackfillMu.Unlock()
 	if affinityBackfillAttempted[vc] == nil {
-		affinityBackfillAttempted[vc] = map[string]time.Time{}
+		affinityBackfillAttempted[vc] = map[string]affinityAttempt{}
 	}
-	affinityBackfillAttempted[vc][volumeID] = now
+	attempt := affinityAttempt{at: now}
+	if prev, ok := affinityBackfillAttempted[vc][volumeID]; ok && now.Sub(prev.at) < affinityBackfillAttemptTTL {
+		attempt.zones, attempt.host = prev.zones, prev.host
+	}
+	if sent != nil {
+		attempt.zones = attempt.zones || len(sent.Zones) > 0
+		attempt.host = attempt.host || sent.Host != nil
+	}
+	affinityBackfillAttempted[vc][volumeID] = attempt
 }
 
 // pruneAffinityBackfillAttempted forgets volumes that are no longer in CNS and entries
@@ -158,8 +204,8 @@ func pruneAffinityBackfillAttempted(vc commontypes.FQDN, cnsVolumeList []cnstype
 	}
 	affinityBackfillMu.Lock()
 	defer affinityBackfillMu.Unlock()
-	for volumeID, last := range affinityBackfillAttempted[vc] {
-		if _, ok := inCns[volumeID]; !ok || now.Sub(last) >= affinityBackfillAttemptTTL {
+	for volumeID, attempt := range affinityBackfillAttempted[vc] {
+		if _, ok := inCns[volumeID]; !ok || now.Sub(attempt.at) >= affinityBackfillAttemptTTL {
 			delete(affinityBackfillAttempted[vc], volumeID)
 		}
 	}
@@ -176,7 +222,7 @@ func fullSyncApplyAffinity(ctx context.Context, specs []cnstypes.CnsVolumeMetada
 	consecutiveFailures := 0
 	for i := range specs {
 		spec := &specs[i]
-		markAffinityBackfillAttempted(vc, spec.VolumeId.Id, now)
+		markAffinityBackfillAttempted(vc, spec.VolumeId.Id, now, spec.Metadata.Affinity)
 		err := volManager.UpdateVolumeMetadata(ctx, spec)
 		switch {
 		case err == nil:
@@ -198,16 +244,16 @@ func fullSyncApplyAffinity(ctx context.Context, specs []cnstypes.CnsVolumeMetada
 	return updated, failed
 }
 
-// fullSyncBackfillAffinity gives volumes their zones from the PV node affinity when
-// CNS returns none. It runs after the cycle's other updates, so a failure or a long pass
+// fullSyncBackfillAffinity gives volumes the zones, and for host-local volumes the host,
+// that their PV names when CNS returns none. It runs after the cycle's other updates, so a failure or a long pass
 // never delays the label fixes.
 func fullSyncBackfillAffinity(ctx context.Context, cnsVolumeList []cnstypes.CnsVolume,
 	k8sPVs []*v1.PersistentVolume, containerCluster cnstypes.CnsContainerCluster,
-	volManager volumes.Manager, vc commontypes.FQDN) {
+	volManager volumes.Manager, vc commontypes.FQDN, hostMoIDs map[string]string) {
 	log := logger.GetLogger(ctx)
 	now := time.Now()
 	pruneAffinityBackfillAttempted(vc, cnsVolumeList, now)
-	specs, pending := getAffinityBackfillSpecs(ctx, cnsVolumeList, k8sPVs, containerCluster, vc, now)
+	specs, pending := getAffinityBackfillSpecs(ctx, cnsVolumeList, k8sPVs, containerCluster, vc, now, hostMoIDs)
 	prometheus.CnsVolumeAffinityPendingGaugeVec.WithLabelValues(vc.String()).Set(float64(pending))
 	if len(specs) == 0 {
 		return

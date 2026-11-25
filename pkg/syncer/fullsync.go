@@ -591,7 +591,8 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 
 	// Run after the other updates so that a slow or failing backfill never delays them.
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsCnsVolumeAffinityEnabled {
-		fullSyncBackfillAffinity(ctx, volumesWithMetadata, k8sPVs, containerCluster, volManager, vc)
+		fullSyncBackfillAffinity(ctx, volumesWithMetadata, k8sPVs, containerCluster, volManager, vc,
+			getHostMoIDsForAffinity(ctx, metadataSyncer))
 	}
 
 	cleanupCnsMaps(k8sPVMap, vc)
@@ -1582,8 +1583,10 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 					ContainerCluster:      containerCluster,
 					ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 					EntityMetadata:        volumeToK8sEntityMetadataMap[volumeKey],
+					// The host is left to the backfill pass, which resolves it from a node
+					// map snapshot taken once per cycle.
 					Affinity: getCnsVolumeAffinity(pv,
-						cnstypes.CnsClusterFlavor(containerCluster.ClusterFlavor)),
+						cnstypes.CnsClusterFlavor(containerCluster.ClusterFlavor), nil),
 				},
 			}
 			if volumeType == common.BlockVolumeType {

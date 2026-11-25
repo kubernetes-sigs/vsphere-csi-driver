@@ -44,7 +44,7 @@ func resetAffinityBackfillState(t *testing.T) {
 	t.Helper()
 	affinityBackfillMu.Lock()
 	prev := affinityBackfillAttempted
-	affinityBackfillAttempted = map[commontypes.FQDN]map[string]time.Time{}
+	affinityBackfillAttempted = map[commontypes.FQDN]map[string]affinityAttempt{}
 	affinityBackfillMu.Unlock()
 	t.Cleanup(func() {
 		affinityBackfillMu.Lock()
@@ -88,7 +88,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		resetAffinityBackfillState(t)
 		specs, pending := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-1")},
-			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-b", "zone-a")}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-b", "zone-a")}, cluster, affinityBackfillVC, now, nil)
 		require.Len(t, specs, 1)
 		assert.Equal(t, 1, pending)
 		spec := specs[0]
@@ -104,7 +104,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		resetAffinityBackfillState(t)
 		specs, pending := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-1", "zone-a")},
-			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 		assert.Zero(t, pending)
 	})
@@ -114,7 +114,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		resetAffinityBackfillState(t)
 		specs, pending := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-1")},
-			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 		assert.Zero(t, pending)
 	})
@@ -128,7 +128,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		hostOnly.Spec.CSI.VolumeHandle = "vol-2"
 		specs, _ := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-1"), cnsBackfillVolume("vol-2")},
-			[]*v1.PersistentVolume{noAffinity, hostOnly}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{noAffinity, hostOnly}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 	})
 
@@ -143,7 +143,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		deleting.DeletionTimestamp = &metav1.Time{Time: now}
 		specs, _ := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-1"), cnsBackfillVolume("vol-2"), cnsBackfillVolume("vol-3")},
-			[]*v1.PersistentVolume{fileVolume, nonCSI, deleting}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{fileVolume, nonCSI, deleting}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 	})
 
@@ -152,7 +152,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		resetAffinityBackfillState(t)
 		specs, _ := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume("other")},
-			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 	})
 
@@ -164,7 +164,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		fvs.Spec.CSI.VolumeHandle = common.FVSVolumeIDPrefix + "tenant:fv-1"
 		specs, _ := getAffinityBackfillSpecs(context.Background(),
 			[]cnstypes.CnsVolume{cnsBackfillVolume(fvs.Spec.CSI.VolumeHandle)},
-			[]*v1.PersistentVolume{fvs}, cluster, affinityBackfillVC, now)
+			[]*v1.PersistentVolume{fvs}, cluster, affinityBackfillVC, now, nil)
 		assert.Empty(t, specs)
 	})
 
@@ -180,7 +180,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 			pvs = append(pvs, zonalBackfillPV(id, "zone-a"))
 		}
 		specs, pending := getAffinityBackfillSpecs(context.Background(), cnsVolumes, pvs, cluster,
-			affinityBackfillVC, now)
+			affinityBackfillVC, now, nil)
 		require.Len(t, specs, affinityBackfillMaxPerCycle)
 		assert.Equal(t, total, pending)
 		assert.Equal(t, "vol-0000", specs[0].VolumeId.Id)
@@ -192,15 +192,15 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
 		resetAffinityBackfillState(t)
 		// vol-1 and vol-2 sort first by ID but were tried earlier and are due again.
-		markAffinityBackfillAttempted(affinityBackfillVC, "vol-2", now.Add(-affinityBackfillAttemptTTL-time.Hour))
-		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now.Add(-affinityBackfillAttemptTTL-time.Minute))
+		markAffinityBackfillAttempted(affinityBackfillVC, "vol-2", now.Add(-affinityBackfillAttemptTTL-time.Hour), nil)
+		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now.Add(-affinityBackfillAttemptTTL-time.Minute), nil)
 		var cnsVolumes []cnstypes.CnsVolume
 		var pvs []*v1.PersistentVolume
 		for _, id := range []string{"vol-1", "vol-2", "vol-3", "vol-4"} {
 			cnsVolumes = append(cnsVolumes, cnsBackfillVolume(id))
 			pvs = append(pvs, zonalBackfillPV(id, "zone-a"))
 		}
-		specs, _ := getAffinityBackfillSpecs(context.Background(), cnsVolumes, pvs, cluster, affinityBackfillVC, now)
+		specs, _ := getAffinityBackfillSpecs(context.Background(), cnsVolumes, pvs, cluster, affinityBackfillVC, now, nil)
 		var order []string
 		for _, spec := range specs {
 			order = append(order, spec.VolumeId.Id)
@@ -211,17 +211,18 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 	t.Run("leaves a volume alone until the retry interval has passed", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
 		resetAffinityBackfillState(t)
-		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now)
+		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now,
+			&cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}})
 		cnsVolumes := []cnstypes.CnsVolume{cnsBackfillVolume("vol-1")}
 		pvs := []*v1.PersistentVolume{zonalBackfillPV("vol-1", "zone-a")}
 
 		specs, pending := getAffinityBackfillSpecs(context.Background(), cnsVolumes, pvs, cluster,
-			affinityBackfillVC, now.Add(affinityBackfillAttemptTTL-time.Minute))
+			affinityBackfillVC, now.Add(affinityBackfillAttemptTTL-time.Minute), nil)
 		assert.Empty(t, specs)
 		assert.Equal(t, 1, pending, "still counted as needing affinity")
 
 		specs, _ = getAffinityBackfillSpecs(context.Background(), cnsVolumes, pvs, cluster,
-			affinityBackfillVC, now.Add(affinityBackfillAttemptTTL))
+			affinityBackfillVC, now.Add(affinityBackfillAttemptTTL), nil)
 		assert.Len(t, specs, 1)
 	})
 }
@@ -229,14 +230,14 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 func TestPruneAffinityBackfillAttempted(t *testing.T) {
 	resetAffinityBackfillState(t)
 	now := time.Now()
-	markAffinityBackfillAttempted(affinityBackfillVC, "kept", now)
-	markAffinityBackfillAttempted(affinityBackfillVC, "gone-from-cns", now)
-	markAffinityBackfillAttempted(affinityBackfillVC, "expired", now.Add(-affinityBackfillAttemptTTL))
+	markAffinityBackfillAttempted(affinityBackfillVC, "kept", now, nil)
+	markAffinityBackfillAttempted(affinityBackfillVC, "gone-from-cns", now, nil)
+	markAffinityBackfillAttempted(affinityBackfillVC, "expired", now.Add(-affinityBackfillAttemptTTL), nil)
 
 	pruneAffinityBackfillAttempted(affinityBackfillVC,
 		[]cnstypes.CnsVolume{cnsBackfillVolume("kept"), cnsBackfillVolume("expired")}, now)
 
-	assert.Equal(t, map[string]time.Time{"kept": now}, affinityBackfillAttempted[affinityBackfillVC])
+	assert.Equal(t, map[string]affinityAttempt{"kept": {at: now}}, affinityBackfillAttempted[affinityBackfillVC])
 }
 
 // failingAffinityVolumeManager returns the configured error for each UpdateVolumeMetadata call.

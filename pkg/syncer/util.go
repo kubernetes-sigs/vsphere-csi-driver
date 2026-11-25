@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -26,6 +27,7 @@ import (
 	"github.com/davecgh/go-spew/spew"
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	vimtypes "github.com/vmware/govmomi/vim25/types"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	apitypes "k8s.io/apimachinery/pkg/types"
@@ -610,13 +612,69 @@ func getZonesFromNodeAffinityRules(pv *v1.PersistentVolume) []string {
 	return slices.Compact(zones)
 }
 
+// getHostnameFromNodeAffinityRules returns the lower-cased kubernetes.io/hostname of a
+// host-local PV, or "" when the PV is not one. A host-local PV names its zone and its host
+// in the same node selector term. The result is empty when no term does, or when the
+// terms name more than one host, because a single host cannot then be chosen. A PV that
+// names a hostname without a zone predates host-local provisioning and has no host here.
+func getHostnameFromNodeAffinityRules(pv *v1.PersistentVolume) string {
+	if pv == nil || pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
+		return ""
+	}
+	hostnames := map[string]struct{}{}
+	for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
+		var hasZone bool
+		var termHostnames []string
+		for _, expr := range term.MatchExpressions {
+			if expr.Operator != v1.NodeSelectorOpIn {
+				continue
+			}
+			switch expr.Key {
+			case v1.LabelTopologyZone:
+				hasZone = hasZone || len(expr.Values) > 0
+			case v1.LabelHostname:
+				termHostnames = append(termHostnames, expr.Values...)
+			}
+		}
+		if !hasZone {
+			continue
+		}
+		for _, hostname := range termHostnames {
+			hostnames[strings.ToLower(hostname)] = struct{}{}
+		}
+	}
+	if len(hostnames) != 1 {
+		return ""
+	}
+	for hostname := range hostnames {
+		return hostname
+	}
+	return ""
+}
+
+// getHostMoIDsForAffinity returns a snapshot of the node name to ESXi host MoID map when
+// host affinity can be sent, and nil otherwise. The snapshot is taken once per use so that
+// every volume in a full sync cycle is resolved against the same map.
+func getHostMoIDsForAffinity(ctx context.Context, metadataSyncer *metadataSyncInformer) map[string]string {
+	if metadataSyncer == nil || metadataSyncer.coCommonInterface == nil ||
+		metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload ||
+		!IsCnsVolumeAffinityEnabled || !IsHostLocalStorageEnabled {
+		return nil
+	}
+	return metadataSyncer.coCommonInterface.GetNodeNameToHostMoIDMap(ctx)
+}
+
 // getCnsVolumeAffinity returns the affinity to record in CNS for a PV, or nil when none
 // should be sent. Affinity is sent only on a Supervisor with the capability enabled, for
 // block volumes whose PV carries a zone. The field is omitted rather than sent empty for
 // other PVs, so CNS never gains affinity for a volume that has none and keeps whatever it
 // already holds.
-func getCnsVolumeAffinity(pv *v1.PersistentVolume,
-	clusterFlavor cnstypes.CnsClusterFlavor) *cnstypes.CnsVolumeAffinity {
+//
+// The host of a host-local PV is added when hostMoIDs, from getHostMoIDsForAffinity, can
+// resolve the PV's node. A node that is not in the map yet leaves the host out and is
+// never guessed; a later call with a fuller map adds it.
+func getCnsVolumeAffinity(pv *v1.PersistentVolume, clusterFlavor cnstypes.CnsClusterFlavor,
+	hostMoIDs map[string]string) *cnstypes.CnsVolumeAffinity {
 	if clusterFlavor != cnstypes.CnsClusterFlavorWorkload || !IsCnsVolumeAffinityEnabled ||
 		pv == nil || pv.Spec.CSI == nil || IsFileVolume(pv) {
 		return nil
@@ -625,7 +683,13 @@ func getCnsVolumeAffinity(pv *v1.PersistentVolume,
 	if len(zones) == 0 {
 		return nil
 	}
-	return &cnstypes.CnsVolumeAffinity{Zones: zones}
+	affinity := &cnstypes.CnsVolumeAffinity{Zones: zones}
+	if hostname := getHostnameFromNodeAffinityRules(pv); hostname != "" {
+		if hostMoID, found := hostMoIDs[hostname]; found {
+			affinity.Host = &vimtypes.ManagedObjectReference{Type: "HostSystem", Value: hostMoID}
+		}
+	}
+	return affinity
 }
 
 // Based on the topology segments, this function locates
@@ -861,7 +925,8 @@ func createCnsVolume(ctx context.Context, pv *v1.PersistentVolume,
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
-			Affinity:              getCnsVolumeAffinity(pv, metadataSyncer.clusterFlavor),
+			Affinity: getCnsVolumeAffinity(pv, metadataSyncer.clusterFlavor,
+				getHostMoIDsForAffinity(ctx, metadataSyncer)),
 		},
 	}
 

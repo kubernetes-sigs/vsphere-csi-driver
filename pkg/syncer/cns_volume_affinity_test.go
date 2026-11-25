@@ -209,7 +209,7 @@ func TestGetCnsVolumeAffinity(t *testing.T) {
 			prevSharedDisk := isSharedDiskEnabled
 			isSharedDiskEnabled = false
 			t.Cleanup(func() { isSharedDiskEnabled = prevSharedDisk })
-			assert.Equal(t, tc.want, getCnsVolumeAffinity(tc.pv, tc.flavor))
+			assert.Equal(t, tc.want, getCnsVolumeAffinity(tc.pv, tc.flavor, nil))
 		})
 	}
 }

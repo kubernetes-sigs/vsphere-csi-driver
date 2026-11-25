@@ -144,6 +144,10 @@ var (
 	// enabled, so event handlers read this value instead of calling IsFSSEnabled, which
 	// re-reads the capabilities CR on every call for late-enablement capabilities.
 	IsCnsVolumeAffinityEnabled bool
+	// IsHostLocalStorageEnabled is true when the supports_host_local_storage capability is
+	// enabled. Together with IsCnsVolumeAffinityEnabled it lets the syncer send the host of
+	// a host-local volume. It is latched at startup for the same reason.
+	IsHostLocalStorageEnabled bool
 	// ResourceAPIgroupPVC is an empty string as PVC belongs to the core resource group denoted by `""`.
 	ResourceAPIgroupPVC = ""
 
@@ -430,7 +434,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		// HostLocalStorageSupport gates host-local volume registration via CNSRegisterVolume. If the
 		// capability is not enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities
 		// CR and restart the syncer container when it flips to enabled so the feature becomes active.
-		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.HostLocalStorageSupport) {
+		IsHostLocalStorageEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.HostLocalStorageSupport)
+		if !IsHostLocalStorageEnabled {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.HostLocalStorageSupport, "", "")
 		}
@@ -4267,7 +4273,8 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
-			Affinity:              getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor),
+			Affinity: getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor,
+				getHostMoIDsForAffinity(ctx, metadataSyncer)),
 		},
 	}
 
