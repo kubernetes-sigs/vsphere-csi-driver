@@ -697,7 +697,7 @@ data:
   "vks-register-volume": "false"
   "attached-volume-snapshot-protection": "true" # Gates attached-disk snapshot protection together with the supports_attached_disk_snapshot_protection capability
   "vsphere-csi-runtime-config": "false"
-  "vsanfs-file-volume-expansion": "false"
+  "legacy-vsan-file-share-expansion": "false"
 kind: ConfigMap
 metadata:
   name: csi-feature-states
