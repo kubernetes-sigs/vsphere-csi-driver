@@ -51,6 +51,7 @@ import (
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 	fss "k8s.io/kubernetes/test/e2e/framework/statefulset"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 /*
@@ -338,7 +339,7 @@ func deleteStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	storagePolicyName string, clientIndex int) error {
 	removeStoragePolicy := govcLoginCmdForMultiVC(clientIndex) +
 		"govc storage.policy.rm " + storagePolicyName
-	framework.Logf("Remove storage policy: %s ", removeStoragePolicy)
+	framework.Logf("Remove storage policy: %s ", logsafe.Cmd(removeStoragePolicy))
 	removeStoragePolicytRes, err := sshExec(sshClientConfig, masterIp, removeStoragePolicy)
 	if err != nil && removeStoragePolicytRes.Code != 0 {
 		fssh.LogResult(removeStoragePolicytRes)
@@ -354,7 +355,7 @@ func createStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	attachTagCat := govcLoginCmdForMultiVC(clientIndex) +
 		"govc tags.attach -c " + "shared-cat-todelete1" + " " + "shared-tag-todelete1" +
 		" " + "'" + "/VSAN-DC/datastore/vsanDatastore" + "'"
-	framework.Logf("cmd to attach tag to preferred datastore: %s ", attachTagCat)
+	framework.Logf("cmd to attach tag to preferred datastore: %s ", logsafe.Cmd(attachTagCat))
 	attachTagCatRes, err := sshExec(sshClientConfig, masterIp, attachTagCat)
 	if err != nil && attachTagCatRes.Code != 0 {
 		fssh.LogResult(attachTagCatRes)
@@ -363,7 +364,7 @@ func createStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	}
 	createStoragePolicy := govcLoginCmdForMultiVC(clientIndex) +
 		"govc storage.policy.create -category=shared-cat-todelete1 -tag=shared-tag-todelete1 " + storagePolicyName
-	framework.Logf("Create storage policy: %s ", createStoragePolicy)
+	framework.Logf("Create storage policy: %s ", logsafe.Cmd(createStoragePolicy))
 	createStoragePolicytRes, err := sshExec(sshClientConfig, masterIp, createStoragePolicy)
 	if err != nil && createStoragePolicytRes.Code != 0 {
 		fssh.LogResult(createStoragePolicytRes)
@@ -660,7 +661,7 @@ func getDatastoresListFromMultiVCs(masterIp string, sshClientConfig *ssh.ClientC
 			"govc object.collect -s -d ' ' " + cluster.InventoryPath + " host | xargs govc datastore.info -H | " +
 			"grep 'Path\\|URL' | tr -s [:space:]"
 
-		framework.Logf("cmd : %s ", datastoreListByVC)
+		framework.Logf("cmd : %s ", logsafe.Cmd(datastoreListByVC))
 		result, err := sshExec(sshClientConfig, masterIp, datastoreListByVC)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
@@ -845,7 +846,7 @@ func writeNewDataAndUpdateVsphereConfSecret(client clientset.Interface, ctx cont
 		cfg.Snapshot.GlobalMaxSnapshotsPerBlockVolume)
 	result += fmt.Sprintf("[Labels]\ntopology-categories = \"%s\"\n", cfg.Labels.TopologyCategories)
 
-	framework.Logf("%q", result)
+	framework.Logf("%q", logsafe.Cmd(result))
 
 	// update config secret with newly updated vshere conf file
 	framework.Logf("Updating the secret to reflect new conf credentials")
@@ -1038,12 +1039,12 @@ func createVsphereConfigSecret(namespace string, cfg e2eTestConfig, sshClientCon
 	conf += fmt.Sprintf("[Labels]\ntopology-categories = \"%s\"\n", cfg.Labels.TopologyCategories)
 	conf += "\nEOF"
 
-	framework.Logf("conf: %s", conf)
+	framework.Logf("conf: %s", logsafe.Cmd(conf))
 
 	result, err := sshExec(sshClientConfig, controlIp, conf)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
-		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s", conf, controlIp, err)
+		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s", logsafe.Cmd(conf), controlIp, err)
 	}
 	applyConf := "kubectl create secret generic vsphere-config-secret --from-file=csi-vsphere.conf " +
 		"-n " + namespace

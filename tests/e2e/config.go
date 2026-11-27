@@ -23,6 +23,7 @@ import (
 
 	vsanfstypes "github.com/vmware/govmomi/vsan/vsanfs/types"
 	"gopkg.in/gcfg.v1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // ENV variable to specify path of the E2E test config file
@@ -85,6 +86,23 @@ type e2eTestConfig struct {
 
 	// Topology Level-5
 	Labels TopologyLevel5Config
+}
+
+// String returns the config with every credential redacted, so that logging a whole e2eTestConfig
+// (for example with %v) cannot write the vCenter or VMC passwords to the test output.
+func (c e2eTestConfig) String() string {
+	// plain has e2eTestConfig's fields but none of its methods, which avoids recursing into String.
+	type plain e2eTestConfig
+	for _, secret := range []*string{
+		&c.Global.User, &c.Global.Password,
+		&c.Global.VmcCloudUser, &c.Global.VmcCloudPassword,
+		&c.Global.VmcDevopsUser, &c.Global.VmcDevopsPassword,
+	} {
+		if *secret != "" {
+			*secret = logsafe.Mask
+		}
+	}
+	return fmt.Sprintf("%+v", plain(c))
 }
 
 // NetPermissionConfig consists of information used to restrict the

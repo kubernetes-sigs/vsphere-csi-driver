@@ -22,6 +22,7 @@ import (
 	"github.com/onsi/gomega"
 	"k8s.io/kubernetes/test/e2e/framework"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // setVpxdTaskTimeout sets vpxd task timeout to given number of seconds
@@ -86,11 +87,11 @@ func setVpxdTaskTimeout(ctx context.Context, taskTimeout int) {
 		sshCmd = "sed -i '/<timeout>[0-9]*<\\/timeout>/d' /etc/vmware-vpx/vpxd.cfg"
 	}
 
-	framework.Logf("Invoking command '%v' on vCenter host %v", sshCmd, addr)
+	framework.Logf("Invoking command '%v' on vCenter host %v", logsafe.Cmd(sshCmd), addr)
 	result, err = fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		err = fmt.Errorf("couldn't execute command: %s on vCenter host %v: %v", sshCmd, addr, err)
+		err = fmt.Errorf("couldn't execute command: %s on vCenter host %v: %v", logsafe.Cmd(sshCmd), addr, err)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	}
 
