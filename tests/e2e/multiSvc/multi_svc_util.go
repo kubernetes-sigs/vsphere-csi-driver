@@ -36,12 +36,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // GetSvcCountAndComputeClusterPath method is used to get number of clusters and it's computeCluster path
 func GetSvcCountAndComputeClusterPath(e2eTestConfig *config.E2eTestConfig) (int, []string, error) {
 	computeClusterPath := vcutil.GovcLoginCmd(e2eTestConfig) + "govc namespace.cluster.ls"
-	framework.Logf("To get number of compute cluster and it's path - command : %s", computeClusterPath)
+	framework.Logf("To get number of compute cluster and it's path - command : %s", logsafe.Cmd(computeClusterPath))
 	result, err := exec.Command("/bin/sh", "-c", computeClusterPath).Output()
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
@@ -58,7 +59,7 @@ func MountNfsDatastoreOnClusterOrHost(e2eTestConfig *config.E2eTestConfig, datas
 	clusterPath string) error {
 	mountDsOnCluster := vcutil.GovcLoginCmd(e2eTestConfig) + "govc datastore.create -type nfs -name " + datastoreName +
 		" -remote-host " + datastoreIP + " -remote-path /shared-nfs " + clusterPath
-	framework.Logf("Mount datastore on cluster/host - command : %s", mountDsOnCluster)
+	framework.Logf("Mount datastore on cluster/host - command : %s", logsafe.Cmd(mountDsOnCluster))
 	_, err := exec.Command("/bin/sh", "-c", mountDsOnCluster).Output()
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
@@ -73,7 +74,7 @@ func UnMountNfsDatastoreFromClusterOrHost(e2eTestConfig *config.E2eTestConfig, d
 	clusterOrHostPath string) error {
 	UnMountDsOnCluster := vcutil.GovcLoginCmd(e2eTestConfig) + "govc datastore.remove -ds " + datastoreName + " " +
 		clusterOrHostPath
-	framework.Logf("Un-mount datastore on cluster/Host - command : %s", UnMountDsOnCluster)
+	framework.Logf("Un-mount datastore on cluster/Host - command : %s", logsafe.Cmd(UnMountDsOnCluster))
 	_, err := exec.Command("/bin/sh", "-c", UnMountDsOnCluster).Output()
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
@@ -123,7 +124,7 @@ func VerifyPermissionForWcpStorageUser(ctx context.Context, e2eTestConfig *confi
 func IsAlarmPresentOnDatacenter(ctx context.Context, e2eTestConfig *config.E2eTestConfig, datacenter string,
 	alarmToVerify string, alarmShouldExists bool) (bool, error) {
 	alarmCmd := vcutil.GovcLoginCmd(e2eTestConfig) + "govc alarms " + datacenter
-	framework.Logf("Get alarms from datacenter - command : %s", alarmCmd)
+	framework.Logf("Get alarms from datacenter - command : %s", logsafe.Cmd(alarmCmd))
 	waitErr := wait.PollUntilContextTimeout(ctx, constants.HealthStatusPollInterval, constants.PollTimeoutSixMin, true,
 		func(ctx context.Context) (bool, error) {
 			result, err := exec.Command("/bin/sh", "-c", alarmCmd).Output()
@@ -171,7 +172,7 @@ func RemoveEsxiHostFromCluster(e2eTestConfig *config.E2eTestConfig, datacenter s
 	hostIP string) (bool, error) {
 	removeHostFromCluster := vcutil.GovcLoginCmd(e2eTestConfig) + "govc object.mv /" + datacenter + "/host/" + cluster +
 		"/" + hostIP + " /" + datacenter + "/host/"
-	framework.Logf("Remove an ESXi host from cluster command : %s", removeHostFromCluster)
+	framework.Logf("Remove an ESXi host from cluster command : %s", logsafe.Cmd(removeHostFromCluster))
 	_, err := exec.Command("/bin/sh", "-c", removeHostFromCluster).Output()
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
@@ -184,7 +185,7 @@ func RemoveEsxiHostFromCluster(e2eTestConfig *config.E2eTestConfig, datacenter s
 // MoveHostToCluster method is used to move a host to cluster
 func MoveHostToCluster(e2eTestConfig *config.E2eTestConfig, clusterPath string, hostIP string) error {
 	moveHostToCluster := vcutil.GovcLoginCmd(e2eTestConfig) + "govc cluster.mv -cluster " + clusterPath + " " + hostIP
-	framework.Logf("Move a host to cluster command : %s", moveHostToCluster)
+	framework.Logf("Move a host to cluster command : %s", logsafe.Cmd(moveHostToCluster))
 	_, err := exec.Command("/bin/sh", "-c", moveHostToCluster).Output()
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
@@ -198,7 +199,7 @@ func MoveHostToCluster(e2eTestConfig *config.E2eTestConfig, clusterPath string, 
 func GetVcSessionIDsforSupervisor(e2eTestConfig *config.E2eTestConfig, supervisorId string) ([]string, error) {
 	getSessionId := vcutil.GovcLoginCmd(e2eTestConfig) + "govc session.ls | grep 'csi-useragent' | grep '" +
 		supervisorId + "' | awk '{print $1}'"
-	framework.Logf("Get Vc session ID for cluster command : %s", getSessionId)
+	framework.Logf("Get Vc session ID for cluster command : %s", logsafe.Cmd(getSessionId))
 	result, err := exec.Command("/bin/sh", "-c", getSessionId).Output()
 	if err != nil {
 		return []string{}, fmt.Errorf("couldn't execute command: %s, error: %s",

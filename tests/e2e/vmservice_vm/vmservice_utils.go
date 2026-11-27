@@ -60,6 +60,8 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/env"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/helpers"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/k8testutil"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/testcreds"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/vcutil"
 )
 
@@ -544,15 +546,15 @@ func WaitNgetVmsvcVmIp(ctx context.Context, c ctlrclient.Client, namespace strin
 func CreateBootstrapSecretForVmsvcVms(ctx context.Context, client clientset.Interface, namespace string) string {
 	secretSpec := v1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "vm-bootstrap-data", Namespace: namespace},
-		StringData: map[string]string{"user-data": `#cloud-config
+		StringData: map[string]string{"user-data": fmt.Sprintf(`#cloud-config
 ssh_pwauth: true
 users:
 - default
 - name: worker
   lock_passwd: false
-  plain_text_passwd: 'ca$hc0w'
+  plain_text_passwd: '%s'
   sudo: ALL=(ALL) NOPASSWD:ALL
-  shell: /bin/bash`},
+  shell: /bin/bash`, testcreds.CloudInitSingleQuoted(testcreds.VMServiceVMPassword()))},
 	}
 	secret, err := client.CoreV1().Secrets(namespace).Create(ctx, &secretSpec, metav1.CreateOptions{})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -805,7 +807,7 @@ func execSshOnVmThroughGatewayVm(vmIp string, cmds []string) []fssh.Result {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		code := 0
-		result := fssh.Result{Host: vmIp, Cmd: cmd}
+		result := fssh.Result{Host: vmIp, Cmd: logsafe.Cmd(cmd)}
 		var bytesStdout, bytesStderr bytes.Buffer
 		sshSession.Stdout, sshSession.Stderr = &bytesStdout, &bytesStderr
 		if err = sshSession.Run(cmd); err != nil {
@@ -879,7 +881,7 @@ func CopyFileFromVm(vmIp string, vmFilePath string, localFilePath string) {
 
 // getSshClientForVmThroughGatewayVm return a ssh client via gateway host for the given VM
 func GetSshClientForVmThroughGatewayVm(vmIp string) (*ssh.Client, *ssh.Client) {
-	framework.Logf("gateway pwd: %s", env.GetAndExpectStringEnvVar(constants.EnvGatewayVmPasswd))
+	framework.Logf("Read the gateway VM password from the environment")
 	gatewayConfig := &ssh.ClientConfig{
 		User: env.GetAndExpectStringEnvVar(constants.EnvGatewayVmUser),
 		Auth: []ssh.AuthMethod{
@@ -890,7 +892,7 @@ func GetSshClientForVmThroughGatewayVm(vmIp string) (*ssh.Client, *ssh.Client) {
 	vmConfig := &ssh.ClientConfig{
 		User: "worker",
 		Auth: []ssh.AuthMethod{
-			ssh.Password("ca$hc0w"),
+			ssh.Password(testcreds.VMServiceVMPassword()),
 		},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	}
