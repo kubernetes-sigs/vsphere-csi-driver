@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -313,8 +315,13 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 	}
 
-	volumesToDetach := make(map[string]string)
+	volumesToDetach := make(map[string]volumeToDetach)
 	volumesToAttach := make(map[string]string)
+	// attachedFCDs: the disks on the VM, as listed by getVolumesToAttachAndDetach.
+	var attachedFCDs map[string]FCDBackingDetails
+	// volumeErr collects per-volume problems found before attach and detach start, for example a PVC
+	// that could not be looked up. They do not stop the reconcile, but they make it fail and retry.
+	var volumeErr error
 	if vm == nil {
 		// If VM is nil, it means it is deleted from the vCenter.
 		if instance.DeletionTimestamp == nil {
@@ -329,8 +336,8 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 			request.NamespacedName)
 	} else {
 		// If VM was found on vCenter, find the volumes to be attached and detached.
-		volumesToAttach, volumesToDetach, err = getVolumesToAttachAndDetach(batchAttachCtx, instance, vm, r.client, k8sClient,
-			r.cnsOperatorClient)
+		volumesToAttach, volumesToDetach, attachedFCDs, volumeErr, err = getVolumesToAttachAndDetach(
+			batchAttachCtx, instance, vm, r.client, k8sClient, r.cnsOperatorClient)
 		if err != nil {
 			log.Errorf("failed to find volumes to detach for instance %s. Err: %s",
 				request.NamespacedName.String(), err)
@@ -376,8 +383,10 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 
 		// Call reconcile when deletion timestamp is not set on the instance.
 		err := r.reconcileInstanceWithoutDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach,
-			volumesToAttach, vm)
-		if err != nil {
+			volumesToAttach, attachedFCDs, vm)
+		// Put volumeErr first. The condition message is trimmed when it is too long, and VM Operator
+		// looks for the "failed to find volumeID" errors in it, so they must not be cut off.
+		if err = errors.Join(volumeErr, err); err != nil {
 			log.Errorf("failed to reconcile instance %s. Err: %s", request.NamespacedName.String(), err)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
@@ -388,6 +397,14 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	if instance.DeletionTimestamp != nil {
 		log.Infof("Deletion timestamp observed on instance %s. Detaching all volumes.", request.NamespacedName.String())
 
+		if volumeErr != nil {
+			// Some disks on the VM could not be checked (see isUnmappedVolumeOfInstance). Detach the
+			// others now, but keep the finalizer, so that the reconcile retries the rest.
+			_, detachErr := r.processDetach(batchAttachCtx, k8sClient, vm, instance, volumesToDetach)
+			err := errors.Join(volumeErr, detachErr)
+			log.Errorf("failed to reconcile instance %s. Err: %s", request.NamespacedName.String(), err)
+			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
+		}
 		// Call reconcile when deletion timestamp is set on the instance.
 		err := r.reconcileInstanceWithDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach, vm)
 		if err != nil {
@@ -406,7 +423,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 func (r *Reconciler) reconcileInstanceWithDeletionTimestamp(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
-	volumesToDetach map[string]string,
+	volumesToDetach map[string]volumeToDetach,
 	vm *cnsvsphere.VirtualMachine) error {
 	log := logger.GetLogger(ctx)
 
@@ -425,42 +442,38 @@ func (r *Reconciler) reconcileInstanceWithDeletionTimestamp(ctx context.Context,
 func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
-	volumesToDetach map[string]string,
+	volumesToDetach map[string]volumeToDetach,
 	volumesToAttach map[string]string,
+	attachedFCDs map[string]FCDBackingDetails,
 	vm *cnsvsphere.VirtualMachine) error {
 	log := logger.GetLogger(ctx)
 
 	var detachErr error
 	// Call detach if there are some volumes which need to be detached.
 	if len(volumesToDetach) != 0 {
-		var failedDetaches map[string]bool
+		var failedDetaches map[string]error
 		failedDetaches, detachErr = r.processDetach(ctx, k8sClient, vm, instance, volumesToDetach)
 		if detachErr != nil {
 			log.Errorf("failed to detach all volumes. Err: %s", detachErr)
 		} else {
 			log.Infof("Successfully detached all volumes %+v", volumesToDetach)
 		}
-		// A PVC is in both lists when its device backing changed, and it has to be detached
-		// before it can be attached with the new backing. If its CNS detach failed or was not
-		// attempted, the disk is still attached with the old backing, so the attach cannot apply
-		// the new backing. This also holds for multi-writer disks, as a disk cannot be attached
-		// twice to the same VM.
-		// A detach also counts as failed when the CNS detach succeeded but removing the PVC
-		// finalizer failed. The attach is skipped then too: the next reconcile retries the
-		// finalizer removal when it removes the stale detaching entry, and if the disk were
-		// attached again by then, that would remove the finalizer of an attached PVC.
-		// So the attach is skipped for every failed detach. The instance is requeued, and the
-		// attach is attempted once a later detach succeeds. For a terminal failure the requeue
-		// happens only after MaxBackOffDurationForReconciler.
-		for pvc := range failedDetaches {
-			volumeID, ok := volumesToAttach[pvc]
-			if !ok {
-				continue
-			}
-			log.Infof("Skipping attach for PVC %s as its detach failed", pvc)
-			delete(volumesToAttach, pvc)
-			markSkippedAttachFailed(ctx, instance, pvc, volumeID)
-		}
+		// Skip the attach of a PVC when a failed detach blocks it (see
+		// skipAttachesBlockedByFailedDetaches). That is the case if:
+		//   - The failed disk is the disk being attached. A PVC is in both lists when its device
+		//     backing changed, so it has to be detached before it can be attached with the new
+		//     backing. This also holds for multi-writer disks, as a disk cannot be attached twice
+		//     to the same VM. A detach also counts as failed when the CNS detach succeeded but
+		//     removing the PVC finalizer failed: the next reconcile retries that removal, and if
+		//     the disk were attached again by then, it would remove the finalizer of an attached PVC.
+		//   - The failed disk is still in the slot (controller and unit) where the PVC is to be
+		//     attached, as vCenter rejects an attach into a slot that is in use.
+		// A failed detach of any other disk, including one with the same PVC name (the disk of a
+		// deleted PVC), does not block the attach. A skipped attach is retried when the instance
+		// is requeued. The requeue happens only after MaxBackOffDurationForReconciler if every
+		// error of the reconcile is terminal (e.g. all failed detaches hit a VM snapshot, and
+		// nothing else failed). Otherwise the normal backoff is used.
+		r.skipAttachesBlockedByFailedDetaches(ctx, instance, attachedFCDs, volumesToAttach, failedDetaches)
 	}
 
 	// Call batch attach for volumes.
@@ -472,37 +485,114 @@ func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Conte
 	return errors.Join(attachErr, detachErr)
 }
 
-// markSkippedAttachFailed records a failed Attached condition for the given PVC, whose attach
-// was skipped, under its spec volume name. Its status entry was renamed with detachSuffix
-// and holds the detach error, but readers such as VM Operator look up a volume's status by
-// its spec volume name, and would otherwise see the volume as not yet processed instead of
-// failed.
-func markSkippedAttachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
-	pvc, volumeID string) {
+// skipAttachesBlockedByFailedDetaches removes from volumesToAttach the PVCs that cannot be attached
+// because a detach failed: the PVC's own disk is the one that failed, or the failed disk still
+// occupies the slot where the PVC is to be attached. The skipped attach is recorded on the PVC's
+// spec entry, with the detach error as the reason.
+//
+// attachedFCDs are the disks on the VM as listed at the start of the reconcile. That list is good
+// enough here: a disk whose detach failed is still attached in the same slot. (A disk whose CNS
+// detach worked but whose finalizer removal failed also counts as failed, so its slot is still
+// seen as in use for one more reconcile, which is safe.)
+func (r *Reconciler) skipAttachesBlockedByFailedDetaches(ctx context.Context,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, attachedFCDs map[string]FCDBackingDetails,
+	volumesToAttach map[string]string, failedDetaches map[string]error) {
+	log := logger.GetLogger(ctx)
+	if len(failedDetaches) == 0 || len(volumesToAttach) == 0 {
+		return
+	}
+
+	failedIDs := make(map[string]bool, len(failedDetaches))
+	for volumeID := range failedDetaches {
+		failedIDs[volumeID] = true
+	}
+	for _, pvc := range slices.Sorted(maps.Keys(volumesToAttach)) {
+		volumeID := volumesToAttach[pvc]
+		blocking := ""
+		if failedIDs[volumeID] {
+			blocking = volumeID
+		} else if target, ok := specBackingOfPVC(instance, pvc); ok {
+			blocking = failedDiskInSlot(target, failedIDs, attachedFCDs)
+		}
+		if blocking == "" {
+			continue
+		}
+		log.Infof("Skipping attach of volume %s of PVC %s, as the detach of volume %s failed", volumeID, pvc,
+			blocking)
+		delete(volumesToAttach, pvc)
+		// The detach error is already on the entry of the failed disk. VM Operator reads the entry
+		// under the spec volume name, so record the skipped attach there too, with the reason.
+		markAttachFailed(ctx, instance, pvc, volumeID,
+			skippedAttachError(pvc, volumeID, blocking, failedDetaches[blocking]))
+	}
+}
+
+// isPvcAttachedInStatus returns true if the PVC's status entry (the one under its spec volume
+// name) is for this PVC and is Attached=True.
+func isPvcAttachedInStatus(instance *v1alpha1.CnsNodeVMBatchAttachment, pvc string) bool {
+	for _, volume := range instance.Spec.Volumes {
+		if volume.PersistentVolumeClaim.ClaimName != pvc {
+			continue
+		}
+		for i := range instance.Status.VolumeStatus {
+			volumeStatus := &instance.Status.VolumeStatus[i]
+			if volumeStatus.Name == volume.Name && volumeStatus.PersistentVolumeClaim.ClaimName == pvc {
+				return conditions.IsTrue(&volumeStatus.PersistentVolumeClaim, v1alpha1.ConditionAttached)
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// skippedAttachError is the error recorded on the spec entry of PVC pvc when the attach of its volume
+// volumeID is skipped because a detach did not complete. blockingVolumeID is the disk whose detach
+// did not complete:
+//   - volumeID itself: the disk is still attached with its old backing, so it cannot be attached
+//     with the new one yet;
+//   - another disk: it is still in the slot (controller and unit) where volumeID is to be attached;
+//   - "": the disk is not known.
+func skippedAttachError(pvc, volumeID, blockingVolumeID string, detachErr error) error {
+	switch blockingVolumeID {
+	case volumeID:
+		return fmt.Errorf("volume %s of PVC %s is not attached yet with its new backing, as its detach "+
+			"did not complete: %w", volumeID, pvc, detachErr)
+	case "":
+		return fmt.Errorf("volume %s of PVC %s is not attached yet, as a detach for the PVC did not "+
+			"complete: %w", volumeID, pvc, detachErr)
+	default:
+		return fmt.Errorf("volume %s of PVC %s is not attached yet, as volume %s, which is still in its "+
+			"slot, could not be detached: %w", volumeID, pvc, blockingVolumeID, detachErr)
+	}
+}
+
+// markAttachFailed sets Attached=False with err on the PVC's status entry under its spec volume
+// name, which is where VM Operator looks.
+func markAttachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
+	pvc, volumeID string, err error) {
 	log := logger.GetLogger(ctx)
 
 	for _, volume := range instance.Spec.Volumes {
 		if volume.PersistentVolumeClaim.ClaimName != pvc {
 			continue
 		}
-		err := fmt.Errorf("PVC %s is not attached with its new device backing, "+
-			"as detaching it with its previous backing did not complete", pvc)
 		updateInstanceVolumeStatus(ctx, instance, volume.Name, pvc, volumeID, "", err,
 			v1alpha1.ConditionAttached, v1alpha1.ReasonAttachFailed)
 		return
 	}
-	log.Infof("PVC %s not found in spec of instance %s. Not recording its skipped attach.",
+	log.Infof("PVC %s not found in spec of instance %s. Not recording its failed attach.",
 		pvc, instance.Name)
 }
 
 // processDetach detaches each of the volumes in volumesToDetach by calling CNS DetachVolume API.
-// It returns the PVCs whose detach failed. If it fails before detaching any volume, it returns
-// every PVC in volumesToDetach, so that the caller does not treat them as detached.
+// It returns the volumes whose detach failed (volumeID -> error). If it fails before detaching
+// anything, every volume is returned as failed, so the caller does not think they were detached.
 // If a failed detach was terminal, the returned error is a volumes.TerminalError.
 func (r *Reconciler) processDetach(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	vm *cnsvsphere.VirtualMachine,
-	instance *v1alpha1.CnsNodeVMBatchAttachment, volumesToDetach map[string]string) (map[string]bool, error) {
+	instance *v1alpha1.CnsNodeVMBatchAttachment,
+	volumesToDetach map[string]volumeToDetach) (map[string]error, error) {
 	log := logger.GetLogger(ctx)
 
 	if len(volumesToDetach) == 0 {
@@ -515,24 +605,27 @@ func (r *Reconciler) processDetach(ctx context.Context,
 	isPresentInSameNamespace, err := isVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name,
 		instance.Spec.InstanceUUID, instance.Namespace)
 	if err != nil {
-		return pvcSet(volumesToDetach), err
+		return volumeErrors(volumesToDetach, err), err
 	}
 
 	if !isPresentInSameNamespace {
-		return pvcSet(volumesToDetach), fmt.Errorf("failed to find VM with instance UUID %s in namespace %s",
+		err = fmt.Errorf("failed to find VM with instance UUID %s in namespace %s",
 			instance.Spec.InstanceUUID, instance.Namespace)
+		return volumeErrors(volumesToDetach, err), err
 	}
 
-	log.Debugf("Calling detach volume for PVC %+v", volumesToDetach)
+	log.Debugf("Calling detach volume for volumes %+v", volumesToDetach)
 
 	volumesThatFailedToDetach, terminalCauses := r.detachVolumes(ctx, k8sClient, vm, volumesToDetach, instance)
 
 	var overallErr error
 	if len(volumesThatFailedToDetach) != 0 {
-		msg := "failed to detach volumes: "
-		failedVolumes := strings.Join(volumesThatFailedToDetach, ",")
-		msg += failedVolumes
-		overallErr = errors.New(msg)
+		labels := make([]string, 0, len(volumesThatFailedToDetach))
+		for volumeID := range volumesThatFailedToDetach {
+			labels = append(labels, volumesToDetach[volumeID].label(volumeID))
+		}
+		sort.Strings(labels)
+		overallErr = errors.New("failed to detach volumes: " + strings.Join(labels, ", "))
 		if len(terminalCauses) == len(volumesThatFailedToDetach) {
 			// None of the failed detaches can succeed on a retry.
 			overallErr = &volumes.TerminalError{Cause: joinDistinctCauses(terminalCauses), Err: overallErr}
@@ -540,27 +633,23 @@ func (r *Reconciler) processDetach(ctx context.Context,
 		log.Error(overallErr)
 	}
 
-	failed := make(map[string]bool, len(volumesThatFailedToDetach))
-	for _, pvc := range volumesThatFailedToDetach {
-		failed[pvc] = true
-	}
-	return failed, overallErr
+	return volumesThatFailedToDetach, overallErr
 }
 
-// pvcSet returns the PVCs, which are the keys of pvcToVolumeID, as a set.
-func pvcSet(pvcToVolumeID map[string]string) map[string]bool {
-	pvcs := make(map[string]bool, len(pvcToVolumeID))
-	for pvc := range pvcToVolumeID {
-		pvcs[pvc] = true
+// volumeErrors returns err for every volume in volumesToDetach.
+func volumeErrors(volumesToDetach map[string]volumeToDetach, err error) map[string]error {
+	errs := make(map[string]error, len(volumesToDetach))
+	for volumeID := range volumesToDetach {
+		errs[volumeID] = err
 	}
-	return pvcs
+	return errs
 }
 
-// joinDistinctCauses returns the distinct causes in causesByPVC, sorted and comma separated.
-func joinDistinctCauses(causesByPVC map[string]string) string {
-	seen := make(map[string]bool, len(causesByPVC))
-	causes := make([]string, 0, len(causesByPVC))
-	for _, cause := range causesByPVC {
+// joinDistinctCauses returns the distinct causes in causesByVolumeID, sorted and comma separated.
+func joinDistinctCauses(causesByVolumeID map[string]string) string {
+	seen := make(map[string]bool, len(causesByVolumeID))
+	causes := make([]string, 0, len(causesByVolumeID))
+	for _, cause := range causesByVolumeID {
 		if !seen[cause] {
 			seen[cause] = true
 			causes = append(causes, cause)
@@ -582,80 +671,156 @@ func terminalErrorCause(err error) (string, bool) {
 	return "", true
 }
 
-// detachVolumes calls Cns DetachVolume for every PVC in volumesToDetach.
+// detachVolumes calls CNS DetachVolume for each volume in volumesToDetach (keyed by volumeID).
+//
+// After a successful detach:
+//   - cleanUpPVC set: remove this VM's used-by annotation and the protection finalizer from the PVC,
+//     then remove the volume's status entries (see removeFinalizerAndStatusEntry).
+//   - cleanUpPVC not set: do not touch the PVC (it is unknown, or it is now a different PVC), and
+//     only remove the volume's status entries.
+//
+// While the instance is being deleted, entries of volumes without cleanUpPVC are kept, so that
+// removeFinalizerFromCRDInstance can clean up their PVCs once all detaches are done. It only finds
+// PVCs that are in the spec or status of the instance. A disk whose PVC is in neither (e.g. a disk
+// the cache does not know, detached by volumeID) is detached without touching any PVC. If such a
+// PVC still exists, it keeps this VM's used-by annotation and its finalizer.
+// cleanupOrphanedBatchAttachPVCs only removes that finalizer once the PVC is being deleted, and
+// never removes the annotation.
+//
+// It returns the failed volumes (volumeID -> error) and, for terminal failures, their causes.
 func (r *Reconciler) detachVolumes(ctx context.Context,
 	k8sClient kubernetes.Interface,
-	vm *cnsvsphere.VirtualMachine, volumesToDetach map[string]string,
-	instance *v1alpha1.CnsNodeVMBatchAttachment) ([]string, map[string]string) {
+	vm *cnsvsphere.VirtualMachine, volumesToDetach map[string]volumeToDetach,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (map[string]error, map[string]string) {
 	log := logger.GetLogger(ctx)
 
-	volumesThatFailedToDetach := make([]string, 0)
-	// terminalCauses maps the PVCs whose detach failed with a terminal fault to the fault's cause.
+	// volumesThatFailedToDetach: volumeID -> detach error.
+	volumesThatFailedToDetach := make(map[string]error)
+	// terminalCauses: volumeID -> cause, for detaches that failed with a terminal fault.
 	terminalCauses := make(map[string]string)
 
-	for pvc, volumeId := range volumesToDetach {
-		log.Infof("Detach call started for PVC %s with volumeID %s in namespace %s for instance %s",
-			pvc, volumeId, instance.Namespace, instance.Name)
+	for _, volumeID := range slices.Sorted(maps.Keys(volumesToDetach)) {
+		volume := volumesToDetach[volumeID]
+		log.Infof("Detach call started for volume %s of PVC %q in namespace %s for instance %s",
+			volumeID, volume.pvc, instance.Namespace, instance.Name)
 
 		// Call CNS DetachVolume
-		faulttype, detachErr := r.volumeManager.DetachVolume(ctx, vm, volumeId)
-		if detachErr != nil {
-			// If VM was not found, can assume that the detach is successful.
-			if cnsvsphere.IsManagedObjectNotFound(detachErr, vm.VirtualMachine.Reference()) {
-				log.Infof("Found a managed object not found fault for vm: %+v", vm)
-				// VM not found, so marking detach as Success and removing finalizer from PVC
-				volumesThatFailedToDetach = removeFinalizerAndStatusEntry(ctx, r.client, k8sClient,
-					r.cnsOperatorClient, instance, pvc, volumesThatFailedToDetach)
-			} else {
-				log.Errorf("failed to detach volume %s from VM %s. Fault: %s Err: %s",
-					pvc, instance.Spec.InstanceUUID, faulttype, detachErr)
-				reason := v1alpha1.ReasonDetachFailed
-				if cause, terminal := terminalErrorCause(detachErr); terminal {
-					reason = v1alpha1.ReasonDetachFailedTerminal
-					terminalCauses[pvc] = cause
-				}
-				// Update the instance with error for this PVC.
-				updateInstanceVolumeStatus(ctx, instance, "", pvc, "", "", detachErr,
-					v1alpha1.ConditionDetached, reason)
-
-				volumesThatFailedToDetach = append(volumesThatFailedToDetach, pvc)
-			}
-		} else {
-			// Remove finalizer from the PVC as the detach was successful.
-			volumesThatFailedToDetach = removeFinalizerAndStatusEntry(ctx, r.client, k8sClient, r.cnsOperatorClient,
-				instance, pvc, volumesThatFailedToDetach)
+		faulttype, detachErr := r.volumeManager.DetachVolume(ctx, vm, volumeID)
+		// If the VM no longer exists, the disk is no longer attached to it, so treat it as detached.
+		if detachErr != nil && cnsvsphere.IsManagedObjectNotFound(detachErr, vm.VirtualMachine.Reference()) {
+			log.Infof("Found a managed object not found fault for vm: %+v", vm)
+			detachErr = nil
 		}
-		log.Infof("Detach call ended for PVC %s in namespace %s for instance %s",
-			pvc, instance.Namespace, instance.Name)
+		if detachErr != nil {
+			log.Errorf("failed to detach volume %s of PVC %q from VM %s. Fault: %s Err: %s",
+				volumeID, volume.pvc, instance.Spec.InstanceUUID, faulttype, detachErr)
+			reason := v1alpha1.ReasonDetachFailed
+			if cause, terminal := terminalErrorCause(detachErr); terminal {
+				reason = v1alpha1.ReasonDetachFailedTerminal
+				terminalCauses[volumeID] = cause
+			}
+			markDetachFailed(ctx, instance, volumeID, volume, detachErr, reason)
+			volumesThatFailedToDetach[volumeID] = detachErr
+			continue
+		}
+
+		if !volume.cleanUpPVC {
+			log.Infof("Detached volume %s of PVC %q from VM %s. The PVC is not updated.",
+				volumeID, volume.pvc, instance.Spec.InstanceUUID)
+			if instance.DeletionTimestamp == nil {
+				deleteVolumeEntriesByVolumeIDFromStatus(volumeID, instance)
+			}
+			continue
+		}
+		// The detach succeeded, so clean up the PVC.
+		removeFinalizerAndStatusEntry(ctx, r.client, k8sClient, r.cnsOperatorClient,
+			instance, volumeID, volume, volumesThatFailedToDetach)
+		log.Infof("Detach call ended for volume %s of PVC %s in namespace %s for instance %s",
+			volumeID, volume.pvc, instance.Namespace, instance.Name)
 	}
 
 	// Send back list of volumes which failed to detach, and the causes of the terminal failures.
 	return volumesThatFailedToDetach, terminalCauses
 }
 
-// removeFinalizerAndStatusEntry removes finalizer from the given PVC and
-// removes its entry from the instance status if it is successful.
-// If removing the finalizer fails, it adds the volume to volumesThatFailedToDetach list.
+// markDetachFailed sets Detached=False with err on the status entries of volumeID.
+//
+// If no entry has this volumeID, it falls back to an entry of the PVC that has no CnsVolumeID yet
+// (preferring a ":detaching" one). Entries of the PVC that have a different CnsVolumeID are never
+// used: they belong to another disk with the same PVC name, for example the disk of a recreated
+// PVC, and must not show this disk's error. If there is no such entry, the error is only reported
+// in the instance's Ready condition.
+func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string,
+	volume volumeToDetach, err error, reason string) {
+	log := logger.GetLogger(ctx)
+
+	found := false
+	for _, entry := range instance.Status.VolumeStatus {
+		if entry.PersistentVolumeClaim.CnsVolumeID != volumeID {
+			continue
+		}
+		found = true
+		updateInstanceVolumeStatus(ctx, instance, entry.Name, entry.PersistentVolumeClaim.ClaimName,
+			"", "", err, v1alpha1.ConditionDetached, reason)
+	}
+	if found || volume.pvc == "" {
+		return
+	}
+
+	fallback := ""
+	for _, entry := range instance.Status.VolumeStatus {
+		if entry.PersistentVolumeClaim.ClaimName != volume.pvc || entry.PersistentVolumeClaim.CnsVolumeID != "" ||
+			isSpecEntryOfPVC(instance, entry.Name, volume.pvc) {
+			continue
+		}
+		if fallback == "" || strings.HasSuffix(entry.Name, detachSuffix) {
+			fallback = entry.Name
+		}
+	}
+	if fallback == "" {
+		log.Infof("No status entry for volume %s of PVC %s to record its detach error in", volumeID, volume.pvc)
+		return
+	}
+	updateInstanceVolumeStatus(ctx, instance, fallback, volume.pvc, "", "", err,
+		v1alpha1.ConditionDetached, reason)
+}
+
+// removeFinalizerAndStatusEntry runs after volumeID was detached. It removes this VM's used-by
+// annotation and the protection finalizer from the PVC, then removes the status entries of the
+// volume (see deleteVolumeFromStatus).
+//
+// If the PVC with that name is now bound to a different volume, the original PVC was deleted and a
+// new one was created with the same name. The new PVC is left alone, and only the entries of
+// volumeID are removed.
+//
+// If the finalizer cannot be removed, the volume is added to volumesThatFailedToDetach so that the
+// next reconcile tries again.
 func removeFinalizerAndStatusEntry(ctx context.Context, client client.Client, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
-	instance *v1alpha1.CnsNodeVMBatchAttachment, pvc string,
-	volumesThatFailedToDetach []string) []string {
+	instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string, volume volumeToDetach,
+	volumesThatFailedToDetach map[string]error) {
 	log := logger.GetLogger(ctx)
+	pvc := volume.pvc
+
+	// Check again right before changing the PVC, as the cache used earlier can be stale.
+	if pvcBoundToOtherVolume(ctx, k8sClient, pvc, instance.Namespace, volumeID) {
+		log.Infof("Detached volume %s from VM %s. PVC %s is now bound to another volume, so its finalizer "+
+			"is not removed.", volumeID, instance.Spec.InstanceUUID, pvc)
+		deleteVolumeEntriesByVolumeIDFromStatus(volumeID, instance)
+		return
+	}
 
 	err := removePvcFinalizer(ctx, client, k8sClient, cnsOperatorClient,
 		pvc, instance.Namespace, instance.Spec.InstanceUUID)
 	if err != nil {
 		log.Errorf("failed to remove finalizer from PVC %s. Err: %s", pvc, err)
-		updateInstanceVolumeStatus(ctx, instance, "", pvc, "", "", err,
-			v1alpha1.ConditionDetached, v1alpha1.ReasonDetachFailed)
-
-		volumesThatFailedToDetach = append(volumesThatFailedToDetach, pvc)
-	} else {
-		// Remove entry of this volume from the instance's status.
-		deleteVolumeFromStatus(pvc, instance)
-		log.Infof("Successfully detached volume %s from VM %s", pvc, instance.Spec.InstanceUUID)
+		markDetachFailed(ctx, instance, volumeID, volume, err, v1alpha1.ReasonDetachFailed)
+		volumesThatFailedToDetach[volumeID] = err
+		return
 	}
-	return volumesThatFailedToDetach
+	// Remove the status entries of this disk. Entries of other disks with the same PVC name stay.
+	deleteVolumeFromStatus(pvc, volumeID, instance)
+	log.Infof("Successfully detached volume %s of PVC %s from VM %s", volumeID, pvc, instance.Spec.InstanceUUID)
 }
 
 // processBatchAttach first constructs the batch attach volume request for all volumes in instance spec
@@ -684,12 +849,19 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			instance.Namespace)
 	}
 
-	// Construct batch attach request
-	pvcsInAttachList, volumeIdsInAttachList, batchAttachRequest, err := constructBatchAttachRequest(ctx,
-		volumesToAttach, instance)
-	if err != nil {
-		log.Errorf("failed to construct batch attach request. Err: %s", err)
-		return err
+	// Build the batch attach request. A PVC that cannot be found is left out, with its error recorded
+	// in its status, so the other volumes are still attached.
+	batch := constructBatchAttachRequest(ctx, volumesToAttach, instance)
+	pvcsInAttachList, volumeIdsInAttachList, batchAttachRequest, unresolvedPVCs := batch.pvcsInSpec,
+		batch.volumeIdsInSpec, batch.batchAttachRequest, batch.unresolvedPVCs
+	var unresolvedErr error
+	for _, pvc := range slices.Sorted(maps.Keys(unresolvedPVCs)) {
+		markAttachFailed(ctx, instance, pvc, volumesToAttach[pvc], unresolvedPVCs[pvc])
+		unresolvedErr = errors.Join(unresolvedErr, unresolvedPVCs[pvc])
+	}
+	if len(batchAttachRequest) == 0 {
+		log.Infof("No volumes left to attach to VM %q", instance.Spec.InstanceUUID)
+		return unresolvedErr
 	}
 
 	// Manage CBT for each volume before batch attach.
@@ -791,7 +963,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		updateInstanceVolumeStatus(ctx, instance, res.volumeName, res.pvcName, res.volumeID, res.diskUUID, statusErr,
 			v1alpha1.ConditionAttached, reason)
 	}
-	return attachErr
+	return errors.Join(attachErr, unresolvedErr)
 }
 
 // recordEvent records the event, sets the backOffDuration for the instance
