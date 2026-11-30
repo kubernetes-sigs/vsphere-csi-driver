@@ -198,8 +198,10 @@ func TestValidateCreateVolumeResponseFault_OtherFaultsUnchanged(t *testing.T) {
 	assert.NotContains(t, err.Error(), "linked clone is not supported")
 }
 
-// linkedCloneNotSupportedFaultXML is a CnsVolumeOperationResult fault as returned by CNS for a linked clone that FCD
-// rejects as unsupported. Replace it with a capture from a real vCenter.
+// linkedCloneNotSupportedFaultXML is the fault of a CnsVolumeOperationResult when CNS rejects a linked clone as not
+// supported, here a linked clone combined with an encryption operation. It is written from the vCenter implementation,
+// not captured from a response: CNS returns the typed fault as the top-level fault, with the NotSupported fault of FCD
+// as its faultCause, and a reason that names the type of that cause.
 const linkedCloneNotSupportedFaultXML = `
 <fault xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <fault xsi:type="CnsLinkedCloneNotSupportedFault">
@@ -212,9 +214,9 @@ const linkedCloneNotSupportedFaultXML = `
       </fault>
       <localizedMessage>The operation is not supported on the object.</localizedMessage>
     </faultCause>
-    <reason>Task failed with fault NotSupported</reason>
+    <reason>Task failed with fault vmodl.fault.NotSupported</reason>
   </fault>
-  <localizedMessage>Task failed with fault NotSupported</localizedMessage>
+  <localizedMessage>CnsLinkedCloneNotSupportedFault.summary</localizedMessage>
 </fault>`
 
 // TestLinkedCloneNotSupportedFaultDecode guards the govmomi dependency: without CnsLinkedCloneNotSupportedFault
