@@ -328,8 +328,9 @@ func validateCreateVolumeResponseFault(ctx context.Context, name string,
 
 	if lcFault, ok := resp.Fault.Fault.(*cnstypes.CnsLinkedCloneNotSupportedFault); ok {
 		// Return a short, single-line error instead of a dump of the whole fault. The caller creates a full clone
-		// instead and logs this error as the reason, and it is stored in the CnsVolumeOperationRequest.
-		return nil, logger.LogNewErrorf(log, "linked clone is not supported (%s): %s",
+		// instead and logs this error as the reason, and it is stored in the CnsVolumeOperationRequest. It is not
+		// logged here: the fallback is an expected outcome, and an error-level log would raise a false alert.
+		return nil, fmt.Errorf("linked clone is not supported (%s): %s",
 			csifault.VimFaultCnsLinkedCloneNotSupported, linkedCloneNotSupportedReason(resp.Fault, lcFault))
 	}
 
@@ -725,7 +726,7 @@ func IsCnsVolumeAlreadyExistsFault(ctx context.Context, faultType string) bool {
 // handle as before, for the ones that do not.
 func IsCnsLinkedCloneNotSupportedFault(ctx context.Context, faultType string) bool {
 	log := logger.GetLogger(ctx)
-	log.Infof("Checking fault type: %q is %s", faultType, csifault.VimFaultCnsLinkedCloneNotSupported)
+	log.Debugf("Checking fault type: %q is %s", faultType, csifault.VimFaultCnsLinkedCloneNotSupported)
 	return faultType == csifault.VimFaultCnsLinkedCloneNotSupported
 }
 
