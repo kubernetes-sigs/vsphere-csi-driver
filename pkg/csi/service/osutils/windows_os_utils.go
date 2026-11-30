@@ -82,8 +82,7 @@ func (osUtils *OsUtils) NodeStageBlockVolume(
 	if _, ok := req.GetVolumeCapability().GetAccessType().(*csi.VolumeCapability_Block); ok {
 		// Volume is a raw block volume.
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
-			"raw block volumes are not supported on Windows nodes; use a Filesystem volume mode or "+
-				"schedule the pod on a Linux node")
+			"raw block volumes are not supported on Windows nodes; schedule the pod on a Linux node")
 	}
 
 	// Block Volume with Mount access type.
@@ -233,8 +232,7 @@ func (osUtils *OsUtils) PublishBlockVol(
 	log := logger.GetLogger(ctx)
 
 	return nil, logger.LogNewErrorCodef(log, codes.Internal,
-		"raw block devices are not supported on Windows nodes; use a Filesystem volume mode or "+
-			"schedule the pod on a Linux node: %v",
+		"raw block devices are not supported on Windows nodes; schedule the pod on a Linux node: %v",
 		logger.RedactCSIRequest(req))
 }
 

@@ -405,7 +405,7 @@ func GetCandidateDatastoresInCluster(ctx context.Context, vc *VirtualCenter, clu
 	}
 	if len(sharedDatastores) == 0 && len(vsanDirectDatastores) == 0 {
 		return nil, nil, fmt.Errorf("no candidate datastores were found: no shared or vSAN Direct datastore " +
-			"is accessible from the hosts of the Kubernetes cluster; verify the datastores are mounted on those hosts")
+			"is accessible from the hosts of the Kubernetes cluster")
 	}
 	log.Debugf("Found shared datastores: %+v and vSAN Direct datastores: %+v", sharedDatastores,
 		vsanDirectDatastores)
@@ -436,8 +436,8 @@ func GetDatastoreInfoByURL(ctx context.Context, vc *VirtualCenter,
 		log.Debugf("datastore corresponding to URL %s not found in cluster %s", dsURL, clusterID)
 	}
 
-	return nil, fmt.Errorf("datastore with URL %q was not found in any of the vCenter clusters %v; verify the "+
-		"datastore URL and that the datastore is mounted on the cluster hosts", dsURL, clusterIDs)
+	return nil, fmt.Errorf("datastore with URL %q was not found in any of the vCenter clusters %v",
+		dsURL, clusterIDs)
 }
 
 // isVsan67u3Release returns true if it is vSAN 67u3 Release of vCenter.
@@ -548,14 +548,11 @@ func FilterSuspendedDatastores(ctx context.Context, datastoreInfoList []*Datasto
 	if len(filteredList) == 0 {
 		if len(datastoreInfoList) == 0 {
 			return filteredList, logger.LogNewErrorf(log,
-				"no datastores are available for volume creation: no candidate datastores were found. "+
-					"Check the storage policy and topology of the request and that the datastores "+
-					"are accessible to the cluster")
+				"no datastores are available for volume creation: no candidate datastores were found")
 		}
 		return filteredList, logger.LogNewErrorf(log,
 			"no datastores are available for volume creation: all %d candidate datastore(s) have the custom "+
-				"value cns.vmware.com/datastoreSuspended set. Ask the vSphere administrator to review the "+
-				"datastore suspension setting, or use another datastore", len(datastoreInfoList))
+				"value cns.vmware.com/datastoreSuspended set", len(datastoreInfoList))
 	}
 	log.Infof("Filtered list of datastores after removing suspended ones are: %+v", filteredList)
 	return filteredList, nil

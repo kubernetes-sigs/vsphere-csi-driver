@@ -223,7 +223,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 			log.Error("failed to remove finalizer from the instance with error ", err)
 			setInstanceError(ctx, r, instance,
 				fmt.Sprintf("Failed to remove finalizer from CnsUnregisterVolume %s/%s: %v. "+
-					"Verify API server access; the operation will be retried.",
+					"The operation will be retried.",
 					instance.Namespace, instance.Name, err))
 			return reconcile.Result{RequeueAfter: backoff}, nil
 		}
@@ -405,8 +405,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 	k8sClient, err := newK8sClient(ctx)
 	if err != nil {
 		log.Error("failed to init K8s client for volume unregistration with error ", err)
-		return "", fmt.Errorf("failed to create a Kubernetes client for volume unregistration: %v. "+
-			"Verify the in-cluster configuration and RBAC", err)
+		return "", fmt.Errorf("failed to create a Kubernetes client for volume unregistration: %v", err)
 	}
 
 	if params.pvcName != "" {
@@ -416,7 +415,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to protect associated PVC with error ", err)
 				return "", fmt.Errorf("failed to add the unregister protection finalizer to PVC %s/%s: %v. "+
-					"Check API server availability and that the CSI driver may patch PVCs; the operation will be retried",
+					"The operation will be retried",
 					params.namespace, params.pvcName, err)
 			}
 
@@ -430,7 +429,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to set reclaim policy to Retain on associated PV with error ", err)
 				return "", fmt.Errorf("failed to set reclaim policy to Retain on PV %s: %v. "+
-					"Check API server availability and that the CSI driver may patch PVs; the operation will be retried",
+					"The operation will be retried",
 					params.pvName, err)
 			}
 
@@ -480,7 +479,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to remove finalizer from associated PVC with error ", err)
 				return "", fmt.Errorf("failed to remove the unregister protection finalizer from PVC %s/%s: %v. "+
-					"Verify the CSI driver has RBAC access to the PVC; the operation will be retried",
+					"The operation will be retried",
 					params.namespace, params.pvcName, err)
 			}
 

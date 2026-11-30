@@ -421,8 +421,7 @@ func storagePolicyIDFromBackingResources(sc *storagev1.StorageClass,
 			vacName = vac.Name
 		}
 		return "", fmt.Errorf("storage policy ID is not set on StorageClass %q or VolumeAttributesClass %q "+
-			"(an empty name means that resource does not exist); "+
-			"set the storagePolicyID parameter on the existing StorageClass or VolumeAttributesClass",
+			"(an empty name means that resource does not exist)",
 			scName, vacName)
 	}
 	if scPolicyID != "" && vacPolicyID != "" && scPolicyID != vacPolicyID {

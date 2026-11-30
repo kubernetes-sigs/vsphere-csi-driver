@@ -2364,8 +2364,7 @@ func (c *K8sOrchestrator) IsLinkedCloneRequest(ctx context.Context, pvcName stri
 			pvcName, pvcNamespace)
 		return false, errors.New("linked clone support is not enabled for the linked clone " +
 			"request pvc " + pvcName + " in namespace " + pvcNamespace +
-			". Ask the vSphere administrator to enable the " + fss + " capability, or remove the " +
-			common.AnnKeyLinkedClone + " annotation from the PVC")
+			"; the " + fss + " capability is not enabled")
 	}
 	if hasLinkedCloneAnn {
 		return true, nil

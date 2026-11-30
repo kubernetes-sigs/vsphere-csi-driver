@@ -441,8 +441,7 @@ func getOverlappingNodes(accessibleNodes []string, topologyRequirement *csi.Topo
 	}
 	if noOverLappingNodes {
 		return nil, fmt.Errorf("couldn't find any overlapping node as accessible nodes present in storage pool " +
-			"and hostnames provided in accessibility requirements are disjoint. " +
-			"Select a node that can access the storage pool")
+			"and hostnames provided in accessibility requirements are disjoint")
 	}
 	return overlappingNodes, nil
 }
@@ -895,7 +894,7 @@ func validateVolumeCapabilitiesInWcp(ctx context.Context, volCaps []*csi.VolumeC
 			} else if !isSharedDiskEnabled && volCap.GetBlock() != nil {
 				// Raw Block volumes are not supported with ReadWriteMany or ReadOnlyMany access modes,
 				return fmt.Errorf("block volume mode is not supported for ReadWriteMany or ReadOnlyMany " +
-					"volume creation. Use ReadWriteOnce or a Filesystem volume mode")
+					"volume creation")
 			}
 		}
 	}
@@ -919,8 +918,7 @@ func validateCreateVolumeRequestInWcp(ctx context.Context, req *csi.CreateVolume
 		return logger.LogNewErrorCode(log, codes.InvalidArgument, "volume capabilities not provided")
 	}
 	if err := isValidVolumeCapabilitiesInWcp(ctx, volCaps); err != nil {
-		return logger.LogNewErrorCodef(log, codes.InvalidArgument, "volume capability not supported: %v. "+
-			"Check the access modes, volume mode and fsType requested by the PVC and StorageClass", err)
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument, "volume capability not supported: %v", err)
 	}
 	return nil
 }
@@ -969,8 +967,7 @@ func validateControllerPublishVolumeRequesInWcp(ctx context.Context, req *csi.Co
 	}
 	caps := []*csi.VolumeCapability{volCap}
 	if err := isValidVolumeCapabilitiesInWcp(ctx, caps); err != nil {
-		return logger.LogNewErrorCodef(log, codes.InvalidArgument, "volume capability not supported: %v. "+
-			"Check the access modes, volume mode and fsType requested by the PVC and StorageClass", err)
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument, "volume capability not supported: %v", err)
 	}
 	return nil
 }
@@ -1076,8 +1073,7 @@ func GetZonesFromAccessibilityRequirements(ctx context.Context,
 	}
 	if len(zones) == 0 {
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to retrieve zones: no %q segment found in the preferred topologies of the request. "+
-				"Verify the zone topology of the StorageClass", zoneKey)
+			"failed to retrieve zones: no %q segment found in the preferred topologies of the request", zoneKey)
 	}
 	return zones, nil
 }

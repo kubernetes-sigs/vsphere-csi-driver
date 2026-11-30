@@ -563,7 +563,7 @@ func ReadConfig(ctx context.Context, config io.Reader) (*Config, error) {
 	if err := gcfg.FatalOnly(gcfg.ReadInto(cfg, config)); err != nil {
 		log.Errorf("error while reading config file: %+v", err)
 		return nil, fmt.Errorf("failed to parse the vSphere config (csi-vsphere.conf), "+
-			"correct its syntax and restart the driver: %w", err)
+			"correct its syntax: %w", err)
 	}
 	if err := buildVirtualCenterMap(ctx, cfg); err != nil {
 		return nil, err
@@ -666,8 +666,7 @@ func FromEnvToGC(ctx context.Context, cfg *Config) error {
 // Environment variables are also checked.
 func ReadGCConfig(ctx context.Context, config io.Reader) (*Config, error) {
 	if config == nil {
-		return nil, fmt.Errorf("guest cluster config file was not provided: verify the guest cluster config secret " +
-			"is mounted in the driver pod")
+		return nil, fmt.Errorf("guest cluster config file was not provided")
 	}
 	cfg := &Config{}
 	if err := gcfg.FatalOnly(gcfg.ReadInto(cfg, config)); err != nil {

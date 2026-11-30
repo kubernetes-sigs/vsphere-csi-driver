@@ -710,8 +710,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			log.Debugf("CreateVolume task details for block volume %s are not found.", req.Name)
 		} else {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to get the CreateVolume task details for block volume %q from the operation store: %v. "+
-					"Retry the operation; if it persists, check the CSI driver logs.",
+				"failed to get the CreateVolume task details for block volume %q from the operation store: %v",
 				req.Name, err)
 		}
 	} else if !isCSITransactionSupportEnabled && volumeOperationDetails.OperationDetails != nil {
@@ -785,8 +784,8 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			volumeMgr, err = GetVolumeManagerFromVCHost(ctx, c.managers, vcHost)
 			if err != nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to get volume manager for vCenter %q while monitoring CreateVolume task for volume %q: %v. "+
-						"Verify the vCenter is present in the CSI driver vSphere configuration.", vcHost, req.Name, err)
+					"failed to get volume manager for vCenter %q while monitoring CreateVolume task for volume %q: %v",
+					vcHost, req.Name, err)
 			}
 			volumeInfo, faultType, err = volumeMgr.MonitorCreateVolumeTask(ctx,
 				&volumeOperationDetails, task, req.Name, c.managers.CnsConfig.Global.ClusterID)
@@ -922,8 +921,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 				volumeMgr, err = GetVolumeManagerFromVCHost(ctx, c.managers, vcHost)
 				if err != nil {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to get volume manager for vCenter %q while creating volume %q: %v. "+
-							"Verify the vCenter is present in the CSI driver vSphere configuration.", vcHost, req.Name, err)
+						"failed to get volume manager for vCenter %q while creating volume %q: %v", vcHost, req.Name, err)
 				}
 				// Call CreateVolume.
 				// TODO: Few errors encountered  in CreateBlockVolumeUtilForMultiVC can be
@@ -993,8 +991,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			volumeMgr, err = GetVolumeManagerFromVCHost(ctx, c.managers, vcHost)
 			if err != nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to get volume manager for vCenter %q while creating volume %q: %v. "+
-						"Verify the vCenter is present in the CSI driver vSphere configuration.", vcHost, req.Name, err)
+					"failed to get volume manager for vCenter %q while creating volume %q: %v", vcHost, req.Name, err)
 			}
 
 			// If Storage policy is given, check if it exists in the VC.
@@ -1017,8 +1014,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			}
 			if len(sharedDatastores) == 0 {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"no shared datastore found for volume provisioning of %q in vCenter %q. Verify the "+
-						"StorageClass parameters and that a datastore is accessible to all nodes.",
+					"no shared datastore found for volume provisioning of %q in vCenter %q",
 					req.Name, vcHost)
 			}
 
@@ -1106,8 +1102,8 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			volumeMgr, err = GetVolumeManagerFromVCHost(ctx, c.managers, vcHost)
 			if err != nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to get volume manager for vCenter %q while computing accessible topology for volume %q: %v. "+
-						"Verify the vCenter is present in the CSI driver vSphere configuration.", vcHost, req.Name, err)
+					"failed to get volume manager for vCenter %q while computing accessible topology for volume %q: %v",
+					vcHost, req.Name, err)
 			}
 		}
 
@@ -1181,8 +1177,7 @@ func calculateAccessibleTopologiesForDatastore(ctx context.Context, vcenter *cns
 		vmUUID, err := cnsvsphere.GetUUIDFromVMReference(ctx, vcenter, vmref.Reference())
 		if err != nil {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to get UUID for node VM %v while computing accessible topologies: %v. "+
-					"Verify the node VM exists in vCenter.", vmref.Reference(), err)
+				"failed to get UUID for node VM %v while computing accessible topologies: %v", vmref.Reference(), err)
 		}
 		// Get NodeVM name from VM UUID.
 		nodeName, err := nodeMgr.GetNodeNameByUUID(ctx, vmUUID)
@@ -1594,7 +1589,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				if isvSANFileServicesDisabledInAllVCs {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.FailedPrecondition,
 						"file volume creation is not possible because vSAN file service is not supported "+
-							"on the configured vCenter. Use a vCenter that supports vSAN file service")
+							"on the configured vCenter")
 				}
 				return c.createFileVolume(ctx, req)
 			} else {
@@ -1607,7 +1602,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				if !isvSANFileServicesSupported {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.FailedPrecondition,
 						"file volume creation is not possible because vSAN file service is not supported "+
-							"on the configured vCenter. Use a vCenter that supports vSAN file service")
+							"on the configured vCenter")
 				}
 				return c.createFileVolume(ctx, req)
 			}
@@ -1815,8 +1810,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			}
 			if len(queryResult.Volumes) == 0 {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"volume %q was not found in CNS (QueryVolume returned no result). Verify the volume "+
-						"was not deleted from vCenter", req.VolumeId)
+					"volume %q was not found in CNS (QueryVolume returned no result)", req.VolumeId)
 			}
 
 			vSANFileBackingDetails :=
@@ -1832,8 +1826,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			}
 			if !nfsv4AccessPointFound {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to get NFSv4 access point for file volume %q from the vSAN file backing details %+v. "+
-						"Verify vSAN file service is enabled with NFSv4.1 support for this file share.",
+					"failed to get NFSv4 access point for file volume %q from the vSAN file backing details %+v",
 					req.VolumeId, vSANFileBackingDetails)
 			}
 		} else {
@@ -2115,8 +2108,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			vCenterHost, volumeManager, volumeID, volSizeMB, nil)
 		if err != nil {
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to expand volume %q to %d MB: %v. Check the CNS task for this volume in vCenter "+
-					"and the CSI driver logs, then retry.", volumeID, volSizeMB, err)
+				"failed to expand volume %q to %d MB: %v", volumeID, volSizeMB, err)
 		}
 
 		// Always set nodeExpansionRequired to true, even if requested size is equal
@@ -2258,8 +2250,7 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 				cfg.Global.ListVolumeThreshold)
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"number of Kubernetes volumes (%d) differs from number of CNS volumes (%d) by more than "+
-					"the list-volume-threshold (%d). Wait for CNS and Kubernetes to sync or increase "+
-					"list-volume-threshold in the vSphere config secret.",
+					"the list-volume-threshold (%d)",
 				len(volIDsInK8s), len(CNSVolumesforListVolume), cfg.Global.ListVolumeThreshold)
 		}
 
@@ -2275,8 +2266,8 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 		entries, nextToken, volumeType, err = c.processQueryResultsListVolumes(ctx, startingToken, maxEntries,
 			CNSVolumesforListVolume)
 		if err != nil {
-			return nil, csifault.CSIInternalFault, fmt.Errorf("failed to process CNS query results for ListVolumes: %v. "+
-				"Retry; if it persists, check the CSI driver logs and CNS health on vCenter", err)
+			return nil, csifault.CSIInternalFault, fmt.Errorf("failed to process CNS query results for ListVolumes: %v",
+				err)
 		}
 		resp := &csi.ListVolumesResponse{
 			Entries:   entries,
@@ -2943,8 +2934,8 @@ func queryAllVolumeSnapshotsForMultiVC(ctx context.Context, c *controller, token
 	finalSnapEntries, nextToken, err = processQueryResultsListSnapshots(ctx, startingToken,
 		maxEntries, CNSSnapshotsForListSnapshots)
 	if err != nil {
-		return nil, csifault.CSIInternalFault, fmt.Errorf("failed to process CNS query results for ListSnapshots: %v. "+
-			"Retry; if it persists, check the CSI driver logs and CNS health on vCenter", err)
+		return nil, csifault.CSIInternalFault, fmt.Errorf("failed to process CNS query results for ListSnapshots: %v",
+			err)
 	}
 	for _, queryResult := range finalSnapEntries {
 		snapshotCreateTimeInProto := timestamppb.New(queryResult.Snapshot.CreateTime)

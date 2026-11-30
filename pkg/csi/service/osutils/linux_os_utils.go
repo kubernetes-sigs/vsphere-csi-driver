@@ -213,8 +213,7 @@ func (osUtils *OsUtils) xfsFormatAndMount(ctx context.Context, source string, ta
 	if err != nil {
 		log.Errorf("xfsFormatAndMount: mount of disk %s failed: type:(%q) target:(%q) errcode:(%v)",
 			source, fstype, target, err)
-		return fmt.Errorf("failed to mount %q at %q as %s: %v. Check the node's kernel logs (dmesg) "+
-			"for the underlying mount error", source, target, fstype, err)
+		return fmt.Errorf("failed to mount %q at %q as %s: %v", source, target, fstype, err)
 	}
 	return nil
 }
@@ -257,8 +256,7 @@ func (osUtils *OsUtils) extFormatAndMount(ctx context.Context, source string, ta
 	if err != nil {
 		log.Errorf("extFormatAndMount: mount of disk %s failed: type:(%q) target:(%q) errcode:(%v)",
 			source, fstype, target, err)
-		return fmt.Errorf("failed to mount %q at %q as %s: %v. Check the node's kernel logs (dmesg) "+
-			"for the underlying mount error", source, target, fstype, err)
+		return fmt.Errorf("failed to mount %q at %q as %s: %v", source, target, fstype, err)
 	}
 	return nil
 }
@@ -380,8 +378,8 @@ func (osUtils *OsUtils) NodeStageBlockVolume(
 			}
 		}
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
-			"device %q is already mounted at another path and not at the staging target %q. "+
-				"Check for a stale mount of this device on the node", dev.FullPath, params.StagingTarget)
+			"device %q is already mounted at another path and not at the staging target %q",
+			dev.FullPath, params.StagingTarget)
 	}
 	log.Infof("nodeStageBlockVolume: Device mounted successfully at %q", params.StagingTarget)
 
@@ -691,8 +689,7 @@ func (osUtils *OsUtils) PublishMountVol(
 					// TODO: make sure that all the mount options match.
 					return nil, logger.LogNewErrorCodef(log, codes.AlreadyExists,
 						"volume at target %q was previously published with mount options %v that do not include the "+
-							"requested %q option (rw is read-write, ro is read-only). Unpublish the volume before "+
-							"requesting a different access mode", params.Target, m.Opts, rwo)
+							"requested %q option (rw is read-write, ro is read-only)", params.Target, m.Opts, rwo)
 				}
 
 				// Existing mount satisfies request.
@@ -827,8 +824,7 @@ func (osUtils *OsUtils) PublishFileVol(
 				// TODO: make sure that all the mount options match.
 				return nil, logger.LogNewErrorCodef(log, codes.AlreadyExists,
 					"volume at target %q was previously published with mount options %v that do not include the "+
-						"requested %q option (rw is read-write, ro is read-only). Unpublish the volume before "+
-						"requesting a different access mode", params.Target, m.Opts, rwo)
+						"requested %q option (rw is read-write, ro is read-only)", params.Target, m.Opts, rwo)
 			}
 
 			// Existing mount satisfies request.

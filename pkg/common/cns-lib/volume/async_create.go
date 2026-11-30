@@ -173,8 +173,7 @@ func GetCreateVolumeTaskResult(ctx context.Context, virtualCenter *cnsvsphere.Vi
 	}
 	if taskResult == nil {
 		return CreateVolumeTaskFailed, nil, csifault.CSITaskResultEmptyFault, logger.LogNewErrorf(log,
-			"CNS returned no result for the CreateVolume task %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			"CNS returned no result for the CreateVolume task %q, opID: %q",
 			taskMoRef.Value, taskInfo.ActivationId)
 	}
 
@@ -267,8 +266,7 @@ func DecodeCreateVolumeTaskResult(ctx context.Context, virtualCenter *cnsvsphere
 	}
 	if taskResult == nil {
 		return CreateVolumeTaskFailed, nil, csifault.CSITaskResultEmptyFault, logger.LogNewErrorf(log,
-			"CNS returned no result for the CreateVolume task of volume %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			"CNS returned no result for the CreateVolume task of volume %q, opID: %q",
 			volumeName, result.TaskInfo.ActivationId)
 	}
 

@@ -206,8 +206,7 @@ func waitForPathNotExistWithTimeout(path string, timeout time.Duration) error {
 		}
 
 		if time.Now().After(timeoutTime) {
-			return fmt.Errorf("timed out waiting for path %s to be removed. "+
-				"Check for a stale or busy mount and retry", path)
+			return fmt.Errorf("timed out waiting for path %s to be removed", path)
 		}
 		time.Sleep(pathPollInterval)
 	}

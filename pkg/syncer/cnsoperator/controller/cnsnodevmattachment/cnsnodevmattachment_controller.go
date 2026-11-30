@@ -316,8 +316,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 					msg := fmt.Sprintf("failed to add %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
 					instance.Status.Error = fmt.Sprintf("Failed to add finalizer %q to PVC %q in namespace %q: %v. "+
-						"Verify the PVC exists and the CSI driver has API server access; "+
-						"the operation is retried.",
+						"The operation is retried.",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
 					err = k8s.UpdateStatus(internalCtx, r.client, instance)
 					if err != nil {
@@ -1077,8 +1076,7 @@ func getVCDatacentersFromConfig(cfg *config.Config) (map[string][]string, error)
 		}
 	}
 	if len(vcdcMap) == 0 {
-		err = errors.New("unable to get vCenter datacenters from the vSphere configuration; " +
-			"verify the 'datacenters' value in the [VirtualCenter] section of the vsphere-config-secret")
+		err = errors.New("unable to get vCenter datacenters from the vSphere configuration")
 	}
 	return vcdcMap, err
 }

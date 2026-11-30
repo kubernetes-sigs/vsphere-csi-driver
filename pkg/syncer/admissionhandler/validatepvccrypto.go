@@ -130,15 +130,13 @@ func validatePVCCrypto(
 			encClassNamePath,
 			encClassName,
 			fmt.Sprintf("requires the VolumeAttributesClass %q that is currently applied to the volume to "+
-				"specify an encryption storage policy. Set spec.volumeAttributesClassName to a "+
-				"VolumeAttributesClass whose policy is encrypted",
+				"specify an encryption storage policy",
 				vacName)))
 	case !ok && source == crypto.StoragePolicySourceVAC:
 		allErrs = append(allErrs, field.Invalid(
 			encClassNamePath,
 			encClassName,
-			fmt.Sprintf("requires the effective %s %q to specify an encryption storage policy. Use a "+
-				"VolumeAttributesClass whose policy is encrypted",
+			fmt.Sprintf("requires the effective %s %q to specify an encryption storage policy",
 				vacPath, vacName)))
 	case !ok:
 		allErrs = append(allErrs, field.Invalid(

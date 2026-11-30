@@ -483,9 +483,7 @@ func (r *ReconcileCnsFileAccessConfig) Reconcile(ctx context.Context,
 			accessPoints[kv.Key] = kv.Value
 		}
 		if len(accessPoints) == 0 {
-			msg := fmt.Sprintf("No access points were found for file volume %q. "+
-				"Verify the file share is healthy and its access points are configured "+
-				"in the vSAN file service.", volumeID)
+			msg := fmt.Sprintf("No access points were found for file volume %q", volumeID)
 			log.Error(msg)
 			setInstanceError(ctx, r, instance, msg)
 			return reconcile.Result{RequeueAfter: timeout}, nil
@@ -738,8 +736,8 @@ func (r *ReconcileCnsFileAccessConfig) configureNetPermissionsForFileVolume(ctx 
 	err = cnsFileVolumeClientInstance.RemoveClientVMFromIPList(ctx,
 		instance.Namespace+"/"+instance.Spec.PvcName, instance.Spec.VMName, tkgVMIP)
 	if err != nil {
-		return logger.LogNewErrorf(log, "Failed to remove VM %q with IP %q from the client IP list: %v. "+
-			"Verify the CnsFileVolumeClient resource exists and retry.", vm.Name, tkgVMIP, err)
+		return logger.LogNewErrorf(log, "Failed to remove VM %q with IP %q from the client IP list: %v",
+			vm.Name, tkgVMIP, err)
 	}
 	log.Infof("Successfully removed VM IP %q from IPList for CnsFileAccessConfig request with name: %q on namespace: %q",
 		tkgVMIP, instance.Name, instance.Namespace)
@@ -794,8 +792,7 @@ func (r *ReconcileCnsFileAccessConfig) getVMExternalIP(ctx context.Context,
 	}
 
 	if networkProvider == "" {
-		return "", logger.LogNewError(log, "network provider information was not found; "+
-			"verify the Supervisor network configuration")
+		return "", logger.LogNewError(log, "network provider information was not found")
 	}
 
 	networkTypes := []string{util.NSXTNetworkProvider, util.
@@ -814,8 +811,8 @@ func (r *ReconcileCnsFileAccessConfig) getVMExternalIP(ctx context.Context,
 	}
 
 	if !supported_found {
-		return "", logger.LogNewErrorf(log, "Unsupported network provider %q. Supported providers: %v; "+
-			"verify the Supervisor network configuration.", networkProvider, networkTypes)
+		return "", logger.LogNewErrorf(log, "Unsupported network provider %q. Supported providers: %v",
+			networkProvider, networkTypes)
 	}
 
 	tkgVMIP, err := util.GetTKGVMIP(ctx, r.vmOperatorClient,

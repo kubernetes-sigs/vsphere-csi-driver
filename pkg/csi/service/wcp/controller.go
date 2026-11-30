@@ -814,8 +814,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		if c.topologyMgr == nil {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal,
 				"topology manager not initialized because the AvailabilityZone CRs were not registered "+
-					"when the CSI controller started. Check the CSI controller logs and restart the "+
-					"CSI controller pod once the AvailabilityZone CRs exist")
+					"when the CSI controller started")
 		}
 
 		// TKGS-HA feature is enabled
@@ -1036,15 +1035,12 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			// No topology labels present in the topologyRequirement
 			if isWorkloadDomainIsolationEnabled {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal,
-					"volume provisioning request received without topologyRequirement. "+
-						"Verify the StorageClass has a zone topology and that csi-provisioner runs with "+
-						"--feature-gates=Topology=true")
+					"volume provisioning request received without topologyRequirement")
 			}
 			if len(clusterMoIds) > 1 {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 					"stretched supervisor cluster does not support creating volumes "+
-						"without zone keys in the topologyRequirement. "+
-						"Use a StorageClass with zone topology (topology.kubernetes.io/zone) for this volume")
+						"without zone keys in the topologyRequirement")
 			}
 			sharedDatastores, vsanDirectDatastores, err = getCandidateDatastores(ctx, vc,
 				clusterMoIds[0], true)
@@ -1146,9 +1142,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		if err != nil {
 			return nil, csifault.CSIInvalidArgumentFault,
 				logger.LogNewErrorCodef(log, codes.InvalidArgument,
-					"invalid VolumeContentSource in the CreateVolume request: %v. "+
-						"Verify that the snapshotHandle of the source VolumeSnapshotContent is a valid snapshot ID",
-					err)
+					"invalid VolumeContentSource in the CreateVolume request: %v", err)
 		}
 		// The requested volume size when creating a volume from snapshot should be the same as the
 		// snapshot size, since CNS does not support querying the exact snapshot size, we approximate
@@ -1163,15 +1157,13 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		}
 		if _, ok := cnsVolumeDetailsMap[cnsVolumeID]; !ok {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"CNS query did not return the source volume %s of snapshot %s. "+
-					"Verify the source volume still exists in vCenter", cnsVolumeID, contentSourceSnapshotID)
+				"CNS query did not return the source volume %s of snapshot %s", cnsVolumeID, contentSourceSnapshotID)
 		}
 		snapshotSizeInMB := cnsVolumeDetailsMap[cnsVolumeID].SizeInMB
 		snapshotSizeInBytes := snapshotSizeInMB * common.MbInBytes
 		if volSizeBytes != snapshotSizeInBytes {
 			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"requested volume size %d bytes must be the same as the source snapshot size %d bytes. "+
-					"Set the PVC spec.resources.requests.storage to the snapshot size",
+				"requested volume size %d bytes must be the same as the source snapshot size %d bytes",
 				volSizeBytes, snapshotSizeInBytes)
 		}
 	}
@@ -1304,8 +1296,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	}
 	if err != nil {
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to create volume %q: %+v. Check the CNS task for this volume in vCenter "+
-				"and the CSI controller logs", req.Name, err)
+			"failed to create volume %q: %+v", req.Name, err)
 	}
 
 	// CreateVolume response.
@@ -1353,8 +1344,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 					}
 				}
 			}
-			msg := fmt.Sprintf("failed to get the source VolumeSnapshot UID for linked clone PVC %s/%s: %v. "+
-				"Verify the PVC and its source VolumeSnapshot exist and check the CSI controller logs",
+			msg := fmt.Sprintf("failed to get the source VolumeSnapshot UID for linked clone PVC %s/%s: %v",
 				pvcNamespace, pvcName, err)
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal, msg)
 		}
@@ -1523,8 +1513,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 				if err != nil {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 						"failed to store volumeID %q pvcNamespace %q StoragePolicyID %q StorageClassName %q "+
-							"and vCenter %q in a CnsVolumeInfo CR. Verify that the CnsVolumeInfo CRD is installed "+
-							"and the CSI controller can create it. Error: %+v",
+							"and vCenter %q in a CnsVolumeInfo CR. Error: %+v",
 						volumeInfo.VolumeID.Id, pvcNamespace, cviPolicyID, scName, vc.Config.Host, err)
 				}
 			} else {
@@ -1984,8 +1973,7 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 			// Fail the request since we do not support this configuration.
 
 			return nil, csifault.CSIUnimplementedFault, logger.LogNewErrorCodef(log, codes.Unimplemented,
-				"topology requirements with both zone and hostname labels are not supported for file volumes. "+
-					"Use only zone labels in the StorageClass allowedTopologies")
+				"topology requirements with both zone and hostname labels are not supported for file volumes")
 		} else if zoneLabelPresent {
 			// zone labels present in the topologyRequirement meaning
 			// it's non-host/zonal volume provisioning on a stretched/multi-zone supervisor cluster.
@@ -1996,8 +1984,7 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 			if c.topologyMgr == nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal,
 					"topology manager not initialized because the AvailabilityZone CRs were not registered "+
-						"when the CSI controller started. Check the CSI controller logs and restart the "+
-						"CSI controller pod once the AvailabilityZone CRs exist")
+						"when the CSI controller started")
 			}
 			if IsMultipleClustersPerVsphereZoneFSSEnabled {
 				log.Infof("MultipleClustersPerVsphereZone capability is enabled. Skipping to find candidate " +
@@ -2046,8 +2033,7 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 				if len(vsanDsURLToInfoMap) == 0 {
 					log.Infof("No vSAN datastores found for vCenter %q", vc.Config.Host)
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"no vSAN datastores found in vCenter %s to create the file volume. "+
-							"Verify that vSAN is enabled and vSAN File Service is configured on the cluster",
+						"no vSAN datastores found in vCenter %s to create the file volume",
 						vc.Config.Host)
 				}
 				// Filter vSAN datastores from shared datastores for given topology requirements
@@ -2066,8 +2052,7 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 			// Fail the request since we do not support this configuration.
 
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Unimplemented,
-				"topology requirements with hostname labels are not supported for file volumes. "+
-					"Use only zone labels in the StorageClass allowedTopologies")
+				"topology requirements with hostname labels are not supported for file volumes")
 		} else {
 			// no label present in the topologyRequirement meaning
 			// it's non-host local volume provisioning on a non-stretched/single-zone supervisor cluster.
@@ -2075,9 +2060,7 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 			// FSS Workload_Domain_Isolation_Supported is enabled.
 
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"volume provisioning request received without topologyRequirement for the file volume. "+
-					"Verify the StorageClass has a zone topology and that csi-provisioner runs with "+
-					"--feature-gates=Topology=true")
+				"volume provisioning request received without topologyRequirement for the file volume")
 		}
 	} else {
 		// Workload domain isolation feature is disabled, continue volume provisioning with original logic
@@ -2125,14 +2108,12 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 	}
 	if err != nil {
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to create file volume %q: %+v. Check the vSAN File Service status and the CNS task "+
-				"for this volume in vCenter", req.Name, err)
+			"failed to create file volume %q: %+v", req.Name, err)
 	}
 
 	if volumeInfo == nil {
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-			"the volume creation returned no volume information for the file volume request %q. "+
-				"Check the CNS task for this volume in vCenter and the CSI controller logs", req.Name)
+			"the volume creation returned no volume information for the file volume request %q", req.Name)
 	}
 
 	attributes := make(map[string]string)
@@ -2464,8 +2445,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		// Cannot be nil as it is already verified in validateWCPControllerPublishVolumeRequest.
 		if isSharedRawBlockRequest(ctx, []*csi.VolumeCapability{req.GetVolumeCapability()}) {
 			// Shared Disk feature is not supported for PodVMs.
-			err := fmt.Errorf("shared disks are not supported for PodVMs. "+
-				"Use a non-shared volume for PodVM workloads. Invalid request %+v",
+			err := fmt.Errorf("shared disks are not supported for PodVMs. Invalid request %+v",
 				logger.RedactCSIRequest(req))
 			log.Errorf("failed to verify if volume is a shared disk. Err: %+v", err)
 			return nil, csifault.CSIInvalidArgumentFault, err
@@ -2831,7 +2811,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 											podVM.Reference(), powerstateErr)
 										return nil, csifault.CSIInternalFault, fmt.Errorf("volume %q is still attached to "+
 											"node %q and podVM %q because the power state of the Pod VM could not be checked: %v. "+
-											"The detach will be retried; verify the Pod VM state in vCenter",
+											"The detach will be retried",
 											req.VolumeId, req.NodeId, podVM.Reference().String(), powerstateErr)
 									}
 									log.Infof("power state of pod vm: %q is %q", podVM.Reference(), podvmpowerstate)
@@ -2989,8 +2969,7 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 				len(k8sVolumeIDs), len(cnsVolumeIDs), listVolumeThreshold)
 			return nil, csifault.CSIInternalFault, status.Errorf(codes.FailedPrecondition,
 				"Kubernetes and CNS volumes are out of sync: Kubernetes reports %d volumes and CNS reports %d, "+
-					"which exceeds the ListVolume threshold of %d. Check for volumes that exist in Kubernetes "+
-					"but are missing from CNS, or a stale CNS cache, then retry",
+					"which exceeds the ListVolume threshold of %d",
 				len(k8sVolumeIDs), len(cnsVolumeIDs), listVolumeThreshold)
 		}
 
@@ -3056,8 +3035,7 @@ func (c *controller) GetCapacity(ctx context.Context, req *csi.GetCapacityReques
 	log := logger.GetLogger(ctx)
 	log.Infof("GetCapacity: called with args %+v", logger.RedactCSIRequest(req))
 	return nil, status.Error(codes.Unimplemented,
-		"GetCapacity is not supported by the vSphere CSI driver on Supervisor; "+
-			"do not enable storage capacity tracking (CSIStorageCapacity) for this driver")
+		"GetCapacity is not supported by the vSphere CSI driver on Supervisor")
 }
 
 func (c *controller) ControllerGetCapabilities(ctx context.Context, req *csi.ControllerGetCapabilitiesRequest) (
@@ -3134,8 +3112,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		volumeSnapshotNamespace := req.Parameters[common.VolumeSnapshotNamespaceKey]
 		if volumeSnapshotNamespace == "" {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
-				"volumesnapshot namespace is not set in the request parameters. "+
-					"Verify that csi-snapshotter runs with --extra-create-metadata")
+				"volumesnapshot namespace is not set in the request parameters")
 		}
 
 		// Get snapshot limit from namespace ConfigMap
@@ -3663,7 +3640,7 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	if req.GetMutableParameters() == nil {
 		return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
-			"MutableParameters must be provided and contain %q; set it in the VolumeAttributesClass parameters",
+			"MutableParameters must be provided and contain %q",
 			common.AttributeStoragePolicyID)
 	}
 	targetPolicyID := getStoragePolicyIDFromMutableParameters(req.GetMutableParameters())
@@ -3699,8 +3676,7 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 			// and triggers a fast retry that rejoins the in-flight migration.
 			return nil, logger.LogNewErrorCodef(log, codes.DeadlineExceeded,
 				"context cancelled or deadline exceeded while waiting for the storage policy migration of volume %s "+
-					"to complete. The request will be retried; check the CnsVolumeInfo migration "+
-					"conditions of the volume", volumeID)
+					"to complete. The request will be retried", volumeID)
 		case <-ticker.C:
 			cvi, err = volumeInfoService.GetVolumeInfoForVolumeID(ctx, volumeID)
 			if err != nil {

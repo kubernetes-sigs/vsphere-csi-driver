@@ -219,8 +219,7 @@ func (nodes *Nodes) GetSharedDatastoresInK8SCluster(ctx context.Context) (
 		return nil, err
 	}
 	if len(nodeVMs) == 0 {
-		errMsg := "no node VMs are registered with the driver; verify Kubernetes nodes have a " +
-			"providerID that matches a VM in vCenter"
+		errMsg := "no node VMs are registered with the driver"
 		log.Errorf(errMsg)
 		return make([]*cnsvsphere.DatastoreInfo, 0), fmt.Errorf("%s", errMsg)
 	}

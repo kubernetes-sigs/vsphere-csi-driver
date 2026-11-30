@@ -359,8 +359,8 @@ func (k8sCloudOperator *k8sCloudOperator) getPVWithVolumeID(ctx context.Context,
 			return &pv, nil
 		}
 	}
-	return nil, logger.LogNewErrorf(log, "no PersistentVolume with CSI volume handle %s found for this driver; "+
-		"verify the volume ID and that the PV was not deleted", volumeID)
+	return nil, logger.LogNewErrorf(log, "no PersistentVolume with CSI volume handle %s found for this driver",
+		volumeID)
 }
 
 // getPod returns the pod spec for the pod satisfying the below conditions.
@@ -396,8 +396,7 @@ func (k8sCloudOperator *k8sCloudOperator) getPod(ctx context.Context, pvcName st
 		}
 	}
 
-	return nil, logger.LogNewErrorf(log, "Cannot find a Pending pod that uses PVC %s in namespace %s on node %s; "+
-		"check the pod phase and spec.nodeName",
+	return nil, logger.LogNewErrorf(log, "Cannot find a Pending pod that uses PVC %s in namespace %s on node %s",
 		pvcName, pvcNamespace, nodeName)
 }
 

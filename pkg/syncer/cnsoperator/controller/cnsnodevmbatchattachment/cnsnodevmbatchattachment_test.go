@@ -424,7 +424,7 @@ func TestReconcileWithDeletionTimestampWhenDetachFails(t *testing.T) {
 		}
 
 		expectedError := fmt.Errorf("failed to detach volumes: pvc-1. " +
-			"See status.volumes for the per-volume cause and check the detach tasks in vCenter")
+			"See status.volumes for the per-volume cause")
 		assert.EqualError(t, expectedError, err.Error())
 	})
 }
@@ -480,8 +480,7 @@ func TestProcessDetachRejectsVmNotInSameNamespace(t *testing.T) {
 
 			failed, err := r.processDetach(context.TODO(), clientset, vm, &testCnsNodeVMBatchAttachment,
 				volumesToDetach)
-			expectedError := fmt.Errorf("VM with instance UUID %s was not found in namespace %s. "+
-				"Verify spec.instanceUUID and that the VirtualMachine CR exists in this namespace",
+			expectedError := fmt.Errorf("VM with instance UUID %s was not found in namespace %s",
 				tt.instanceUUID, testNamespace)
 			assert.EqualError(t, err, expectedError.Error())
 			assert.Empty(t, mockVolumeManager.detachedIDs, "DetachVolume must not be called")

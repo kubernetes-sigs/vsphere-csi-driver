@@ -153,7 +153,7 @@ func (l *ListViewImpl) restartContainer() {
 				defer waitMu.Unlock()
 				if !l.IsListViewReady() {
 					log.Infof("vCenter credentials are valid but the ListView was not ready within 2 minutes; " +
-						"restarting the container. Check vCenter connectivity and CNS service health")
+						"restarting the container")
 					os.Exit(1)
 				}
 				log.Debugf("credentials are correct and listview is ready within 2 minutes")
@@ -205,8 +205,7 @@ func (l *ListViewImpl) createListView(ctx context.Context, tasks []types.Managed
 	client := vc.VimClient()
 	if client == nil {
 		return logger.LogNewErrorf(log, "failed to create a ListView on vCenter %q: "+
-			"the connection to vCenter returned no client. Verify vCenter connectivity and the credentials "+
-			"in the vSphere config secret, then retry",
+			"the connection to vCenter returned no client",
 			vc.Config.Host.String())
 	}
 	l.setClient(client)

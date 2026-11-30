@@ -743,7 +743,7 @@ func (r *ReconcileStoragePolicyInfo) checkClusterSPIPolicyIdentity(
 	resolvedName := clusterSPI.Status.VolumeClassName
 	if resolvedName == "" {
 		err := fmt.Errorf("ClusterStoragePolicyInfo %q policy identity is not resolved yet; "+
-			"this is retried automatically, and if it persists check the ClusterStoragePolicyInfo status.error", name)
+			"this is retried automatically", name)
 		log.Info(err.Error())
 		return false, false, err
 	}

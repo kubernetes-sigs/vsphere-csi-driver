@@ -139,8 +139,7 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
 		if !ok {
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details; "+
-					"verify that the volume is a block volume in vCenter", volumeID)
+				"volume %s does not have block backing details", volumeID)
 		}
 		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
 
@@ -325,8 +324,7 @@ func (c *controller) GetMetadataDelta(req *csi.GetMetadataDeltaRequest,
 		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
 		if !ok {
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details; "+
-					"verify that the volume is a block volume in vCenter", volumeID)
+				"volume %s does not have block backing details", volumeID)
 		}
 		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
 

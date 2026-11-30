@@ -305,7 +305,7 @@ func TestReconciler_Reconcile(t *testing.T) {
 				},
 			}, nil)
 			expStatus := "Failed to remove finalizer from CnsUnregisterVolume mock-namespace/mock-instance: " +
-				"Internal error occurred: " + errMsg + ". Verify API server access; the operation will be retried."
+				"Internal error occurred: " + errMsg + ". The operation will be retried."
 			expErrMsg := expStatus
 
 			// Execute
@@ -575,8 +575,7 @@ func TestUnregisterVolume(t *testing.T) {
 		newK8sClient = func(ctx context.Context) (clientset.Interface, error) {
 			return nil, errors.New(errMsg)
 		}
-		expErr := "failed to create a Kubernetes client for volume unregistration: " + errMsg +
-			". Verify the in-cluster configuration and RBAC"
+		expErr := "failed to create a Kubernetes client for volume unregistration: " + errMsg
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params{})
@@ -599,7 +598,7 @@ func TestUnregisterVolume(t *testing.T) {
 			namespace: "mock-namespace",
 		}
 		expErr := fmt.Sprintf("failed to add the unregister protection finalizer to PVC %s/%s: %s. "+
-			"Check API server availability and that the CSI driver may patch PVCs; the operation will be retried",
+			"The operation will be retried",
 			params.namespace, params.pvcName, errMsg)
 
 		// Execute
@@ -619,7 +618,7 @@ func TestUnregisterVolume(t *testing.T) {
 		}
 		params := params{pvName: "mock-pv"}
 		expErr := fmt.Sprintf("failed to set reclaim policy to Retain on PV %s: %s. "+
-			"Check API server availability and that the CSI driver may patch PVs; the operation will be retried",
+			"The operation will be retried",
 			params.pvName, errMsg)
 
 		// Execute
@@ -712,7 +711,7 @@ func TestUnregisterVolume(t *testing.T) {
 
 		params := params{pvcName: "mock-pvc", namespace: "mock-namespace"}
 		expErr := fmt.Sprintf("failed to remove the unregister protection finalizer from PVC %s/%s: %s. "+
-			"Verify the CSI driver has RBAC access to the PVC; the operation will be retried",
+			"The operation will be retried",
 			params.namespace, params.pvcName, errMsg)
 
 		// Execute

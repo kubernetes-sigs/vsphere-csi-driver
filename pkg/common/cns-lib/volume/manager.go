@@ -511,8 +511,7 @@ func (m *defaultManager) MonitorCreateVolumeTask(ctx context.Context,
 	}
 	if taskResult == nil {
 		return nil, csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the CreateVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the CreateVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 	volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -524,8 +523,7 @@ func (m *defaultManager) MonitorCreateVolumeTask(ctx context.Context,
 		} else if _, ok := volumeOperationRes.Fault.Fault.(*cnstypes.CnsVolumeAlreadyExistsFault); ok {
 			faultType = "vim.fault.CnsVolumeAlreadyExistsFault"
 			err = fmt.Errorf("failed to create volume %q: CNS reported fault %q (%s) because a volume with "+
-				"this name already exists; retry the operation, and if it persists look up the existing "+
-				"volume with this name in CNS", volNameFromInputSpec, faultType,
+				"this name already exists", volNameFromInputSpec, faultType,
 				describeFault(volumeOperationRes.Fault))
 		} else {
 			// Validate if the volume is already registered.
@@ -1133,8 +1131,7 @@ func (m *defaultManager) createVolume(ctx context.Context, spec *cnstypes.CnsVol
 	}
 	if taskResult == nil {
 		return nil, csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the CreateVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the CreateVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 	volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -1326,8 +1323,7 @@ func (m *defaultManager) AttachVolume(ctx context.Context,
 
 		if taskResult == nil {
 			return "", csifault.CSITaskResultEmptyFault,
-				logger.LogNewErrorf(log, "CNS returned no result for the AttachVolume task: %q, opId: %q"+
-					"; retry the operation, and if it persists check the CNS service health on vCenter",
+				logger.LogNewErrorf(log, "CNS returned no result for the AttachVolume task: %q, opId: %q",
 					taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 
@@ -1510,8 +1506,7 @@ func (m *defaultManager) DetachVolume(ctx context.Context, vm *cnsvsphere.Virtua
 		}
 		if taskResult == nil {
 			return csifault.CSITaskResultEmptyFault,
-				logger.LogNewErrorf(log, "CNS returned no result for the DetachVolume task: %q, opId: %q"+
-					"; retry the operation, and if it persists check the CNS service health on vCenter",
+				logger.LogNewErrorf(log, "CNS returned no result for the DetachVolume task: %q, opId: %q",
 					taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -1677,8 +1672,7 @@ func (m *defaultManager) deleteVolume(ctx context.Context, volumeID string, dele
 	}
 	if taskResult == nil {
 		return csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 	volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -1856,8 +1850,7 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 	}
 	if taskResult == nil {
 		return csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 
@@ -1980,8 +1973,7 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 			return err
 		}
 		if taskResult == nil {
-			return logger.LogNewErrorf(log, "CNS returned no result for the UpdateVolume task: %q, opId: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			return logger.LogNewErrorf(log, "CNS returned no result for the UpdateVolume task: %q, opId: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -2008,8 +2000,7 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 			}
 			log.Errorf("UpdateVolumeMetadata fault details for volume %q: %s. updateSpec: %s",
 				spec.VolumeId.Id, spew.Sdump(volumeOperationRes.Fault), spew.Sdump(spec))
-			return logger.LogNewErrorf(log, "failed to update volume metadata for volume %q: %s (opID %q). "+
-				"Retry the operation; if it persists, check the CNS task on vCenter",
+			return logger.LogNewErrorf(log, "failed to update volume metadata for volume %q: %s (opID %q)",
 				spec.VolumeId.Id, describeFault(volumeOperationRes.Fault), taskInfo.ActivationId)
 		}
 		log.Infof("UpdateVolumeMetadata: Volume metadata updated successfully. volumeID: %q, opId: %q",
@@ -2070,8 +2061,7 @@ func (m *defaultManager) UpdateVolumeCrypto(ctx context.Context, spec *cnstypes.
 			return err
 		}
 		if taskResult == nil {
-			return logger.LogNewErrorf(log, "CNS returned no result for the UpdateVolumeCrypto task: %q, opId: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			return logger.LogNewErrorf(log, "CNS returned no result for the UpdateVolumeCrypto task: %q, opId: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -2098,8 +2088,7 @@ func (m *defaultManager) UpdateVolumeCrypto(ctx context.Context, spec *cnstypes.
 			}
 			log.Errorf("UpdateVolumeCrypto fault details for volume %q: %s. updateSpec: %s",
 				spec.VolumeId.Id, spew.Sdump(volumeOperationRes.Fault), spew.Sdump(spec))
-			return logger.LogNewErrorf(log, "failed to update volume crypto for volume %q: %s (opID %q). "+
-				"Retry the operation; if it persists, check the CNS task on vCenter",
+			return logger.LogNewErrorf(log, "failed to update volume crypto for volume %q: %s (opID %q)",
 				spec.VolumeId.Id, describeFault(volumeOperationRes.Fault), taskInfo.ActivationId)
 		}
 		log.Infof("UpdateVolumeCrypto: Volume crypto updated successfully. volumeID: %q, opId: %q",
@@ -2209,8 +2198,7 @@ func (m *defaultManager) expandVolume(ctx context.Context, volumeID string, size
 	}
 	if taskResult == nil {
 		return csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the ExpandVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the ExpandVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 
@@ -2420,8 +2408,7 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 	}
 	if taskResult == nil {
 		return csifault.CSITaskResultEmptyFault,
-			logger.LogNewErrorf(log, "CNS returned no result for the ExpandVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			logger.LogNewErrorf(log, "CNS returned no result for the ExpandVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 	}
 
@@ -2615,8 +2602,7 @@ func (m *defaultManager) QueryVolumeInfo(ctx context.Context,
 			return nil, err
 		}
 		if taskResult == nil {
-			return nil, logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q"+
-				"; retry the operation, and if it persists check the CNS service health on vCenter",
+			return nil, logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
@@ -2722,8 +2708,7 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 
 		if taskResult == nil {
 			return logger.LogNewErrorf(log,
-				"CNS returned no result for the ConfigureVolumeACLs task (opId %q)"+
-					"; retry the operation, and if it persists check the CNS service health on vCenter. "+
+				"CNS returned no result for the ConfigureVolumeACLs task (opId %q). "+
 					"ConfigureVolumeACLsSpec: %q",
 				taskInfo.ActivationId, spew.Sdump(spec))
 		}
@@ -2732,8 +2717,7 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 			log.Errorf("ConfigureVolumeACLs fault details for volume %q: %s. spec: %s",
 				spec.VolumeId.Id, spew.Sdump(volumeOperationRes.Fault), spew.Sdump(spec))
 			return logger.LogNewErrorf(log,
-				"failed to apply ConfigureVolumeACLs on volume %q: %s (opID %q). Retry the operation; "+
-					"if it persists, check the CNS task on vCenter",
+				"failed to apply ConfigureVolumeACLs on volume %q: %s (opID %q)",
 				spec.VolumeId.Id, describeFault(volumeOperationRes.Fault), taskInfo.ActivationId)
 		}
 
@@ -2866,8 +2850,7 @@ func (m *defaultManager) QueryVolumeAsync(ctx context.Context, queryFilter cnsty
 		return nil, err
 	}
 	if queryVolumeAsyncTaskResult == nil {
-		return nil, logger.LogNewErrorf(log, "CNS returned no result for the QueryVolumeAsync task: %q, opID: %q"+
-			"; retry the operation, and if it persists check the CNS service health on vCenter",
+		return nil, logger.LogNewErrorf(log, "CNS returned no result for the QueryVolumeAsync task: %q, opID: %q",
 			queryVolumeAsyncTaskInfo.Task.Value, queryVolumeAsyncTaskInfo.ActivationId)
 	}
 	volumeOperationRes := queryVolumeAsyncTaskResult.GetCnsVolumeOperationResult()
@@ -3149,8 +3132,8 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 					queriedCnsSnapshot.CreateTime, volumeOperationDetails.SnapshotID, volumeID)
 				return cnsSnapshotInfo, nil
 			} else {
-				errMsg := fmt.Sprintf("snapshot %q on volume %q was not found in CNS and task %s is marked failed; "+
-					"retry the snapshot request", snapshotName, volumeID, createSnapshotsTask.Reference().Value)
+				errMsg := fmt.Sprintf("snapshot %q on volume %q was not found in CNS and task %s is marked failed",
+					snapshotName, volumeID, createSnapshotsTask.Reference().Value)
 				volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, quotaInfo,
 					volumeOperationDetails.OperationDetails.TaskInvocationTimestamp,
 					createSnapshotsTask.Reference().Value, "", "", taskInvocationStatusError, errMsg, "")
@@ -4302,8 +4285,7 @@ func (m *defaultManager) BatchAttachVolumes(ctx context.Context,
 
 		if taskResults == nil {
 			return batchAttachResult, csifault.CSITaskResultEmptyFault,
-				logger.LogNewErrorf(log, "CNS returned no result for the BatchAttachVolumes task: %q, opId: %q"+
-					"; retry the operation, and if it persists check the CNS service health on vCenter",
+				logger.LogNewErrorf(log, "CNS returned no result for the BatchAttachVolumes task: %q, opId: %q",
 					taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 
@@ -4340,8 +4322,8 @@ func (m *defaultManager) BatchAttachVolumes(ctx context.Context,
 			if perVolumeMsg == "" {
 				perVolumeMsg = "no per-volume error was reported"
 			}
-			overallError = fmt.Errorf("failed to attach volumes %s to the node VM %q (opID %q): %s. Retry the "+
-				"operation", errMsg, vm.UUID, taskInfo.ActivationId, perVolumeMsg)
+			overallError = fmt.Errorf("failed to attach volumes %s to the node VM %q (opID %q): %s",
+				errMsg, vm.UUID, taskInfo.ActivationId, perVolumeMsg)
 			return batchAttachResult, csifault.CSIBatchAttachFault, overallError
 		}
 		log.Infof("BatchAttach: all volumes attached successfully with opID %s", taskInfo.ActivationId)
@@ -4411,11 +4393,10 @@ func (m *defaultManager) SyncVolume(ctx context.Context, syncVolumeSpecs []cnsty
 			// taskInfo.Error can be nil on a non-success task state; guard the dereference.
 			if taskInfo.Error == nil {
 				err = fmt.Errorf("failed to sync volume metadata with CNS: task %q ended in state %q "+
-					"without an error; retry, and if it persists check the CNS task in vCenter",
+					"without an error",
 					taskInfo.Task.Value, taskInfo.State)
 			} else {
-				err = fmt.Errorf("failed to sync volume metadata with CNS: %s. Retry; if it persists, "+
-					"check the CNS task in vCenter", taskInfo.Error.LocalizedMessage)
+				err = fmt.Errorf("failed to sync volume metadata with CNS: %s", taskInfo.Error.LocalizedMessage)
 			}
 			return csifault.CSIInternalFault, err
 		}
@@ -4509,7 +4490,7 @@ func (m *defaultManager) unregisterVolume(ctx context.Context, volumeID string, 
 		log.Errorf("%s from vCenter %q. taskID: %q",
 			msg, m.virtualCenter.Config.Host, task.Reference().Value)
 		return csifault.CSITaskInfoEmptyFault, fmt.Errorf("CNS returned no task information for the "+
-			"UnregisterVolume task of volume %q; retry the operation", volumeID)
+			"UnregisterVolume task of volume %q", volumeID)
 	}
 
 	log.Infof("processing UnregisterVolume task: %q, opId: %q",
@@ -4526,7 +4507,7 @@ func (m *defaultManager) unregisterVolume(ctx context.Context, volumeID string, 
 		log.Errorf("%s from vCenter %q. taskID: %q, opId: %q", msg,
 			m.virtualCenter.Config.Host, taskInfo.Task.Value, taskInfo.ActivationId)
 		return csifault.CSITaskResultEmptyFault, fmt.Errorf("CNS returned no result for the "+
-			"UnregisterVolume task of volume %q; retry the operation", volumeID)
+			"UnregisterVolume task of volume %q", volumeID)
 	}
 
 	volOpRes := res.GetCnsVolumeOperationResult()
@@ -4547,13 +4528,13 @@ func (m *defaultManager) unregisterVolume(ctx context.Context, volumeID string, 
 			log.Errorf("%s from vCenter %q. fault: %q, opId: %q", msg,
 				m.virtualCenter.Config.Host, fault, taskInfo.ActivationId)
 			return fault, fmt.Errorf("failed to unregister volume %q: CNS reported fault %q; "+
-				"re-registration of the volume was attempted, retry the operation", volumeID, fault)
+				"re-registration of the volume was attempted", volumeID, fault)
 		}
 		msg := "volume operation result contains fault"
 		fault := ExtractFaultTypeFromVolumeResponseResult(ctx, volOpRes)
 		log.Errorf("%s from vCenter %q. fault: %q, opId: %q", msg,
 			m.virtualCenter.Config.Host, fault, taskInfo.ActivationId)
-		return fault, fmt.Errorf("failed to unregister volume %q: %s (fault %q); retry the operation",
+		return fault, fmt.Errorf("failed to unregister volume %q: %s (fault %q)",
 			volumeID, describeFault(volOpRes.Fault), fault)
 	}
 
@@ -4739,12 +4720,12 @@ func TranslateVslmError(ctx context.Context, err error) error {
 
 	if !soap.IsSoapFault(err) {
 		return logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to query changed blocks: %v. Check connectivity to vCenter and retry", err)
+			"failed to query changed blocks: %v", err)
 	}
 	fault := soap.ToSoapFault(err).VimFault()
 	if fault == nil {
 		return logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to query changed blocks: %v. Retry the operation", err)
+			"failed to query changed blocks: %v", err)
 	}
 	switch f := fault.(type) {
 	case vim25types.FileFault:
@@ -4776,8 +4757,7 @@ func TranslateVslmError(ctx context.Context, err error) error {
 				"changeID mismatch. The caller should correct the error and resubmit the call: %v", err)
 		default:
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"vCenter reported an internal error while querying changed blocks: %v. Check the state of the "+
-					"volume and snapshot in vCenter before retrying", err)
+				"vCenter reported an internal error while querying changed blocks: %v", err)
 		}
 	case vim25types.SystemError:
 		return logger.LogNewErrorCodef(log, codes.Internal,
@@ -4809,7 +4789,7 @@ func TranslateVslmError(ctx context.Context, err error) error {
 	}
 
 	return logger.LogNewErrorCodef(log, codes.Internal,
-		"failed to query changed blocks: %v. Verify the volume and snapshot exist, then retry", err)
+		"failed to query changed blocks: %v", err)
 }
 
 // describeFault returns the fault type, localized message and, when present, the

@@ -142,14 +142,12 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		if os.IsNotExist(err) {
 			if err := os.MkdirAll(targetPath, os.FileMode(mountPermissions)); err != nil {
 				return nil, status.Errorf(codes.Internal,
-					"failed to create mount target directory %q: %v. Check kubelet permissions on the node",
-					targetPath, err)
+					"failed to create mount target directory %q: %v", targetPath, err)
 			}
 			notMnt = true
 		} else {
 			return nil, status.Errorf(codes.Internal,
-				"failed to check whether %q is already a mount point: %v. Check the node mount table and kubelet logs",
-				targetPath, err)
+				"failed to check whether %q is already a mount point: %v", targetPath, err)
 		}
 	}
 	if !notMnt {
@@ -198,21 +196,17 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		releaseLock = false
 	}
 	if err != nil {
-		const mountFailedFmt = "failed to mount NFS source %q at %q: %v. %s"
+		const mountFailedFmt = "failed to mount NFS source %q at %q: %v"
 		if os.IsPermission(err) {
-			return nil, status.Errorf(codes.PermissionDenied, mountFailedFmt, source, targetPath, err,
-				"Verify that the export allows this node's IP")
+			return nil, status.Errorf(codes.PermissionDenied, mountFailedFmt, source, targetPath, err)
 		}
 		if strings.Contains(err.Error(), "invalid argument") {
-			return nil, status.Errorf(codes.InvalidArgument, mountFailedFmt, source, targetPath, err,
-				"Verify the NFS mount options")
+			return nil, status.Errorf(codes.InvalidArgument, mountFailedFmt, source, targetPath, err)
 		}
 		if timedOut {
-			return nil, status.Errorf(codes.Internal, "%v. Verify that the export is reachable "+
-				"from the guest cluster nodes", err)
+			return nil, status.Errorf(codes.Internal, "%v", err)
 		}
-		return nil, status.Errorf(codes.Internal, mountFailedFmt, source, targetPath, err,
-			"Verify that the export exists and is reachable from the guest cluster nodes")
+		return nil, status.Errorf(codes.Internal, mountFailedFmt, source, targetPath, err)
 	}
 
 	// A read-only mount rejects chmod with EROFS. An existing volume whose context omits
@@ -222,8 +216,7 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	if mountPermissions > 0 && !hasReadOnlyMountOption(mountOptions) {
 		if err := chmodIfPermissionMismatch(targetPath, uint32(mountPermissions)); err != nil {
 			return nil, status.Errorf(codes.Internal,
-				"failed to set permissions %o on %q after mount: %v. "+
-					"Check the export's squash/permission settings or set mountPermissions to 0",
+				"failed to set permissions %o on %q after mount: %v",
 				mountPermissions, targetPath, err)
 		}
 	} else if mountPermissions == 0 {

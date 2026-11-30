@@ -48,8 +48,7 @@ const (
 	VACChangeHostLocalErrorMessage = "VolumeAttributesClass modification is not allowed: " +
 		"VAC update is not supported to or from a host local storage policy"
 	VACChangeCompatibilityCheckFailedErrorMessage = "VolumeAttributesClass modification is not allowed: " +
-		"the host-local storage policy compatibility check could not be completed; " +
-		"retry, and if the failure persists ask the vSphere administrator to check the CSI syncer logs"
+		"the host-local storage policy compatibility check could not be completed"
 )
 
 // hostLocalStorageClassAnn is "true" on StorageClasses/VACs backed by a host local policy.
@@ -287,9 +286,7 @@ func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admiss
 					allowed = false
 					result = &metav1.Status{
 						Reason: metav1.StatusReason(fmt.Sprintf(
-							"cannot verify that the VolumeAttributesClass API is served: %v. "+
-								"Retry; if it persists, check API server discovery and the guest cluster "+
-								"Kubernetes version", err)),
+							"cannot verify that the VolumeAttributesClass API is served: %v", err)),
 					}
 				} else if !served {
 					allowed = false
@@ -687,8 +684,8 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	// Validate that the VolumeSnapshot is Ready
 	if volumeSnapshot.Status == nil {
 		errMsg := fmt.Sprintf("VolumeSnapshot %s/%s has no status yet, so a linked clone cannot be created from it. "+
-			"Wait until the VolumeSnapshot reports readyToUse=true (kubectl get volumesnapshot) and retry.",
-			volumeSnapshot.Namespace, volumeSnapshot.Name)
+			"Wait until the VolumeSnapshot reports readyToUse=true (kubectl get volumesnapshot %s -n %s) and retry.",
+			volumeSnapshot.Namespace, volumeSnapshot.Name, volumeSnapshot.Name, volumeSnapshot.Namespace)
 		return &admissionv1.AdmissionResponse{
 			Allowed: false,
 			Result: &metav1.Status{
@@ -700,8 +697,8 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	// Validate that ReadyToUse is set
 	if volumeSnapshot.Status != nil && volumeSnapshot.Status.ReadyToUse == nil {
 		errMsg := fmt.Sprintf("VolumeSnapshot %s/%s has not reported status.readyToUse yet. "+
-			"Wait until it is ready (kubectl get volumesnapshot) and retry.",
-			volumeSnapshot.Namespace, volumeSnapshot.Name)
+			"Wait until it is ready (kubectl get volumesnapshot %s -n %s) and retry.",
+			volumeSnapshot.Namespace, volumeSnapshot.Name, volumeSnapshot.Name, volumeSnapshot.Namespace)
 		return &admissionv1.AdmissionResponse{
 			Allowed: false,
 			Result: &metav1.Status{
@@ -713,8 +710,8 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	// Check if the VolumeSnapshot is ready
 	if !*volumeSnapshot.Status.ReadyToUse {
 		errMsg := fmt.Sprintf("VolumeSnapshot %s/%s is not ready to use (status.readyToUse=false). "+
-			"Check status.error with kubectl describe volumesnapshot, wait until it is ready, then retry.",
-			volumeSnapshot.Namespace, volumeSnapshot.Name)
+			"Check status.error with kubectl describe volumesnapshot %s -n %s, wait until it is ready, then retry.",
+			volumeSnapshot.Namespace, volumeSnapshot.Name, volumeSnapshot.Name, volumeSnapshot.Namespace)
 		return &admissionv1.AdmissionResponse{
 			Allowed: false,
 			Result: &metav1.Status{
@@ -758,7 +755,7 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 		}
 		if *sourcePVCStorageClassName == "" {
 			errMsg := fmt.Sprintf("Source PVC %s/%s has an empty StorageClass name, so a linked clone cannot be "+
-				"validated. Set a StorageClass on the source PVC and retry.", sourcePVC.Namespace, sourcePVC.Name)
+				"validated", sourcePVC.Namespace, sourcePVC.Name)
 			return &admissionv1.AdmissionResponse{
 				Allowed: false,
 				Result: &metav1.Status{

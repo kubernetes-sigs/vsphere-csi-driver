@@ -296,7 +296,7 @@ func (r *ReconcileVKSRegisterVolume) Reconcile(ctx context.Context,
 			instance.Namespace, instance.Name, err)
 		r.setStatusError(ctx, instance,
 			fmt.Sprintf("Failed to add finalizer to VKSRegisterVolume %s/%s: %v. "+
-				"Verify API server access; the operation will be retried.",
+				"The operation will be retried.",
 				instance.Namespace, instance.Name, err))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
@@ -403,8 +403,7 @@ func (r *ReconcileVKSRegisterVolume) Reconcile(ctx context.Context,
 	case err == nil:
 		if !guestPVMatchesExpected(existingPV, supervisorPVCName, instance) {
 			msg := fmt.Sprintf("existing guest PV %q does not match the expected volumeHandle %q and "+
-				"claimRef %s/%s. Inspect the PV and the workload that owns it to verify which volume it refers to, "+
-				"then recreate the VKSRegisterVolume with matching values.",
+				"claimRef %s/%s.",
 				guestPVName, supervisorPVCName, instance.Namespace, instance.Spec.PVCName)
 			log.Errorf("VKSRegisterVolume %s/%s: %s", instance.Namespace, instance.Name, msg)
 			r.setStatusFailed(ctx, instance, msg)

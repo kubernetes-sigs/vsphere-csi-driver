@@ -486,8 +486,7 @@ func markSkippedAttachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBa
 			continue
 		}
 		err := fmt.Errorf("PVC %s is not attached with its new device backing, "+
-			"as detaching it with its previous backing did not complete. "+
-			"Check the detach task for this PVC in vCenter", pvc)
+			"as detaching it with its previous backing did not complete", pvc)
 		updateInstanceVolumeStatus(ctx, instance, volume.Name, pvc, volumeID, "", err,
 			v1alpha1.ConditionAttached, v1alpha1.ReasonAttachFailed)
 		return
@@ -520,8 +519,7 @@ func (r *Reconciler) processDetach(ctx context.Context,
 	}
 
 	if !isPresentInSameNamespace {
-		return pvcSet(volumesToDetach), fmt.Errorf("VM with instance UUID %s was not found in namespace %s. "+
-			"Verify spec.instanceUUID and that the VirtualMachine CR exists in this namespace",
+		return pvcSet(volumesToDetach), fmt.Errorf("VM with instance UUID %s was not found in namespace %s",
 			instance.Spec.InstanceUUID, instance.Namespace)
 	}
 
@@ -533,7 +531,7 @@ func (r *Reconciler) processDetach(ctx context.Context,
 	if len(volumesThatFailedToDetach) != 0 {
 		msg := "failed to detach volumes: "
 		failedVolumes := strings.Join(volumesThatFailedToDetach, ",")
-		msg += failedVolumes + ". See status.volumes for the per-volume cause and check the detach tasks in vCenter"
+		msg += failedVolumes + ". See status.volumes for the per-volume cause"
 		overallErr = errors.New(msg)
 		if len(terminalCauses) == len(volumesThatFailedToDetach) {
 			// None of the failed detaches can succeed on a retry.

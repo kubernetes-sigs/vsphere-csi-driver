@@ -591,8 +591,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				if IsVsanFileVolumeServiceEnabled && isFileVolumeRequest && !isLinkedCloneRequest {
 					if pvcName == "" || pvcNamespace == "" {
 						msg := fmt.Sprintf("CreateVolume request for supervisor PVC %s is missing the guest PVC "+
-							"name/namespace parameters, so the FVS topology override cannot be evaluated. "+
-							"Ensure the csi-provisioner runs with the --extra-create-metadata option",
+							"name/namespace parameters, so the FVS topology override cannot be evaluated",
 							supervisorPVCName)
 						log.Error(msg)
 						return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -737,8 +736,8 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			pvc, time.Duration(getProvisionTimeoutInMin(ctx))*time.Minute)
 		if !isBound {
 			unboundMsg := fmt.Sprintf("failed to wait for the supervisor PVC to become bound: %v", err)
-			msg := unboundMsg + ". Ask the vSphere administrator to check the events on the supervisor PVC " +
-				"and the StorageClass and storage quota of the vSphere Namespace; the provisioner will retry"
+			msg := unboundMsg + fmt.Sprintf(". Ask the vSphere administrator to check the events on the supervisor PVC "+
+				"%s/%s; the provisioner will retry", c.supervisorNamespace, pvc.Name)
 			log.Error(msg)
 			eventList, err := c.supervisorClient.CoreV1().Events(c.supervisorNamespace).List(ctx,
 				metav1.ListOptions{
@@ -750,8 +749,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				log.Errorf("Unable to fetch events for pvc %q/%q from supervisor cluster with err: %+v",
 					c.supervisorNamespace, pvc.Name, err)
 				return nil, csifault.CSIInternalFault, status.Errorf(codes.Internal,
-					"%s. Additionally, could not read the supervisor PVC events: %v. If this is a "+
-						"permission error, check the guest cluster RBAC on the supervisor", unboundMsg, err)
+					"%s. Additionally, could not read the supervisor PVC events: %v", unboundMsg, err)
 			}
 
 			var failureMessage string
@@ -1035,8 +1033,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 
 		err := validateGuestClusterControllerPublishVolumeRequest(ctx, req)
 		if err != nil {
-			msg := fmt.Sprintf("ControllerPublishVolume request for volume %q and node %q is invalid: %v. "+
-				"Verify the volume ID, node ID and access mode in the VolumeAttachment",
+			msg := fmt.Sprintf("ControllerPublishVolume request for volume %q and node %q is invalid: %v",
 				req.VolumeId, req.NodeId, err)
 			log.Error(msg)
 			return nil, csifault.CSIInvalidArgumentFault, status.Error(codes.Internal, msg)
@@ -1268,8 +1265,7 @@ func controllerPublishForBlockVolume(ctx context.Context, req *csi.ControllerPub
 		if !c.isAttachStillRequested(ctx, req.VolumeId, req.NodeId) {
 			msg := fmt.Sprintf("attach of volume %q to node %q was abandoned and not added to the spec of "+
 				"virtualmachine %q because it is no longer requested (the VolumeAttachment was deleted "+
-				"while the request was in progress). No action is needed unless the pod is still pending; "+
-				"then check its VolumeAttachment", req.VolumeId, req.NodeId, virtualMachine.Name)
+				"while the request was in progress)", req.VolumeId, req.NodeId, virtualMachine.Name)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.FailedPrecondition, msg)
 		}
@@ -1377,9 +1373,7 @@ func controllerPublishForBlockVolume(ctx context.Context, req *csi.ControllerPub
 							volume.DiskUUID, volume.Name, vm.Name)
 					} else {
 						if volume.Error != "" {
-							msg := fmt.Sprintf("attaching volume %q to virtualmachine %q failed with error %q. "+
-								"Check the VirtualMachine status in the Supervisor namespace and the CNS task "+
-								"for this volume",
+							msg := fmt.Sprintf("attaching volume %q to virtualmachine %q failed with error %q",
 								volume.Name, vm.Name, volume.Error)
 							log.Error(msg)
 							return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -1524,7 +1518,7 @@ func controllerPublishForFileVolume(ctx context.Context, req *csi.ControllerPubl
 		if !ok {
 			msg := fmt.Sprintf("timed out waiting for CnsFileAccessConfig instance %q to become ready. "+
 				"Last seen error on the instance: %q. Ask the vSphere administrator to check the "+
-				"CnsFileAccessConfig status and the Supervisor CSI driver logs, then retry",
+				"CnsFileAccessConfig status and the Supervisor CSI driver logs",
 				cnsFileAccessConfigInstance.Name, cnsFileAccessConfigInstanceErr)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -1874,8 +1868,7 @@ func controllerUnpublishForFileVolume(ctx context.Context, req *csi.ControllerUn
 		cnsfileaccessconfig, ok := event.Object.(*cnsfileaccessconfigv1alpha1.CnsFileAccessConfig)
 		if !ok {
 			msg := fmt.Sprintf("timed out waiting for CnsFileAccessConfig instance %q/%q to be deleted. "+
-				"Last seen error on the instance: %q. Check the CnsFileAccessConfig finalizers and the Supervisor "+
-				"CSI driver logs, then retry", c.supervisorNamespace, cnsFileAccessConfigInstanceName,
+				"Last seen error on the instance: %q", c.supervisorNamespace, cnsFileAccessConfigInstanceName,
 				cnsFileAccessConfigInstanceErr)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -2937,8 +2930,7 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 
 	if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.ListVolumes) {
 		return nil, status.Error(codes.Unimplemented,
-			"ListVolumes is not supported because the list-volumes capability is not enabled on this cluster. "+
-				"Ask the vSphere administrator to enable it")
+			"ListVolumes is not supported because the list-volumes capability is not enabled on this cluster")
 	}
 
 	start := time.Now()
@@ -3098,8 +3090,7 @@ func (c *controller) buildListVolumesCache(ctx context.Context) (*listVolumesCac
 	if vmCount == 0 && blockCount > 0 {
 		return nil, csifault.CSIInternalFault, status.Error(codes.FailedPrecondition,
 			"no VirtualMachine objects found in the Supervisor namespace while this cluster owns "+
-				"provisioned block volumes; refusing to report an empty listing. Verify the Supervisor "+
-				"VirtualMachine objects exist and can be listed; the sidecar will retry")
+				"provisioned block volumes; refusing to report an empty listing")
 	}
 
 	if legacyFileCount > 0 {

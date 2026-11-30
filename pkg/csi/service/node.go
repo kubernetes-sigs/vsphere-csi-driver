@@ -319,7 +319,7 @@ func (driver *vsphereCSIDriver) NodeGetVolumeStats(
 	volMetrics, err := driver.osUtils.GetMetrics(ctx, targetPath)
 	if err != nil {
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to get volume stats for volume %q at path %q: %v. Verify the volume is mounted on this node.",
+			"failed to get volume stats for volume %q at path %q: %v",
 			volumeID, targetPath, err)
 	}
 

@@ -503,8 +503,7 @@ func (r *ReconcileCnsRegisterVolume) resolveInFlightTaskForDelete(ctx context.Co
 
 func (r *ReconcileCnsRegisterVolume) taskVirtualCenter(ctx context.Context) (*cnsvsphere.VirtualCenter, error) {
 	if r.configInfo == nil {
-		return nil, fmt.Errorf("vCenter configuration is not loaded; " +
-			"verify the vsphere-config-secret exists and is valid")
+		return nil, fmt.Errorf("vCenter configuration is not loaded")
 	}
 	cfg, err := cnsvsphere.GetVirtualCenterConfig(ctx, r.configInfo.GetCfg())
 	if err != nil {

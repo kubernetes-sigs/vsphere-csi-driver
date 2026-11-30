@@ -293,9 +293,7 @@ func GetSVMotionPlan(ctx context.Context, client kubernetes.Interface,
 		log.Warnf("Unexpected number of accessible nodes found for storage pool %v. Expected 1 found %v",
 			storagePoolName, len(accessibleNodes))
 		if len(accessibleNodes) == 0 {
-			return nil, fmt.Errorf("the given datastore/StoragePool is not accessible from any host. " +
-				"It may be unmounted or its host may be in maintenance mode; " +
-				"mount the datastore or exit maintenance mode")
+			return nil, fmt.Errorf("the given datastore/StoragePool is not accessible from any host")
 		}
 		// If datastore is accessible from multiple host, ignore the error.
 	}
@@ -360,7 +358,7 @@ func getSPForPVCPlacement(ctx context.Context,
 		return assignedSP, fmt.Errorf("failed to find a StoragePool that satisfies all placement criteria "+
 			"for PVC %s/%s "+
 			"(StoragePool type %s, compatibility with the PVC's StorageClass, health, accessibility from the "+
-			"candidate hosts, and free capacity); check the StoragePool status and free space",
+			"candidate hosts, and free capacity)",
 			curPVC.Namespace, curPVC.Name, spType)
 	}
 
@@ -399,7 +397,7 @@ func getSPForPVCPlacement(ctx context.Context,
 			stampPVCWithError(ctx, client, curPVC, notEnoughResErr)
 		}
 		return assignedSP, fmt.Errorf("failed to find a compatible StoragePool for PVC %s/%s because of volume placement "+
-			"constraints; review the PVC's placement requirements against the available StoragePools",
+			"constraints",
 			curPVC.Namespace, curPVC.Name)
 	}
 
@@ -666,8 +664,7 @@ func PlacePVConStoragePool(ctx context.Context, client kubernetes.Interface,
 	if len(sps.Items) == 0 {
 		// There is no available storage pools.
 		stampPVCWithError(ctx, client, curPVC, notEnoughResErr)
-		return fmt.Errorf("failed to find any StoragePool for PVC %s/%s; verify that vSAN Direct or vSAN-SNA "+
-			"StoragePools exist and are healthy", curPVC.Namespace, curPVC.Name)
+		return fmt.Errorf("failed to find any StoragePool for PVC %s/%s", curPVC.Namespace, curPVC.Name)
 	}
 
 	hostNames, err := getHostCandidates(ctx, curPVC, tops)
@@ -680,8 +677,7 @@ func PlacePVConStoragePool(ctx context.Context, client kubernetes.Interface,
 	if len(hostNames) == 0 {
 		// There are no candidate hosts available.
 		stampPVCWithError(ctx, client, curPVC, notEnoughResErr)
-		return fmt.Errorf("failed to find any candidate node for PVC %s/%s; verify that nodes are Ready and "+
-			"match the PVC's topology requirements", curPVC.Namespace, curPVC.Name)
+		return fmt.Errorf("failed to find any candidate node for PVC %s/%s", curPVC.Namespace, curPVC.Name)
 	}
 
 	log.Infof("filtered host candidates: %v", hostNames)

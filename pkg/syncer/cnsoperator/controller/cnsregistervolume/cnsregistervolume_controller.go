@@ -469,7 +469,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		log.Errorf("Failed to add finalizer to CnsRegisterVolume instance: %q. Err: %+v", instance.Name, err)
 		setInstanceError(ctx, r, instance,
 			fmt.Sprintf("Failed to add finalizer %q to CnsRegisterVolume %s/%s: %v. "+
-				"Check API server connectivity and RBAC; the operation will be retried.",
+				"The operation will be retried.",
 				cnsoperatortypes.CNSRegisterVolumeFinalizer, instance.Namespace, instance.Name, err))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
@@ -621,8 +621,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		if found {
 			if pvName != staticPvNamePrefix+volInfo.VolumeID.Id {
 				msg := fmt.Sprintf("PV %q with volume ID %q for volume path %q "+
-					"is already present. Cannot create multiple PVs for the same disk; "+
-					"verify whether the existing PV already serves this disk, or use a different disk.", pvName, volInfo.VolumeID.Id,
+					"is already present. Cannot create multiple PVs for the same disk.", pvName, volInfo.VolumeID.Id,
 					instance.Spec.DiskURLPath)
 				log.Errorf(msg)
 				setInstanceError(ctx, r, instance, msg)
@@ -659,8 +658,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			if err := r.persistCnsExecution(ctx, instance, "", ""); err != nil {
 				return reconcile.Result{RequeueAfter: timeout}, nil
 			}
-			msg := fmt.Sprintf("CNS volume %s was not found. "+
-				"Verify the volume exists in CNS and was not deleted.", volumeID)
+			msg := fmt.Sprintf("CNS volume %s was not found.", volumeID)
 			log.Error(msg)
 			setInstanceError(ctx, r, instance, msg)
 			return reconcile.Result{RequeueAfter: timeout}, nil
@@ -1075,8 +1073,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		} else {
 			log.Errorf("PVC %s has no storage request and DataSourceRef is not supported", pvc.Namespace+"/"+pvc.Name)
 			setInstanceError(ctx, r, instance,
-				fmt.Sprintf("PVC %s has a DataSourceRef but no storage request. "+
-					"Set spec.resources.requests.storage on the PVC to match the volume size.",
+				fmt.Sprintf("PVC %s has a DataSourceRef but no storage request.",
 					pvc.Namespace+"/"+pvc.Name))
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
@@ -1151,9 +1148,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	if pv.Status.Phase == v1.VolumeBound && isPVClaimedByOtherPVC(pv, instance) {
 		log.Errorf("Duplicate Request. There already exists a PV: %s which is bound", pvName)
 		setInstanceError(ctx, r, instance,
-			fmt.Sprintf("PV %q is already bound to a different PVC. Use a different volume, "+
-				"or inspect the existing PV and PVC to verify that spec.volumeID, spec.pvcName and "+
-				"spec.diskURLPath are correct.", pvName))
+			fmt.Sprintf("PV %q is already bound to a different PVC.", pvName))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
 	// A host-local PV that already exists may have been created before the host pin existed; add
@@ -1401,7 +1396,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			pvc, err = setBackingDiskAnnotation(ctx, k8sclient, instance, pvc)
 			if err != nil {
 				msg := fmt.Sprintf("Failed to update the backing disk type annotation on PVC %s/%s: %v. "+
-					"Verify API server access; the operation will be retried.",
+					"The operation will be retried.",
 					instance.Namespace, instance.Spec.PvcName, err)
 				setInstanceError(ctx, r, instance, msg)
 				return reconcile.Result{RequeueAfter: timeout}, nil
@@ -1687,8 +1682,7 @@ func validateCnsRegisterVolumeSpec(ctx context.Context, instance *cnsregistervol
 			if found {
 				if pvName != staticPvNamePrefix+instance.Spec.VolumeID {
 					msg = fmt.Sprintf("PV %q with volume ID %q "+
-						"is already present. Cannot create multiple PVs for the same volume ID; "+
-						"verify whether the existing PV already serves this volume.", pvName, instance.Spec.VolumeID)
+						"is already present. Cannot create multiple PVs for the same volume ID.", pvName, instance.Spec.VolumeID)
 				}
 			}
 		}
@@ -1858,8 +1852,8 @@ func validatePVCCapacityMatchesBackendFCD(pvc *v1.PersistentVolumeClaim, capacit
 	if pvcCapacityInMB == capacityInMb || pvcCapacityInMB == capacityInMb+1 {
 		return nil
 	}
-	return fmt.Errorf("PVC %s requests %d MiB, which does not match the backing FCD size of %d MiB. "+
-		"Set the PVC storage request to the FCD size.", pvc.Namespace+"/"+pvc.Name, pvcCapacityInMB, capacityInMb)
+	return fmt.Errorf("PVC %s requests %d MiB, which does not match the backing FCD size of %d MiB",
+		pvc.Namespace+"/"+pvc.Name, pvcCapacityInMB, capacityInMb)
 }
 
 // clearStaleDeleteOperationRecord drops any "delete-<volumeID>" CnsVolumeOperationRequest left
