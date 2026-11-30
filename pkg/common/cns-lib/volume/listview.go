@@ -197,7 +197,7 @@ func (l *ListViewImpl) createListView(ctx context.Context, tasks []types.Managed
 	log := logger.GetLogger(ctx)
 	vc := l.vc()
 	if err := vc.Connect(ctx); err != nil {
-		// Connect's error already names the vCenter and carries the connectivity/credentials advice.
+		// Connect's error already names the vCenter.
 		return logger.LogNewErrorf(log, "%+v", err)
 	} else {
 		log.Debugf("connection to vc successful")

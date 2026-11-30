@@ -1516,7 +1516,7 @@ func controllerPublishForFileVolume(ctx context.Context, req *csi.ControllerPubl
 		event := <-watchCnsFileAccessConfig.ResultChan()
 		cnsfileaccessconfig, ok := event.Object.(*cnsfileaccessconfigv1alpha1.CnsFileAccessConfig)
 		if !ok {
-			msg := fmt.Sprintf("timed out waiting for CnsFileAccessConfig instance %q to become ready. "+
+			msg := fmt.Sprintf("failed or timed out waiting for CnsFileAccessConfig instance %q to become ready. "+
 				"Last seen error on the instance: %q. Ask the vSphere administrator to check the "+
 				"CnsFileAccessConfig status and the Supervisor CSI driver logs",
 				cnsFileAccessConfigInstance.Name, cnsFileAccessConfigInstanceErr)
@@ -1867,7 +1867,7 @@ func controllerUnpublishForFileVolume(ctx context.Context, req *csi.ControllerUn
 		event := <-watchCnsFileAccessConfig.ResultChan()
 		cnsfileaccessconfig, ok := event.Object.(*cnsfileaccessconfigv1alpha1.CnsFileAccessConfig)
 		if !ok {
-			msg := fmt.Sprintf("timed out waiting for CnsFileAccessConfig instance %q/%q to be deleted. "+
+			msg := fmt.Sprintf("failed or timed out waiting for CnsFileAccessConfig instance %q/%q to be deleted. "+
 				"Last seen error on the instance: %q", c.supervisorNamespace, cnsFileAccessConfigInstanceName,
 				cnsFileAccessConfigInstanceErr)
 			log.Error(msg)

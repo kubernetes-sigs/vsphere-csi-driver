@@ -562,8 +562,7 @@ func ReadConfig(ctx context.Context, config io.Reader) (*Config, error) {
 	cfg := &Config{}
 	if err := gcfg.FatalOnly(gcfg.ReadInto(cfg, config)); err != nil {
 		log.Errorf("error while reading config file: %+v", err)
-		return nil, fmt.Errorf("failed to parse the vSphere config (csi-vsphere.conf), "+
-			"correct its syntax: %w", err)
+		return nil, fmt.Errorf("failed to parse the vSphere config (csi-vsphere.conf): %w", err)
 	}
 	if err := buildVirtualCenterMap(ctx, cfg); err != nil {
 		return nil, err

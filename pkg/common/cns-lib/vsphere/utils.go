@@ -404,8 +404,12 @@ func GetCandidateDatastoresInCluster(ctx context.Context, vc *VirtualCenter, clu
 		}
 	}
 	if len(sharedDatastores) == 0 && len(vsanDirectDatastores) == 0 {
-		return nil, nil, fmt.Errorf("no candidate datastores were found: no shared or vSAN Direct datastore " +
-			"is accessible from the hosts of the Kubernetes cluster")
+		dsKind := "shared datastore"
+		if includevSANDirectDatastores {
+			dsKind = "shared or vSAN Direct datastore"
+		}
+		return nil, nil, fmt.Errorf("no candidate datastores were found: no %s is accessible from the hosts "+
+			"of vCenter cluster %q", dsKind, clusterID)
 	}
 	log.Debugf("Found shared datastores: %+v and vSAN Direct datastores: %+v", sharedDatastores,
 		vsanDirectDatastores)

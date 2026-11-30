@@ -1035,7 +1035,8 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			// No topology labels present in the topologyRequirement
 			if isWorkloadDomainIsolationEnabled {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal,
-					"volume provisioning request received without topologyRequirement")
+					"volume provisioning request has no zone or hostname key in the preferred topologies "+
+						"of the topologyRequirement")
 			}
 			if len(clusterMoIds) > 1 {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
@@ -2060,7 +2061,8 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 			// FSS Workload_Domain_Isolation_Supported is enabled.
 
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"volume provisioning request received without topologyRequirement for the file volume")
+				"volume provisioning request has no zone or hostname key in the preferred topologies "+
+					"of the topologyRequirement for the file volume")
 		}
 	} else {
 		// Workload domain isolation feature is disabled, continue volume provisioning with original logic
@@ -2466,7 +2468,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"volumeAttachment %q already has the attached status as true. "+
 					"Assuming this attach request is a duplicate caused by a force sync from the CSI attacher; "+
-					"the existing attachment is left unchanged and the attacher reconciles its status",
+					"the existing attachment is left unchanged",
 				volumeAttachment.Name)
 		}
 
@@ -2520,7 +2522,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		err = vc.Connect(ctx)
 		if err != nil {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"cannot attach disk: %v", err)
+				"failed to connect to vCenter %s while attaching disk: %v", vCenterHost, err)
 		}
 
 		podVM, err := getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, vmuuid)
@@ -2674,7 +2676,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				err = vc.Connect(ctx)
 				if err != nil {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"cannot detach disk: %v", err)
+						"failed to connect to vCenter %s while detaching disk: %v", vCenterHost, err)
 				}
 				podVM, err := getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, vmuuid)
 				if err != nil {
@@ -2742,7 +2744,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 						err = vc.Connect(ctx)
 						if err != nil {
 							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"cannot detach disk: %v", err)
+								"failed to connect to vCenter %s while detaching disk: %v", vCenterHost, err)
 						}
 						isStillAttached := false
 						timeout := 4 * time.Minute
@@ -2810,8 +2812,8 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 										log.Errorf("failed to check the power state of pod vm: %q, error: %v",
 											podVM.Reference(), powerstateErr)
 										return nil, csifault.CSIInternalFault, fmt.Errorf("volume %q is still attached to "+
-											"node %q and podVM %q because the power state of the Pod VM could not be checked: %v. "+
-											"The detach will be retried",
+											"node %q and podVM %q; the detach cannot proceed because the power state of the "+
+											"Pod VM could not be checked: %v",
 											req.VolumeId, req.NodeId, podVM.Reference().String(), powerstateErr)
 									}
 									log.Infof("power state of pod vm: %q is %q", podVM.Reference(), podvmpowerstate)
@@ -3569,7 +3571,7 @@ func checkMigrationTerminalConditions(
 		}
 		return nil, status.Errorf(codes.InvalidArgument,
 			"Mobility Controller found migration to storage policy %s infeasible for volume %s%s. "+
-				"Revert the PVC to its previous VolumeAttributesClass",
+				"Set the PVC to a different VolumeAttributesClass",
 			targetPolicyID, volumeID, detail), true
 	}
 	return nil, nil, false

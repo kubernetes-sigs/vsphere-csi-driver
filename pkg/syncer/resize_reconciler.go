@@ -282,7 +282,7 @@ func patchPVCStatus(ctx context.Context,
 	supervisorClient kubernetes.Interface) (*v1.PersistentVolumeClaim, error) {
 	patchBytes, err := createPVCPatch(oldPVC, newPVC)
 	if err != nil {
-		return nil, fmt.Errorf("failed to patch supervisor cluster PVC %q in namespace %s: %v",
+		return nil, fmt.Errorf("failed to build the status patch for supervisor cluster PVC %q in namespace %s: %v",
 			oldPVC.Name, oldPVC.Namespace, err)
 	}
 

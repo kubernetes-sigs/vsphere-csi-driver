@@ -2020,8 +2020,8 @@ func TestValidateCnsRegisterVolumeSpecWithBothVolumeIDAndDiskURLPathCapabilityDi
 	isSharedDiskEnabled = false
 	isVSphereDPLPModernAppEnabled = false
 	err := validateCnsRegisterVolumeSpec(context.TODO(), instance)
-	assert.EqualError(t, err, "VolumeID and DiskURLPath cannot be specified together. "+
-		"Specify only one of spec.volumeID or spec.diskURLPath.")
+	assert.EqualError(t, err, "VolumeID and DiskURLPath cannot be specified together unless the "+
+		"VSphereDPLPModernApp capability is enabled on the Supervisor")
 }
 
 // TestConstructCreateSpecForInstanceWithBothVolumeIDAndDiskURLPathCapabilityEnabled verifies that

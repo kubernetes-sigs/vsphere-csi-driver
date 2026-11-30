@@ -2602,7 +2602,7 @@ func (m *defaultManager) QueryVolumeInfo(ctx context.Context,
 			return nil, err
 		}
 		if taskResult == nil {
-			return nil, logger.LogNewErrorf(log, "CNS returned no result for the DeleteVolume task: %q, opID: %q",
+			return nil, logger.LogNewErrorf(log, "CNS returned no result for the QueryVolumeInfo task: %q, opID: %q",
 				taskInfo.Task.Value, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()

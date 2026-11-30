@@ -331,6 +331,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		go common.ComputeDatastoreMapForBlockVolumes(authMgr, config.Global.CSIAuthCheckIntervalInMin)
 	}
 	allVCentersSupportvSANFileService := true
+	var vCentersWithoutvSANFileService []string
 	allVCentersSupportCnsTransaction := true
 	for _, vcconfig := range c.managers.VcenterConfigs {
 		isvSANFileServicesSupported, err := c.managers.VcenterManager.IsvSANFileServicesSupported(ctx,
@@ -341,6 +342,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 		if !isvSANFileServicesSupported {
 			allVCentersSupportvSANFileService = false
+			vCentersWithoutvSANFileService = append(vCentersWithoutvSANFileService, vcconfig.Host)
 		}
 
 		isCnsTransactionSupported, err := c.managers.VcenterManager.IsCnsTransactionSupported(ctx,
@@ -354,8 +356,9 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 	}
 	if !allVCentersSupportvSANFileService {
-		return logger.LogNewErrorf(log, "vSAN file service is not supported on one or more of the configured vCenters. "+
-			"The controller cannot start until every configured vCenter supports vSAN file service.")
+		return logger.LogNewErrorf(log, "vSAN file service is not supported on the configured vCenters %s. "+
+			"The controller cannot start until every configured vCenter supports vSAN file service.",
+			strings.Join(vCentersWithoutvSANFileService, ", "))
 	}
 
 	// CSI Transaction Support requires both FSS to be enabled AND all vCenters to support CNS transactions
@@ -1008,7 +1011,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 					scParams.StoragePolicyName, vcHost)
 			}
 			sharedDatastores, err = c.nodeMgr.GetSharedDatastoresInK8SCluster(ctx)
-			if err != nil || len(sharedDatastores) == 0 {
+			if err != nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to get shared datastores in kubernetes cluster. Error: %+v", err)
 			}
@@ -1589,7 +1592,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				if isvSANFileServicesDisabledInAllVCs {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.FailedPrecondition,
 						"file volume creation is not possible because vSAN file service is not supported "+
-							"on the configured vCenter")
+							"on any of the configured vCenters")
 				}
 				return c.createFileVolume(ctx, req)
 			} else {
@@ -2249,7 +2252,7 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 				"threshold: %d, and completely out of sync.", len(volIDsInK8s), len(CNSVolumesforListVolume),
 				cfg.Global.ListVolumeThreshold)
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"number of Kubernetes volumes (%d) differs from number of CNS volumes (%d) by more than "+
+				"number of Kubernetes volumes (%d) exceeds number of CNS volumes (%d) by more than "+
 					"the list-volume-threshold (%d)",
 				len(volIDsInK8s), len(CNSVolumesforListVolume), cfg.Global.ListVolumeThreshold)
 		}

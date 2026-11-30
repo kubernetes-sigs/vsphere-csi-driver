@@ -1241,7 +1241,7 @@ func GetVirtualCenterInstanceForVCenterHost(ctx context.Context, vcHost commonty
 	if reconnect {
 		err := vc.Connect(ctx)
 		if err != nil {
-			// Connect's error already names the vCenter and carries the troubleshooting advice.
+			// Connect's error already names the vCenter.
 			return nil, logger.LogNewErrorf(log, "%v", err)
 		}
 	}

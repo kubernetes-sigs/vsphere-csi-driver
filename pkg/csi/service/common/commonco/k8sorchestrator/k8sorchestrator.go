@@ -425,7 +425,7 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 		}
 		operationMode = guestInitParams.OperationMode
 	} else {
-		return nil, fmt.Errorf("internal error: unexpected orchestrator parameters for cluster flavor %q",
+		return nil, fmt.Errorf("internal error: unsupported cluster flavor %q",
 			controllerClusterFlavor)
 	}
 

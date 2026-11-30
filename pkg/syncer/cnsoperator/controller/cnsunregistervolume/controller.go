@@ -468,7 +468,8 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		faultType, err := volMgr.UnregisterVolume(ctx, params.volumeID, unregDisk)
 		if err != nil {
 			log.Error("failed to unregister CNS volume with error ", err)
-			return faultType, fmt.Errorf("CNS unregister request failed: %v", err)
+			return faultType, fmt.Errorf("CNS unregister request for volume %q failed: %v",
+				params.volumeID, err)
 		}
 	}
 

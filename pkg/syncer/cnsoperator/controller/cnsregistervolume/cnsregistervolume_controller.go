@@ -1653,8 +1653,8 @@ func validateCnsRegisterVolumeSpec(ctx context.Context, instance *cnsregistervol
 	// is active on the Supervisor; on older Supervisors the original rejection is preserved.
 	if instance.Spec.VolumeID != "" && instance.Spec.DiskURLPath != "" {
 		if !isVSphereDPLPModernAppEnabled {
-			return errors.New("VolumeID and DiskURLPath cannot be specified together. " +
-				"Specify only one of spec.volumeID or spec.diskURLPath.")
+			return errors.New("VolumeID and DiskURLPath cannot be specified together unless the " +
+				"VSphereDPLPModernApp capability is enabled on the Supervisor")
 		}
 		// Capability is active: both fields are valid. The single-field checks below
 		// (AccessMode requirement, duplicate-PV lookup) do not apply to this path.

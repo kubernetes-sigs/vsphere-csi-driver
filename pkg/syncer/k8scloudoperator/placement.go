@@ -355,11 +355,10 @@ func getSPForPVCPlacement(ctx context.Context,
 		if onlinePlacement {
 			stampPVCWithError(ctx, client, curPVC, notEnoughResErr)
 		}
-		return assignedSP, fmt.Errorf("failed to find a StoragePool that satisfies all placement criteria "+
-			"for PVC %s/%s "+
-			"(StoragePool type %s, compatibility with the PVC's StorageClass, health, accessibility from the "+
-			"candidate hosts, and free capacity)",
-			curPVC.Namespace, curPVC.Name, spType)
+		return assignedSP, fmt.Errorf("failed to find a StoragePool for PVC %s/%s that is of a supported "+
+			"type, compatible with the PVC's StorageClass, healthy, accessible from the candidate hosts, "+
+			"not under disk decommission, and has enough free capacity",
+			curPVC.Namespace, curPVC.Name)
 	}
 
 	xCapPendingSet := make(map[string]bool)

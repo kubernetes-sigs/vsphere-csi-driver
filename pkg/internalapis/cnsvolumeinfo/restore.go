@@ -123,8 +123,8 @@ func (volumeInfo *volumeInfo) PrecheckRestore(ctx context.Context, volumeID, nam
 			"attempt of this restore", volumeID, key)
 		return nil
 	default:
-		return fmt.Errorf("CnsVolumeInfo %s of volume %q is live, which means the volume is already registered "+
-			"in this cluster, but restore needs a deleted volume. Verify that the volume ID is correct and "+
+		return fmt.Errorf("CnsVolumeInfo %s of volume %q is live, which means the volume is already known to this "+
+			"cluster, but restore needs a deleted volume. Verify that the volume ID is correct and "+
 			"inspect the existing PV and PVC of the volume before registering it again", key, volumeID)
 	}
 	lookup, err := volumeInfo.findDeletedVolumeInfo(ctx, volumeID, namespace)
