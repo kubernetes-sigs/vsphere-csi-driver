@@ -196,6 +196,111 @@ func TestNewNFSSnapshotRejectsHash(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestNewNFSSnapshotRejectsUnsafeOverrides(t *testing.T) {
+	vol := &nfsVolume{server: "10.0.0.1", baseDir: "export", subDir: "pvc-1", uuid: "pvc-1"}
+	tests := []struct {
+		name   string
+		snap   string
+		params map[string]string
+	}{
+		{name: "snapshot name is dot", snap: "."},
+		{name: "snapshot name is parent", snap: ".."},
+		{name: "snapshot name contains a slash", snap: "a/b"},
+		{name: "share escapes the export", snap: "snap-1", params: map[string]string{paramShare: "../export"}},
+		{name: "server is not a host", snap: "snap-1", params: map[string]string{paramServer: "../nfs"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newNFSSnapshot(tc.snap, tc.params, vol)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestGetNfsSnapFromID(t *testing.T) {
+	good := VolumeIDPrefix + "10.0.0.1#export#snap-1#snap-1#pvc-1"
+	tests := []struct {
+		name    string
+		id      string
+		errPart string
+	}{
+		{name: "valid snapshot", id: good},
+		{name: "valid snapshot without prefix", id: "10.0.0.1#export#snap-1#snap-1#pvc-1"},
+		{name: "empty uuid deletes the share mount", id: VolumeIDPrefix + "10.0.0.1#export###pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid is dot", id: VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid is parent", id: VolumeIDPrefix + "10.0.0.1#export#..#..#pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid contains a slash", id: VolumeIDPrefix + "10.0.0.1#export#a/b#a/b#pvc-1", errPart: "must not contain"},
+		{name: "source contains a slash", id: VolumeIDPrefix + "10.0.0.1#export#snap-1#snap-1#a/b", errPart: "source volume"},
+		{name: "share escapes", id: VolumeIDPrefix + "10.0.0.1#../export#snap-1#snap-1#pvc-1", errPart: "baseDir"},
+		{name: "server is not a host", id: VolumeIDPrefix + "not a server#export#snap-1#snap-1#pvc-1", errPart: "server"},
+		{name: "too short", id: "snap-1", errPart: "failed to create"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := getNfsSnapFromID(tc.id)
+			if tc.errPart != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.errPart)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.1", got.server)
+			require.Equal(t, "export", got.baseDir)
+			require.Equal(t, "snap-1", got.uuid)
+			require.Equal(t, "pvc-1", got.src)
+		})
+	}
+}
+
+func TestDeleteSnapshotRejectsUnsafeIDs(t *testing.T) {
+	ids := []string{
+		VolumeIDPrefix + "10.0.0.1#export###pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#..#..#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#a/b#a/b#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#../export#snap-1#snap-1#pvc-1",
+	}
+	for _, id := range ids {
+		t.Run(id, func(t *testing.T) {
+			cs, workDir := newTestControllerServer(t)
+			other := seedVolume(t, workDir, "pvc-1", "pvc-1")
+
+			resp, err := cs.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: id})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.FileExists(t, filepath.Join(other, "data.txt"))
+			require.DirExists(t, workDir)
+		})
+	}
+}
+
+func TestDeleteSnapshotRemovesOnlyTheSnapshot(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	params := map[string]string{"server": "10.0.0.1", "share": "/export"}
+	src, err := newNFSVolume("pvc-src", 0, params, "")
+	require.NoError(t, err)
+	sourceDir := seedVolume(t, workDir, "pvc-src", "pvc-src")
+
+	created, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-1", SourceVolumeId: src.id,
+	})
+	require.NoError(t, err)
+
+	_, err = cs.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{
+		SnapshotId: created.Snapshot.SnapshotId,
+	})
+	require.NoError(t, err)
+	require.NoDirExists(t, filepath.Join(workDir, "snap-1", "snap-1"))
+	require.FileExists(t, filepath.Join(sourceDir, "data.txt"))
+}
+
+func TestPathIsStrictlyInside(t *testing.T) {
+	require.True(t, pathIsStrictlyInside("/tmp/nfsdriver/snap-1", "/tmp/nfsdriver/snap-1/snap-1"))
+	require.False(t, pathIsStrictlyInside("/tmp/nfsdriver", "/tmp/nfsdriver"))
+	require.False(t, pathIsStrictlyInside("/tmp/nfsdriver/snap-1", "/tmp/nfsdriver"))
+	require.False(t, pathIsStrictlyInside("/tmp", "/"))
+}
+
 func TestIsValidVolumeCapabilities(t *testing.T) {
 	rwx := csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER
 

@@ -345,6 +345,31 @@ func validateSubDir(subDir string) error {
 	return nil
 }
 
+// validateSnapComponent checks a snapshot name or source volume name. Both become a single
+// directory under the controller's scratch mount, so they must not be the share root, a
+// traversal, or contain a slash.
+func validateSnapComponent(name, value string) error {
+	if strings.Contains(value, "/") {
+		return fmt.Errorf("%s %q must not contain \"/\"", name, value)
+	}
+	if err := validateSubDir(value); err != nil {
+		return fmt.Errorf("%s %q: %v", name, value, err)
+	}
+	return nil
+}
+
+// pathIsStrictlyInside reports whether target is a path strictly below root. A target that
+// is the root itself, or that escapes it, is not inside.
+func pathIsStrictlyInside(root, target string) bool {
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // validateIDComponent rejects a value that cannot be safely embedded in a CSI volume or
 // snapshot ID. IDs are joined with separator and split on it again by getNfsVolFromID, so a
 // component containing separator would be decoded as different (possibly unrelated)

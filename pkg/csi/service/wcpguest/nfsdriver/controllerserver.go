@@ -265,6 +265,11 @@ func (cs *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 		}()
 
 		internalVolumePath := getInternalVolumePath(cs.Driver.workingMountDir, nfsVol)
+		mountPath := getInternalMountPath(cs.Driver.workingMountDir, nfsVol)
+		if !pathIsStrictlyInside(mountPath, internalVolumePath) {
+			return nil, status.Errorf(codes.Internal,
+				"refusing to delete %q, which is not inside mount %q", internalVolumePath, mountPath)
+		}
 
 		if strings.EqualFold(nfsVol.onDelete, archive) {
 			if err = archiveVolumeDir(cs.Driver, nfsVol, internalVolumePath); err != nil {
@@ -454,6 +459,11 @@ func (cs *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteS
 
 	// delete snapshot archive
 	internalVolumePath := getInternalVolumePath(cs.Driver.workingMountDir, vol)
+	mountPath := getInternalMountPath(cs.Driver.workingMountDir, vol)
+	if !pathIsStrictlyInside(mountPath, internalVolumePath) {
+		return nil, status.Errorf(codes.Internal,
+			"refusing to delete %q, which is not inside mount %q", internalVolumePath, mountPath)
+	}
 	klog.V(2).Infof("Removing snapshot archive at %v", internalVolumePath)
 	if err = os.RemoveAll(internalVolumePath); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to delete subdirectory: %v", err)
@@ -711,6 +721,11 @@ func archiveVolumeDir(d *Driver, nfsVol *nfsVolume, internalVolumePath string) e
 	klog.V(2).Infof("archiving subdirectory %s --> %s", internalVolumePath, archivedInternalVolumePath)
 	if d.removeArchivedVolumePath {
 		klog.V(2).Infof("removing archived subdirectory at %v", archivedInternalVolumePath)
+		mountPath := getInternalMountPath(d.workingMountDir, nfsVol)
+		if !pathIsStrictlyInside(mountPath, archivedInternalVolumePath) {
+			return status.Errorf(codes.Internal,
+				"refusing to delete %q, which is not inside mount %q", archivedInternalVolumePath, mountPath)
+		}
 		if err := os.RemoveAll(archivedInternalVolumePath); err != nil {
 			return status.Errorf(codes.Internal, "failed to delete archived subdirectory %s: %v",
 				archivedInternalVolumePath, err)
@@ -747,8 +762,11 @@ func newNFSSnapshot(name string, params map[string]string, vol *nfsVolume) (*nfs
 		}
 	}
 
-	if server == "" {
-		return nil, fmt.Errorf("%v is a required parameter", paramServer)
+	if err := validateServer(server); err != nil {
+		return nil, err
+	}
+	if err := validatePath(baseDir); err != nil {
+		return nil, fmt.Errorf("invalid share %q: %v", baseDir, err)
 	}
 	snapshot := &nfsSnapshot{
 		server:  server,
@@ -763,6 +781,12 @@ func newNFSSnapshot(name string, params map[string]string, vol *nfsVolume) (*nfs
 	}
 	if snapshot.src == "" {
 		return nil, fmt.Errorf("missing required source volume name")
+	}
+	if err := validateSnapComponent("snapshot name", snapshot.uuid); err != nil {
+		return nil, err
+	}
+	if err := validateSnapComponent("source volume name", snapshot.src); err != nil {
+		return nil, err
 	}
 	for name, value := range map[string]string{
 		paramServer: snapshot.server, paramShare: snapshot.baseDir,
@@ -980,17 +1004,29 @@ func getNfsVolFromID(id string) (*nfsVolume, error) {
 //	snapshot-016f784f-...#pvc-4bcbf944-b6f7-4bd0-b50f-3c3dd00efc64
 func getNfsSnapFromID(id string) (*nfsSnapshot, error) {
 	segments := strings.Split(strings.TrimPrefix(id, VolumeIDPrefix), separator)
-	if len(segments) == totalIDSnapElements {
-		return &nfsSnapshot{
-			id:      id,
-			server:  segments[idSnapServer],
-			baseDir: segments[idSnapBaseDir],
-			src:     segments[idSnapArchiveName],
-			uuid:    segments[idSnapUUID],
-		}, nil
+	if len(segments) != totalIDSnapElements {
+		return nil, fmt.Errorf("failed to create nfsSnapshot from snapshot ID")
 	}
-
-	return &nfsSnapshot{}, fmt.Errorf("failed to create nfsSnapshot from snapshot ID")
+	snap := &nfsSnapshot{
+		id:      id,
+		server:  segments[idSnapServer],
+		baseDir: segments[idSnapBaseDir],
+		src:     segments[idSnapArchiveName],
+		uuid:    segments[idSnapUUID],
+	}
+	if err := validateServer(snap.server); err != nil {
+		return nil, err
+	}
+	if err := validatePath(snap.baseDir); err != nil {
+		return nil, fmt.Errorf("invalid baseDir %q: %v", snap.baseDir, err)
+	}
+	if err := validateSnapComponent("snapshot uuid", snap.uuid); err != nil {
+		return nil, err
+	}
+	if err := validateSnapComponent("source volume", snap.src); err != nil {
+		return nil, err
+	}
+	return snap, nil
 }
 
 // isValidVolumeCapabilities validates the given VolumeCapability array is valid
