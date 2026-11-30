@@ -284,8 +284,12 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 				cfg.WebHookConfig.Port = defaultWebhookServerPort
 			}
 			server = &http.Server{
-				Addr:      fmt.Sprintf(":%v", cfg.WebHookConfig.Port),
-				TLSConfig: newWebhookTLSConfig(ctx, certs),
+				Addr:              fmt.Sprintf(":%v", cfg.WebHookConfig.Port),
+				TLSConfig:         newWebhookTLSConfig(ctx, certs),
+				ReadHeaderTimeout: webhookReadHeaderTimeout,
+				ReadTimeout:       webhookReadTimeout,
+				WriteTimeout:      webhookWriteTimeout,
+				IdleTimeout:       webhookIdleTimeout,
 			}
 			// Define http server and server handler.
 			mux := http.NewServeMux()
