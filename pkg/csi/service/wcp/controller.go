@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,7 +30,6 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/fsnotify/fsnotify"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/units"
 	"github.com/vmware/govmomi/vim25/types"
@@ -59,6 +57,7 @@ import (
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -284,6 +283,15 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.HostLocalStorageSupport, "", "")
 	}
+	// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory used by
+	// ListVolumes. Restart the controller when it flips to enabled. The watcher is keyed on the
+	// latched startup value, not on a fresh capability read: a fresh read can already see the
+	// capability enabled, which would skip the watcher and leave this process running with the
+	// inventory it chose while the capability was still disabled.
+	if !commonco.ContainerOrchestratorUtility.IsPodVMV2EnabledAtStartup(ctx) {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
+			common.PodVMV2Support, "", "")
+	}
 	if idempotencyHandlingEnabled {
 		log.Info("CSI Volume manager idempotency handling feature flag is enabled.")
 		operationStore, err = cnsvolumeoperationrequest.InitVolumeOperationRequestInterface(ctx,
@@ -355,9 +363,11 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		log.Info("Initialized CBTConfig Kubernetes client")
 	}
 
-	// Dynamic client is needed by both FVS (FileVolume CR operations) and the per-namespace
-	// network provider path (NetworkSettings CR lookups for FVS routing).
-	if isVsanFileVolumeServiceFSSEnabled || isPerNamespaceNetworkProvidersFSSEnabled {
+	// Dynamic client is needed by FVS (FileVolume CR operations), the per-namespace network
+	// provider path (NetworkSettings CR lookups for FVS routing) and, with HostLocalStorage +
+	// PodVM v2, host-local WaitForFirstConsumer provisioning (PodVMPlacement GET).
+	if isVsanFileVolumeServiceFSSEnabled || isPerNamespaceNetworkProvidersFSSEnabled ||
+		isHostLocalStorageAndPodVMV2Enabled(ctx) {
 		c.dynamicClient, err = dynamic.NewForConfig(cfg)
 		if err != nil {
 			log.Errorf("failed to create dynamic Kubernetes client. err=%v", err)
@@ -487,20 +497,9 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 				// /etc/vmware/wcp/tls/vmca.pem. For such operations, fsnotify
 				// handles the event as a CREATE event. The condition below also
 				// ensures that the event is for the expected ca file path.
-				if event.Op&fsnotify.Create == fsnotify.Create && event.Name == cnsconfig.SupervisorCAFilePath {
-					log.Infof("Observed ca file rotation at: %q", cnsconfig.SupervisorCAFilePath)
-					for {
-						reconnectVCErr := c.ReloadConfiguration(true)
-						if reconnectVCErr == nil {
-							log.Infof("Successfully re-established connection with VC from: %q",
-								cnsconfig.SupervisorCAFilePath)
-							break
-						}
-						log.Errorf("failed to re-establish VC connection. Will retry again in 60 seconds. err: %+v",
-							reconnectVCErr)
-						time.Sleep(60 * time.Second)
-					}
-				}
+				// When the CA bundle is a ConfigMap volume, a rotation shows up as a Create of the
+				// volume's ..data symlink instead (see runtimeconfig.IsCAFileRotation).
+				runtimeconfig.HandleCAFileEvent(ctx, event, func() error { return c.ReloadConfiguration(true) })
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					log.Errorf("fsnotify error: %+v", err)
@@ -511,18 +510,18 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 	}()
 
+	// Reconnect when the vCenter credentials change, and reload when the vSAN file volume
+	// settings change. Both are no-ops unless the runtime config FSS is on.
+	err = runtimeconfig.StartReloading(ctx, config, c)
+	if err != nil {
+		log.Errorf("failed to watch the runtime configuration sources. err=%v", err)
+		return err
+	}
+
 	// Go module to keep the metrics http server running all the time.
 	go func() {
 		prometheus.CsiInfo.WithLabelValues(version).Set(1)
-		for {
-			log.Info("Starting the http server to expose Prometheus metrics..")
-			http.Handle("/metrics", promhttp.Handler())
-			err = http.ListenAndServe(":2112", nil)
-			if err != nil {
-				log.Warnf("Http server that exposes the Prometheus exited with err: %+v", err)
-			}
-			log.Info("Restarting http server to expose Prometheus metrics..")
-		}
+		prometheus.RunMetricsServer(ctx, ":2112")
 	}()
 	return nil
 }
@@ -535,6 +534,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 // reload, the function resets config, reloads VC connection when credentials
 // are changed and returns appropriate error.
 func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error {
+	defer runtimeconfig.LockReload()()
 	ctx, log := logger.GetNewContextWithLogger()
 	log.Info("Reloading Configuration")
 	cfg, err := cnsconfig.GetConfig(ctx)
@@ -699,6 +699,9 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		isLinkedCloneRequest      bool
 		linkedCloneSupportEnabled bool
 		isHostLocalRequest        bool
+		// hostLocalTopology is the raw cns.vmware.com/host-local-topology parameter: the paired
+		// physical host/zone alternatives forwarded by the provisioner for a host-local class.
+		hostLocalTopology string
 		// snapshotSourceHostMoRef is the ESX host that exclusively mounts the datastore of the
 		// snapshot's source volume, when restoring from a host-local volume. The restore is a disk
 		// copy that only that host can run, so the candidate host set is narrowed to it below.
@@ -744,6 +747,8 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			}
 		case common.AttributeHostLocalPolicy:
 			isHostLocalRequest = strings.EqualFold(req.Parameters[paramName], "true")
+		case common.AttributeHostLocalTopology:
+			hostLocalTopology = req.Parameters[paramName]
 		}
 	}
 
@@ -773,14 +778,57 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			logger.RedactCSIRequest(req))
 	}
 
+	// The HostLocalStorage + PodVM v2 host-local contract applies only when both features are
+	// enabled. With HostLocalStorage alone, host-local provisioning keeps its existing behavior:
+	// candidates from the requested kubernetes.io/hostname values and zone + hostname topology.
+	isHostLocalPodVMV2Request := isHostLocalRequest && isHostLocalStorageAndPodVMV2Enabled(ctx)
+	var hostLocalAlternatives []map[string]string
+	if hostLocalTopology != "" {
+		if !isHostLocalPodVMV2Request {
+			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+				"parameter %q requires a host-local storage policy with both the %s and %s capabilities enabled",
+				common.AttributeHostLocalTopology, common.HostLocalStorageSupport, common.PodVMV2Support)
+		}
+		hostLocalAlternatives, err = parseHostLocalTopology(ctx, hostLocalTopology)
+		if err != nil {
+			return nil, csifault.CSIInvalidArgumentFault, err
+		}
+	}
+
 	// If VM_PVC_STORAGE_POLICY_MUTABILITY is enabled and mutable_parameters contains a
 	// storagePolicyID (sourced from the VolumeAttributesClass), use it in place of the
 	// StorageClass storagePolicyID. Per the CSI spec, mutable_parameters take precedence
 	// over parameters.
+	// The quota of such a volume is tracked under the VAC-keyed StoragePolicyUsage, so the VAC name
+	// (not part of the CSI request) is read from the PVC.
+	vacName := ""
 	if isVMPVCStoragePolicyMutabilityEnabled {
 		if mutableStoragePolicyID := getStoragePolicyIDFromMutableParameters(
 			req.GetMutableParameters()); mutableStoragePolicyID != "" {
 			storagePolicyID = mutableStoragePolicyID
+			vacName, err = getPVCVolumeAttributesClassName(ctx, c.k8sClient, pvcNamespace, pvcName)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to get VolumeAttributesClass of PVC %s/%s. Error: %+v", pvcNamespace, pvcName, err)
+			}
+			// The PVC's VAC may have changed since the request's mutable_parameters were resolved. Make sure
+			// the quota owner is the VAC whose policy the volume is created under; otherwise let the caller
+			// retry with up-to-date mutable_parameters.
+			if vacName == "" {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Aborted,
+					"PVC %s/%s has no VolumeAttributesClass for the requested mutable policy; retry CreateVolume",
+					pvcNamespace, pvcName)
+			}
+			vac, err := c.k8sClient.StorageV1().VolumeAttributesClasses().Get(ctx, vacName, metav1.GetOptions{})
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to get VolumeAttributesClass %q. Error: %+v", vacName, err)
+			}
+			if getStoragePolicyIDFromMutableParameters(vac.Parameters) != mutableStoragePolicyID {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Aborted,
+					"VolumeAttributesClass %q of PVC %s/%s does not match requested storage policy %q; "+
+						"retry CreateVolume", vacName, pvcNamespace, pvcName, mutableStoragePolicyID)
+			}
 		}
 	}
 	log.Infof("createBlockVolume: using StoragePolicyID %q for volume %s", storagePolicyID, req.Name)
@@ -799,6 +847,13 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	filterSuspendedDatastores := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CnsMgrSuspendCreateVolume)
 	isTKGSHAEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.TKGsHA)
 	isFCDTransactionSupportEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FCDTransactionSupport)
+
+	if isHostLocalPodVMV2Request && !isTKGSHAEnabled {
+		// Candidates are resolved per zone and the result is zone-only topology, both of which
+		// need the topology-aware Supervisor.
+		return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+			"host-local volume provisioning with %s requires the %s feature", common.PodVMV2Support, common.TKGsHA)
+	}
 
 	topoSegToDatastoresMap := make(map[string][]*cnsvsphere.DatastoreInfo)
 	if isTKGSHAEnabled {
@@ -826,7 +881,11 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		// In 9.x, it is not a supported use case. We require all supervisor clusters to use zone
 		// keys as topology requirement during volume provisioning.
 		hostnameLabelPresent, zoneLabelPresent = checkTopologyKeysFromAccessibilityReqs(topologyRequirement)
-		if zoneLabelPresent && hostnameLabelPresent {
+		// HostLocalStorage + PodVM v2: a host-local request can carry zone-only normal topology,
+		// with physical host constraints in cns.vmware.com/host-local-topology, so every
+		// host-local request takes this branch. HostLocalStorage alone: only a request with both
+		// zone and hostname takes it.
+		if isHostLocalPodVMV2Request || (zoneLabelPresent && hostnameLabelPresent) {
 			log.Infof("Host Local volume provisioning with requirement: %+v", topologyRequirement)
 			// CNS rejects a CnsVolumeCreateSpec that sets both `hosts` and `activeClusters`
 			// ("createSpecs.hosts and createSpecs.activeClusters cannot both be set"). For a
@@ -1178,13 +1237,29 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	// present in the accessibility requirement and supply them to CNS. CNS selects the final host.
 	// hostMoIDToTopology captures the zone + hostname of each candidate host from the same request,
 	// so the accessible topology of the CNS-selected host can be resolved without a vCenter call.
+	//
+	// With HostLocalStorage + PodVM v2, candidates are instead resolved from physical host
+	// constraints against the vCenter host inventory owned by dedicated Nodes or VirtualNodes, and
+	// hostMoIDToTopology records each candidate's zone and owning Node.
 	var hostMoRefs []types.ManagedObjectReference
 	var hostMoIDToTopology map[string]map[string]string
 	if isHostLocalRequest {
-		hostMoRefs, hostMoIDToTopology, err = getHostMoRefsForHostLocalVolume(ctx, topologyRequirement,
-			commonco.ContainerOrchestratorUtility.GetNodeNameToHostMoIDMap(ctx))
+		var hostLocalHosts map[string]map[string]string
+		if isHostLocalPodVMV2Request {
+			hostLocalHosts, err = c.hostLocalInventory(ctx, vc, pvcNamespace, topologyRequirement)
+			if err == nil {
+				hostMoRefs, hostMoIDToTopology, err = hostLocalCandidates(ctx, topologyRequirement,
+					hostLocalAlternatives, hostLocalHosts)
+			}
+		} else {
+			hostMoRefs, hostMoIDToTopology, err = getHostMoRefsForHostLocalVolume(ctx, topologyRequirement,
+				commonco.ContainerOrchestratorUtility.GetNodeNameToHostMoIDMap(ctx))
+		}
 		if err != nil {
 			log.Errorf("failed to resolve candidate hosts for host-local volume %q. Error: %+v", req.Name, err)
+			if isHostLocalPodVMV2Request && status.Code(err) == codes.InvalidArgument {
+				return nil, csifault.CSIInvalidArgumentFault, err
+			}
 			return nil, csifault.CSIInternalFault, err
 		}
 		if snapshotSourceHostMoRef != nil {
@@ -1198,6 +1273,21 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			}
 			log.Infof("Pinned host-local volume %q to host %q owning the snapshot's source volume",
 				req.Name, snapshotSourceHostMoRef.Value)
+		}
+		if isHostLocalPodVMV2Request {
+			// A VirtualNode identifies a cluster, so a WaitForFirstConsumer claim needs the
+			// scheduler's committed host; a bound claim keeps its PV's host pin.
+			hostMoRefs, err = constrainToPodPlacement(ctx, c.k8sClient, c.readPodVMPlacement,
+				vc.Client.ServiceContent.About.InstanceUuid, pvcNamespace, pvcName, hostMoRefs, hostLocalHosts)
+			if err != nil {
+				placementStatus, ok := status.FromError(err)
+				code := codes.FailedPrecondition
+				if ok {
+					code = placementStatus.Code()
+				}
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, code,
+					"failed to resolve host-local placement of volume %q: %s", req.Name, placementStatus.Message())
+			}
 		}
 	}
 
@@ -1256,6 +1346,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			&cnsvolume.CreateVolumeExtraParams{
 				VolSizeBytes:                            volSizeBytes,
 				StorageClassName:                        req.Parameters[common.AttributeStorageClassName],
+				VolumeAttributesClassName:               vacName,
 				Namespace:                               req.Parameters[common.AttributePvcNamespace],
 				IsPodVMOnStretchSupervisorFSSEnabled:    isPodVMOnStretchSupervisorFSSEnabled,
 				IsMultipleClustersPerVsphereZoneEnabled: IsMultipleClustersPerVsphereZoneFSSEnabled,
@@ -1270,6 +1361,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 					&cnsvolume.CreateVolumeExtraParams{
 						VolSizeBytes:                            volSizeBytes,
 						StorageClassName:                        req.Parameters[common.AttributeStorageClassName],
+						VolumeAttributesClassName:               vacName,
 						Namespace:                               req.Parameters[common.AttributePvcNamespace],
 						IsPodVMOnStretchSupervisorFSSEnabled:    isPodVMOnStretchSupervisorFSSEnabled,
 						IsMultipleClustersPerVsphereZoneEnabled: IsMultipleClustersPerVsphereZoneFSSEnabled,
@@ -1370,11 +1462,31 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	// Calculate accessible topology for the provisioned volume in case of topology aware environment.
 	if isTKGSHAEnabled {
 		if isHostLocalRequest {
-			// For host-local volumes, build the PV node affinity (zone + hostname) from the host
-			// that CNS selected, reported in the placement result. Publishing both keys pins pods
-			// to the specific host the volume was provisioned on.
-			segments, err := resolveHostLocalAccessibleTopologySegments(ctx, isLinkedCloneRequest,
-				hostMoRefs, hostMoIDToTopology, volumeInfo.Host, volumeInfo.VolumeID.Id)
+			selectedHost := volumeInfo.Host
+			if (selectedHost == nil || selectedHost.Value == "") && (isHostLocalPodVMV2Request || !isLinkedCloneRequest) {
+				// A successful create replayed from the operation store may only have a volume ID.
+				// If placement cannot be read, preserve the volume and operation record for the next retry.
+				selectedHost, err = c.recoverHostLocalVolumeHost(ctx, vc, volumeInfo)
+				if err != nil {
+					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+						"failed to recover the backing host for host-local volume %q: %v", volumeInfo.VolumeID.Id, err)
+				}
+			}
+			var (
+				segments    map[string]string
+				backingHost string
+			)
+			if isHostLocalPodVMV2Request {
+				// HostLocalStorage + PodVM v2: zone-only topology.
+				segments, backingHost, err = hostLocalVolumeResult(ctx, hostMoRefs, hostMoIDToTopology,
+					selectedHost, volumeInfo.VolumeID.Id)
+			} else {
+				// HostLocalStorage alone: build the PV node affinity (zone + hostname) from the
+				// host that CNS selected, reported in the placement result. Publishing both keys
+				// pins pods to the specific host the volume was provisioned on.
+				segments, err = resolveHostLocalAccessibleTopologySegments(ctx, isLinkedCloneRequest,
+					hostMoRefs, hostMoIDToTopology, selectedHost, volumeInfo.VolumeID.Id)
+			}
 			if err != nil {
 				// The provisioned volume is unusable without correct host affinity, so clean it up.
 				log.Errorf("Encountered error building host-local topology after creating volume. Cleaning up...")
@@ -1392,6 +1504,9 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to build accessible topology for host-local volume %q. Error: %+v",
 					volumeInfo.VolumeID.Id, err)
+			}
+			if backingHost != "" {
+				resp.Volume.VolumeContext[common.AnnESXiHostMoID] = backingHost
 			}
 			resp.Volume.AccessibleTopology = []*csi.Topology{{Segments: segments}}
 		} else if hostnameLabelPresent {
@@ -1508,13 +1623,21 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			if scName, ok := req.Parameters[common.AttributeStorageClassName]; ok {
 				// Create CNSVolumeInfo CR for the volume ID.
 				capacity := resource.NewQuantity(volSizeBytes, resource.BinarySI)
+				// Record the quota owner persisted in the CnsVolumeOperationRequest, which "used" was charged to.
+				// It differs from this attempt's if the PVC's VAC changed while a previous attempt's CNS task
+				// was in flight; the volume is then created by that task, under that owner's policy.
+				cviPolicyID, cviVACName := storagePolicyID, vacName
+				if isVMPVCStoragePolicyMutabilityEnabled {
+					cviPolicyID, cviVACName = getPersistedQuotaOwner(ctx, operationStore, req.Name, storagePolicyID,
+						vacName)
+				}
 				err = volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeInfo.VolumeID.Id, pvcNamespace,
-					storagePolicyID, scName, vc.Config.Host.String(), capacity, isLinkedCloneRequest)
+					cviPolicyID, scName, cviVACName, vc.Config.Host.String(), capacity, isLinkedCloneRequest)
 				if err != nil {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 						"failed to store volumeID %q pvcNamespace %q StoragePolicyID %q StorageClassName %q "+
 							"and vCenter %q in CNSVolumeInfo CR. Error: %+v",
-						volumeInfo.VolumeID.Id, pvcNamespace, storagePolicyID, scName, vc.Config.Host, err)
+						volumeInfo.VolumeID.Id, pvcNamespace, cviPolicyID, scName, vc.Config.Host, err)
 				}
 			} else {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
@@ -1817,46 +1940,48 @@ func (c *controller) getDatastoreForLinkedCloneRequest(
 			contentSourceSnapshotID, err)
 	}
 
-	// Step 3: Query CNS volume to get its datastore URL
-	querySelection := cnstypes.CnsQuerySelection{
-		Names: []string{string(cnstypes.QuerySelectionNameTypeDataStoreUrl)},
-	}
-	volumeInfo, err := common.QueryVolumeByID(ctx, c.manager.VolumeManager, cnsVolumeID, &querySelection)
-	if err != nil {
-		return nil, logger.LogNewErrorf(log,
-			"getDatastoreForLinkedCloneRequest: failed to query volume %q. Error: %+v", cnsVolumeID, err)
-	}
-	datastoreURL := volumeInfo.DatastoreUrl
+	return c.getDatastoreForVolume(ctx, vc, cnsVolumeID, "")
+}
+
+// getDatastoreForVolume resolves the datastore backing a volume, querying CNS if the URL is unknown.
+func (c *controller) getDatastoreForVolume(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	volumeID, datastoreURL string) (*cnsvsphere.DatastoreInfo, error) {
+	log := logger.GetLogger(ctx)
 	if datastoreURL == "" {
-		return nil, logger.LogNewErrorf(log,
-			"getDatastoreForLinkedCloneRequest: empty datastore URL for volume %q", cnsVolumeID)
+		querySelection := cnstypes.CnsQuerySelection{
+			Names: []string{string(cnstypes.QuerySelectionNameTypeDataStoreUrl)},
+		}
+		volume, err := common.QueryVolumeByID(ctx, c.manager.VolumeManager, volumeID, &querySelection)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query volume %q: %w", volumeID, err)
+		}
+		datastoreURL = volume.DatastoreUrl
+	}
+	if datastoreURL == "" {
+		return nil, fmt.Errorf("empty datastore URL for volume %q", volumeID)
 	}
 
-	log.Debugf("getDatastoreForLinkedCloneRequest: volume %q is located on datastore %q", cnsVolumeID, datastoreURL)
+	log.Debugf("volume %q is located on datastore %q", volumeID, datastoreURL)
 
-	// Step 4: Iterate over datacenters to find the DatastoreInfo
 	datacenters, err := vc.GetDatacenters(ctx)
 	if err != nil {
-		return nil, logger.LogNewErrorf(log,
-			"getDatastoreForLinkedCloneRequest: failed to retrieve datacenters. Error: %+v", err)
+		return nil, fmt.Errorf("failed to retrieve datacenters: %w", err)
 	}
 
 	for _, dc := range datacenters {
 		dsURLToInfoMap, err := dc.GetAllDatastores(ctx)
 		if err != nil {
-			return nil, logger.LogNewErrorf(log,
-				"getDatastoreForLinkedCloneRequest: failed to get datastores for datacenter %q. Error: %+v",
+			return nil, fmt.Errorf("failed to get datastores for datacenter %q: %w",
 				dc.InventoryPath, err)
 		}
 		if dsInfo, exists := dsURLToInfoMap[datastoreURL]; exists {
-			log.Infof("getDatastoreForLinkedCloneRequest: found matching datastore %q in datacenter %q",
+			log.Debugf("found matching datastore %q in datacenter %q",
 				datastoreURL, dc.InventoryPath)
 			return dsInfo, nil
 		}
 	}
 
-	return nil, logger.LogNewErrorf(log,
-		"getDatastoreForLinkedCloneRequest: datastore with URL %q not found in any datacenter", datastoreURL)
+	return nil, fmt.Errorf("datastore with URL %q not found in any datacenter", datastoreURL)
 }
 
 // getDatastoresForHostLocalLinkedClone resolves the datastore(s) to supply in the
@@ -2457,10 +2582,13 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		}
 
 		if volumeAttachment != nil && volumeAttachment.Status.Attached {
+			// Name the VolumeAttachment rather than formatting the whole object. The external-attacher
+			// saves this message in the VolumeAttachment's status.attachError, and the API server
+			// rejects a message that embeds the object, which hides the reason from users.
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"volumeAttachment %v already has the attached status as true. "+
+				"volumeAttachment %q already has the attached status as true. "+
 					"Assuming the attach volume is due to incorrect force sync Attach from CSI Attacher",
-				volumeAttachment)
+				volumeAttachment.Name)
 		}
 
 		isBlockRequest := !isFileVolumeRequestInWcp(ctx, []*csi.VolumeCapability{req.GetVolumeCapability()})
@@ -3150,9 +3278,15 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 				return nil, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to retrieve cnsVolumeInfo for volume: %s Error: %+v", volumeID, err)
 			}
+			// Reserve the snapshot against the VAC-keyed StoragePolicyUsage once the volume has one.
+			vacName := ""
+			if isVMPVCStoragePolicyMutabilityEnabled {
+				vacName = cnsVolumeInfo.Spec.VolumeAttributeClassName
+			}
 			snapshotID, cnsSnapshotInfo, err = common.CreateSnapshotUtil(ctx, c.manager.VolumeManager,
 				volumeID, req.Name, &cnsvolume.CreateSnapshotExtraParams{
 					StorageClassName:               cnsVolumeInfo.Spec.StorageClassName,
+					VolumeAttributesClassName:      vacName,
 					StoragePolicyID:                cnsVolumeInfo.Spec.StoragePolicyID,
 					Namespace:                      cnsVolumeInfo.Spec.Namespace,
 					Capacity:                       cnsVolumeInfo.Spec.Capacity,
@@ -3250,9 +3384,14 @@ func (c *controller) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshot
 				return nil, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to retrieve cnsVolumeInfo for volume: %s Error: %+v", volumeID, err)
 			}
+			vacName := ""
+			if isVMPVCStoragePolicyMutabilityEnabled {
+				vacName = cnsVolumeInfo.Spec.VolumeAttributeClassName
+			}
 			cnsSnapshotInfo, err := common.DeleteSnapshotUtil(ctx, c.manager.VolumeManager, csiSnapshotID,
 				&cnsvolume.DeletesnapshotExtraParams{
 					StorageClassName:           cnsVolumeInfo.Spec.StorageClassName,
+					VolumeAttributesClassName:  vacName,
 					StoragePolicyID:            cnsVolumeInfo.Spec.StoragePolicyID,
 					Capacity:                   resource.NewQuantity(0, resource.BinarySI),
 					Namespace:                  cnsVolumeInfo.Spec.Namespace,
@@ -3415,10 +3554,18 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to retrieve cnsVolumeInfo for volume: %s Error: %+v", req.VolumeId, err)
 			}
+			// Once a volume's storage policy has been changed via a VolumeAttributesClass, its quota
+			// is tracked under the VAC-keyed StoragePolicyUsage, so the expansion delta must be charged
+			// there rather than to the (immutable) StorageClass-keyed one.
+			vacName := ""
+			if isVMPVCStoragePolicyMutabilityEnabled {
+				vacName = cnsVolumeInfo.Spec.VolumeAttributeClassName
+			}
 			faultType, err = common.ExpandVolumeUtil(ctx, c.manager.VcenterManager,
 				c.manager.VcenterConfig.Host, c.manager.VolumeManager, volumeID, volSizeMB,
 				&cnsvolume.ExpandVolumeExtraParams{
 					StorageClassName:                     cnsVolumeInfo.Spec.StorageClassName,
+					VolumeAttributesClassName:            vacName,
 					StoragePolicyID:                      cnsVolumeInfo.Spec.StoragePolicyID,
 					Namespace:                            cnsVolumeInfo.Spec.Namespace,
 					Capacity:                             cnsVolumeInfo.Spec.Capacity,

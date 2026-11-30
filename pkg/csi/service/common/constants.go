@@ -374,6 +374,15 @@ const (
 	// AnnVolumeAccessibleTopology is the annotation set by the supervisor cluster on PVC
 	AnnVolumeAccessibleTopology = "csi.vsphere.volume-accessible-topology"
 
+	// AnnESXiHostMoID holds the MoID of the ESX host backing a host-local volume. It is a CSI
+	// volume attribute on the Supervisor PV, and is mirrored as an annotation on the Supervisor PVC.
+	AnnESXiHostMoID = "cns.vmware.com/esxi-host-moid"
+
+	// AnnPodVMHostPinned is set on a Supervisor host-local PV to the MoID of its backing ESX host.
+	// The PV node affinity holds only the zone, so the scheduler reads this annotation to keep the
+	// volume's consumers on that host.
+	AnnPodVMHostPinned = "cns.vmware.com/podvm-host-pinned"
+
 	// PVtoBackingDiskObjectIdSupportedVCenterMajor is the minimum major version of vCenter
 	// on which PV to BackingDiskObjectId mapping feature is supported.
 	PVtoBackingDiskObjectIdSupportedVCenterMajor int = 7
@@ -653,6 +662,12 @@ const (
 	// SVPVCSnapshotProtectionFinalizer is FSS that controls add/remove
 	// CNS finalizer on supervisor PVC/Snapshots from PVCSI
 	SVPVCSnapshotProtectionFinalizer = "sv-pvc-snapshot-protection-finalizer"
+	// SVPVCSnapshotFinalizerClusterDeletionCleanup is a supervisor (cns-csi) FSS that tells pvCSI
+	// the supervisor removes CNS finalizers from a guest cluster's supervisor PVCs/VolumeSnapshots
+	// when that guest cluster is deleted. Supervisors released before that cleanup also have
+	// SVPVCSnapshotProtectionFinalizer enabled, so that FSS alone cannot tell them apart; pvCSI
+	// adds the finalizers only when this key is enabled too, and they never get stuck on old supervisors.
+	SVPVCSnapshotFinalizerClusterDeletionCleanup = "sv-pvc-snapshot-finalizer-cluster-deletion-cleanup"
 	// FileVolumesWithVmService is an FSS to support file volumes with VM service VMs.
 	FileVolumesWithVmService = "supports_file_volumes_with_VM_service_VMs"
 	// SharedDiskFss is an FSS that tells whether shared disks are supported or not
@@ -698,6 +713,18 @@ const (
 	// SupportsPerNamespaceNetworkProviders is a WCP capability indicating that network provider
 	// is resolved per namespace (NetworkSettings CR) rather than from the global wcp-network-config.
 	SupportsPerNamespaceNetworkProviders = "supports_per_namespace_network_provider"
+
+	// SupportsSelfManagedMode is the WCP capability of a Supervisor whose CSI driver is deployed by the
+	// addon framework. The runtime configuration sources (VSphereCSIRuntimeConfig) are only used
+	// when it is on.
+	SupportsSelfManagedMode = "supports_self_managed_mode"
+
+	// VSphereCSIRuntimeConfig is an internal FSS on Supervisor. When enabled, the driver takes the
+	// vCenter credentials from the vsphere-auth VSphereServiceAccount Secret, the vSAN file-share
+	// settings from the vsphere-csi-file-volume-config ConfigMap, and follows trust-bundle
+	// rotation through the ConfigMap volume's ..data symlink. When disabled, the driver reads all
+	// of these from the vSphere config secret only.
+	VSphereCSIRuntimeConfig = "vsphere-csi-runtime-config"
 
 	// ImprovedVolumeVisibility is the FSS that gates improved volume
 	// visibility in guest cluster, when enabled it enables guest cluster
@@ -753,12 +780,33 @@ const (
 	// HostLocalStorageSupport is the WCP capability for host-local storage policy
 	// provisioning. When enabled on the supervisor, the CSI driver honors the
 	// hostLocalPolicy volume parameter, supplies target hosts to CNS in the
-	// CnsVolumeCreateSpec, and builds PV node affinity from the host returned in
-	// the CNS placement result.
+	// CnsVolumeCreateSpec, and builds PV node affinity (zone + hostname) from the
+	// host returned in the CNS placement result.
+	//
+	// When the PodVMV2Support capability is also enabled, host-local volumes use the
+	// HostLocalStorage + PodVM v2 contract instead: candidate hosts are resolved from
+	// physical host constraints, the result carries zone-only topology,
+	// and the backing host MoID is returned separately in AnnESXiHostMoID.
 	HostLocalStorageSupport = "supports_host_local_storage"
 	// HostLocalStorageSupportFSS is the pvCSI FSS paired with HostLocalStorageSupport
 	// on the supervisor.
 	HostLocalStorageSupportFSS = "host-local-storage-support"
+
+	// AttributeESXiHostMoID is the actual backing host returned by CNS and mirrored to the PVC.
+	// Written only when HostLocalStorage and PodVM v2 are both enabled.
+	AttributeESXiHostMoID = "cns.vmware.com/esxi-host-moid"
+
+	// AttributeHostLocalTopology is a CreateVolume parameter set by the Supervisor
+	// external-provisioner for a host-local class. Accepted only when HostLocalStorage
+	// and PodVM v2 are both enabled; rejected otherwise.
+	AttributeHostLocalTopology = "cns.vmware.com/host-local-topology"
+
+	// PodVMV2Support indicates Supervisor support for cluster-backed virtual nodes.
+	PodVMV2Support = "supports_podvm_v2"
+	// PodVMV2SupportFSS is the pvCSI FSS paired with PodVMV2Support on the supervisor.
+	// PVCSI applies the HostLocalStorage + PodVM v2 host-local behavior only when this FSS,
+	// HostLocalStorageSupportFSS and both associated Supervisor capabilities are enabled.
+	PodVMV2SupportFSS = "podvm-v2-support"
 
 	// VSphereDPLPModernApp is the WCP capability that gates the Supervisor
 	// CnsRegisterVolume controller accepting a spec with both VolumeID and DiskURLPath
@@ -803,8 +851,10 @@ var WCPFeatureStates = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsSelfManagedMode:                 {},
 }
 
 // WCPFeatureStatesSupportsLateEnablement contains capabilities that can be enabled later
@@ -825,8 +875,10 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsSelfManagedMode:                 {},
 }
 
 // WCPFeatureAssociatedWithPVCSI contains FSS name used in PVCSI and associated WCP Capability name on a
@@ -840,5 +892,6 @@ var WCPFeatureStateAssociatedWithPVCSI = map[string]string{
 	CSI_Backup_API_FSS:                      CSI_Backup_API,
 	VMPVCStoragePolicyMutabilityFSS:         VMPVCStoragePolicyMutability,
 	HostLocalStorageSupportFSS:              HostLocalStorageSupport,
+	PodVMV2SupportFSS:                       PodVMV2Support,
 	SupportsExposingStoragePolicyAttributes: SupportsExposingStoragePolicyAttributes,
 }

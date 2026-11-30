@@ -360,7 +360,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.5
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.7
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -679,6 +679,7 @@ data:
   "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "improved-volume-visibility": "true"
   "vks-register-volume": "false"
+  "vsphere-csi-runtime-config": "false"
 kind: ConfigMap
 metadata:
   name: csi-feature-states

@@ -17,10 +17,13 @@ limitations under the License.
 package crypto
 
 import (
+	"context"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto/internal"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/types"
 )
@@ -82,9 +85,10 @@ func GetStoragePolicyIDFromVAC(vac *storagev1.VolumeAttributesClass) string {
 
 // IsVACPolicyEffective returns true if the PVC's VolumeAttributesClassName is set and
 // its policy has actually taken effect on the underlying volume. A non-nil
-// pvc.Status.ModifyVolumeStatus means a ModifyVolume operation is still pending or in
-// progress, so the volume may still be backed by its previous (StorageClass) policy —
-// callers should keep using the StorageClass's policy until this returns true.
+// pvc.Status.ModifyVolumeStatus means a ModifyVolume operation is Pending or InProgress, in
+// which case the volume's policy is uncertain (CNS ReconfigPolicy may already have applied
+// the requested one), or was rejected as Infeasible, in which case the volume keeps its
+// previous policy. See IsEncryptedStoragePolicyForPVC.
 //
 // ModifyVolumeStatus == nil alone is not sufficient: it is also the initial PVC state
 // before any modify has ever been attempted. Only treat the VAC as effective once
@@ -95,4 +99,82 @@ func IsVACPolicyEffective(pvc *corev1.PersistentVolumeClaim) bool {
 	}
 	return pvc.Status.CurrentVolumeAttributesClassName != nil &&
 		*pvc.Status.CurrentVolumeAttributesClassName == *pvc.Spec.VolumeAttributesClassName
+}
+
+// StoragePolicySource identifies where the storage policy backing a PVC's volume comes from.
+type StoragePolicySource string
+
+const (
+	// StoragePolicySourceStorageClass means the policy comes from the PVC's StorageClass.
+	StoragePolicySourceStorageClass StoragePolicySource = "StorageClass"
+	// StoragePolicySourceVAC means the policy comes from the PVC's VolumeAttributesClass.
+	StoragePolicySourceVAC StoragePolicySource = "VolumeAttributesClass"
+)
+
+// IsEncryptedVAC returns true if the storage policy of the named VolumeAttributesClass
+// supports encryption, along with the policy ID. The VolumeAttributesClass is read using
+// reader, and errors from reading it (including NotFound, and NoKindMatch on clusters that
+// don't serve the VolumeAttributesClass v1 API) are returned as-is.
+func IsEncryptedVAC(
+	ctx context.Context,
+	cryptoClient Client,
+	reader ctrlclient.Reader,
+	name string,
+) (bool, string, error) {
+	vac := &storagev1.VolumeAttributesClass{}
+	if err := reader.Get(ctx, ctrlclient.ObjectKey{Name: name}, vac); err != nil {
+		return false, "", err
+	}
+
+	profileID := GetStoragePolicyIDFromVAC(vac)
+	if profileID == "" {
+		return false, "", nil
+	}
+
+	encrypted, err := cryptoClient.IsEncryptedStorageProfile(ctx, profileID)
+	return encrypted, profileID, err
+}
+
+// IsEncryptedStoragePolicyForPVC determines whether the storage policy currently backing
+// the PVC's volume supports encryption, and returns the policy ID and where the policy came
+// from. If vacPolicyMutabilityEnabled is true, the PVC has a VolumeAttributesClass set, and
+// status.currentVolumeAttributesClassName is set, that VolumeAttributesClass's policy takes
+// precedence over the StorageClass's, consistent with CSI ModifyVolume semantics. Once a
+// change completes, it is the requested VolumeAttributesClass (IsVACPolicyEffective); after
+// a change is rejected as Infeasible, it is the previous one, which the volume keeps.
+// Otherwise the StorageClass's policy is used, since no VolumeAttributesClass has taken
+// effect. The VolumeAttributesClass is read using reader.
+//
+// While a change is Pending or InProgress the result is not reliable, since CNS
+// ReconfigPolicy may already have applied the requested policy. Callers that apply the
+// policy to the volume must not call this until the change completes or is rejected.
+//
+// If the effective VolumeAttributesClass does not exist, its NotFound error is returned so
+// callers can report it. If the cluster doesn't serve the VolumeAttributesClass v1 API, the
+// StorageClass's policy is used instead. A PVC without a StorageClass is reported as not
+// encrypted.
+func IsEncryptedStoragePolicyForPVC(
+	ctx context.Context,
+	cryptoClient Client,
+	reader ctrlclient.Reader,
+	pvc *corev1.PersistentVolumeClaim,
+	vacPolicyMutabilityEnabled bool,
+) (bool, string, StoragePolicySource, error) {
+	currentVAC := pvc.Status.CurrentVolumeAttributesClassName
+	if vacPolicyMutabilityEnabled && pvc.Spec.VolumeAttributesClassName != nil &&
+		currentVAC != nil && *currentVAC != "" {
+		encrypted, profileID, err := IsEncryptedVAC(ctx, cryptoClient, reader, *currentVAC)
+		if !meta.IsNoMatchError(err) {
+			return encrypted, profileID, StoragePolicySourceVAC, err
+		}
+		// Clusters older than 1.34 don't serve the VolumeAttributesClass v1 API; keep the
+		// StorageClass-only behavior there.
+	}
+
+	if pvc.Spec.StorageClassName == nil {
+		return false, "", StoragePolicySourceStorageClass, nil
+	}
+
+	encrypted, profileID, err := cryptoClient.IsEncryptedStorageClass(ctx, *pvc.Spec.StorageClassName)
+	return encrypted, profileID, StoragePolicySourceStorageClass, err
 }

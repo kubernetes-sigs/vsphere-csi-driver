@@ -29,7 +29,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -39,6 +38,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/node"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	profile_logger "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/profile_logger"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service"
@@ -122,9 +122,16 @@ func main() {
 	if *enableProfileServer {
 		go func() {
 			log.Info("Starting the http server to expose profiling metrics..")
-			err := http.ListenAndServe("127.0.0.1:9501", nil)
-			if err != nil {
-				log.Fatalf("Unable to start profiling server: %s", err)
+			// Handler is nil so the net/http/pprof handlers on http.DefaultServeMux are
+			// served. WriteTimeout is left unset so long CPU profiles and traces are not
+			// cut off.
+			srv := &http.Server{
+				Addr:              "127.0.0.1:9501",
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+			if err := srv.ListenAndServe(); err != nil {
+				log.Errorf("Unable to start profiling server: %s", err)
 			}
 		}()
 	}
@@ -167,7 +174,6 @@ func main() {
 		}
 	} else if *operationMode == operationModeMetaDataSync {
 		log.Infof("Starting container with operation mode: %v", operationModeMetaDataSync)
-		var err error
 
 		// run will be executed if this instance is elected as the leader
 		// or if leader election is not enabled.
@@ -199,15 +205,7 @@ func main() {
 				}
 			}()
 			prometheus.SyncerInfo.WithLabelValues(syncer.Version).Set(1)
-			for {
-				log.Info("Starting the http server to expose Prometheus metrics..")
-				http.Handle("/metrics", promhttp.Handler())
-				err = http.ListenAndServe(":2113", nil)
-				if err != nil {
-					log.Warnf("Http server that exposes the Prometheus exited with err: %+v", err)
-				}
-				log.Info("Restarting http server to expose Prometheus metrics..")
-			}
+			prometheus.RunMetricsServer(ctx, ":2113")
 		}()
 
 		// Initialize syncer components that are dependant on the outcome of
@@ -291,6 +289,9 @@ func initSyncerComponents(ctx context.Context, clusterFlavor cnstypes.CnsCluster
 			log.Errorf("Error initializing common modules for all flavors. Error: %+v", err)
 			os.Exit(1)
 		}
+		// From here on GetConfig also completes the Supervisor configuration from its runtime
+		// sources (when their FSS is on). The CO utility, which holds the FSS, was created above.
+		runtimeconfig.Register()
 		var configInfo *config.ConfigurationInfo
 		var err error
 		if clusterFlavor == cnstypes.CnsClusterFlavorVanilla {

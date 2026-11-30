@@ -103,7 +103,7 @@ type recordingVolumeInfoService struct {
 	linkedClone []bool
 }
 
-func (s *recordingVolumeInfoService) CreateVolumeInfoWithPolicyInfo(_ context.Context, _, _, _, _, _ string,
+func (s *recordingVolumeInfoService) CreateVolumeInfoWithPolicyInfo(_ context.Context, _, _, _, _, _, _ string,
 	_ *resource.Quantity, isLinkedClone bool) error {
 	s.linkedClone = append(s.linkedClone, isLinkedClone)
 	return nil

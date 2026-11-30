@@ -35,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -49,6 +48,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/conditions"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/util"
 
@@ -178,21 +178,35 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		return err
 	}
 
-	// eventBroadcaster broadcasts events on cnsregistervolume instances to the
-	// event sink.
-	eventBroadcaster := record.NewBroadcaster()
-	eventBroadcaster.StartRecordingToSink(
-		&typedcorev1.EventSinkImpl{
-			Interface: k8sclient.CoreV1().Events(""),
-		},
-	)
-	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: apis.GroupName})
+	recorder, _ := newEventRecorder(k8sclient, mgr.GetScheme())
 	reconciler, err := newReconciler(mgr, configInfo, volumeManager, recorder, volumeInfoService)
 	if err != nil {
 		log.Errorf("Failed to create reconciler. Err: %v", err)
 		return err
 	}
 	return add(mgr, reconciler)
+}
+
+// newEventRecorder returns a recorder that publishes events on CnsRegisterVolume
+// instances to the API server, and the broadcaster behind it.
+//
+// The scheme must be one that registers CnsRegisterVolume, which in the syncer
+// is the manager's. The recorder builds the event's involvedObject from the
+// object's TypeMeta, and falls back to the scheme when TypeMeta is empty. It is
+// empty whenever the instance was last written by the controller-runtime client:
+// Update and Patch decode the response without its GVK, and
+// patchCnsRegisterVolumeStatus adopts that response into the working instance.
+// client-go's kubernetes scheme does not know CnsRegisterVolume, so with it every
+// event recorded after a status patch was dropped with "no kind is registered".
+func newEventRecorder(k8sclient clientset.Interface, s *runtime.Scheme) (record.EventRecorder,
+	record.EventBroadcaster) {
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartRecordingToSink(
+		&typedcorev1.EventSinkImpl{
+			Interface: k8sclient.CoreV1().Events(""),
+		},
+	)
+	return eventBroadcaster.NewRecorder(s, v1.EventSource{Component: apis.GroupName}), eventBroadcaster
 }
 
 // newReconciler returns a new reconcile.Reconciler.
@@ -270,11 +284,14 @@ type ReconcileCnsRegisterVolume struct {
 	// work queue; it is registered as a source.Channel watch in add().
 	taskEvents chan event.GenericEvent
 	// terminalFailures records, per CR, the UID and generation for which a
-	// terminal accessibility failure was published. A requeue scheduled before
-	// that outcome -- the task safety requeue -- is still delivered after it,
-	// and without this would register and clean up the same volume again.
+	// terminal outcome was published: an accessibility failure, or a bound PVC
+	// that went away with its owner (ReasonPvcTerminating). A requeue scheduled
+	// before that outcome -- the task safety requeue -- is still delivered after
+	// it, and without this would register and clean up the same volume again,
+	// retry the keepAfterDeleteVm clear, or recreate the deleted PVC.
 	// It is deliberately not persisted: a restarted syncer evaluates such a CR
-	// once more, as it did before conditions existed.
+	// once more, as it did before conditions existed. For a deleted bound PVC
+	// that evaluation reaches the same outcome from the persisted PvcBound=True.
 	terminalFailures sync.Map
 }
 
@@ -674,6 +691,9 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	// populated by the node-driven resolver below; otherwise it is computed later from shared
 	// datastores in the IsPodVMOnStretchSupervisorFSSEnabled block.
 	var datastoreAccessibleTopology []map[string]string
+	// hostLocalHostMoID is the backing ESX host of a host-local volume. It is set only when the
+	// PodVM v2 capability is enabled, and drives the host pin and mirror annotations.
+	var hostLocalHostMoID string
 
 	if isHostLocal {
 		// Bypass the shared-datastore "accessible to all hosts" gate. Build the clusterMoID -> zone
@@ -723,8 +743,10 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 				"The host-local storage policy is not compatible with the datastore the disk lives on", timeout), nil
 		}
 
-		// Derive the PV topology from Datastore.host[0] -> {zone (from host's cluster), hostname}.
-		datastoreAccessibleTopology, err = getHostLocalAccessibleTopologyFn(ctx, vc, dsInfo, clusterToZone)
+		// Derive the PV topology from Datastore.host[0] -> {zone (from host's cluster), hostname}, or
+		// with PodVM v2 -> {zone} and the host MoID.
+		datastoreAccessibleTopology, hostLocalHostMoID, err = getHostLocalAccessibleTopologyFn(ctx, vc, dsInfo,
+			clusterToZone)
 		if err != nil {
 			log.Errorf("failed to resolve host-local topology for volume %s on datastore %s: %+v",
 				volumeID, volume.DatastoreUrl, err)
@@ -835,6 +857,15 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		setInstanceError(ctx, r, instance, fmt.Sprintf("Failed to check existing PVC %s/%s with DataSourceRef: %+v",
 			instance.Namespace, instance.Spec.PvcName, err))
 		return reconcile.Result{RequeueAfter: timeout}, nil
+	}
+	// Once the PVC has bound, it belongs to its owner: the VirtualMachine when VM
+	// Operator created it, otherwise the workload that asked for it. If it is now
+	// gone or terminating, that owner is deleting it, and the CR's own deletion
+	// follows. Recreating it here would leave an orphan PVC for a VM that is
+	// being destroyed, and the new, unbound PVC would move PvcBound back to False,
+	// so the delete would then unregister the disk.
+	if isPvcBound(instance) && (pvc == nil || pvc.DeletionTimestamp != nil) {
+		return r.abandonAfterPvcGone(ctx, instance), nil
 	}
 
 	storageClassName, err := resolveStorageClassNameForRegistration(ctx, k8sclient, r.client, instance, pvc,
@@ -996,10 +1027,11 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		// Validate topology compatibility if PVC exists and can be reused. For host-local volumes the
 		// topology is already resolved (datastoreAccessibleTopology is non-empty) and topologyMgr is
 		// not consulted, so run the validation even when topologyMgr is nil (e.g. non-stretched
-		// supervisor) to ensure the reused PVC gets the {zone, hostname} annotation.
+		// supervisor) to ensure the reused PVC gets the topology annotation (and, with PodVM v2, the
+		// host annotation).
 		if topologyMgr != nil || isHostLocal {
 			err = validatePVCTopologyCompatibility(ctx, k8sclient, pvc, volume.DatastoreUrl, topologyMgr, vc,
-				datastoreAccessibleTopology, isHostLocal)
+				datastoreAccessibleTopology, isHostLocal, hostLocalHostMoID)
 			if err != nil {
 				msg := fmt.Sprintf("PVC topology validation failed: %v", err)
 				log.Error(msg)
@@ -1049,6 +1081,8 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	if accessMode == "" && instance.Spec.DiskURLPath != "" {
 		accessMode = v1.ReadWriteOnce
 	}
+	// reusedPV is true when the PV already existed, i.e. it was created by an earlier registration.
+	reusedPV := false
 	pv, err := k8sclient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -1064,6 +1098,9 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 				accessMode, instance.Spec.VolumeMode, storageClassName, claimRef,
 				instance.Namespace, instance.Name)
 			pvSpec.Spec.NodeAffinity = pvNodeAffinity
+			if hostLocalHostMoID != "" {
+				setHostLocalPVMetadata(pvSpec, hostLocalHostMoID)
+			}
 			if isRestore {
 				setRestoreAnnotations(pvSpec, instance)
 			}
@@ -1083,6 +1120,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
 	} else {
+		reusedPV = true
 		// A restore annotates the PV first, which fails for a PV restored by another
 		// CnsRegisterVolume, so such a PV is never recreated below.
 		if isRestore {
@@ -1095,7 +1133,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		}
 		// PV exists - check if volumeMode needs correction
 		pv, err = validateAndFixPVVolumeMode(ctx, k8sclient, r, instance, pv, pvName, volumeID, pvCapacity,
-			accessMode, storageClassName, pvNodeAffinity, timeout, isRestore)
+			accessMode, storageClassName, pvNodeAffinity, hostLocalHostMoID, timeout, isRestore)
 		if err != nil {
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
@@ -1106,6 +1144,34 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		log.Errorf("Duplicate Request. There already exists a PV: %s which is bound", pvName)
 		setInstanceError(ctx, r, instance, "Duplicate Request")
 		return reconcile.Result{RequeueAfter: timeout}, nil
+	}
+	// A host-local PV that already exists may have been created before the host pin existed; add
+	// the pin annotation if it is missing. Spec.NodeAffinity and Spec.CSI.VolumeAttributes are immutable,
+	// so a PV created before PodVM v2 was enabled keeps its {zone, hostname} affinity and has no
+	// esxi-host-moid attribute. Rewriting those is out of scope here, a Warning event on the CR records it instead.
+	if reusedPV && hostLocalHostMoID != "" && pv.Spec.CSI != nil && pv.Spec.CSI.VolumeHandle == volumeID {
+		pv, err = ensureHostLocalPinOnPV(ctx, k8sclient, pv, hostLocalHostMoID)
+		if err != nil {
+			// A pin that names a different host only fails the CR, which retries with backoff like
+			// the other conflicts with an existing PV. Unlike a host mismatch on the PVC (see
+			// validatePVCTopologyCompatibility), it does not clean up the CNS volume, on purpose:
+			// this PV already references the volume and may be bound and in use, so untagging the
+			// volume would leave the PV pointing at a volume that CNS no longer tracks. A stale pin,
+			// for example after the host was re-added to vCenter under a new MoID, needs a manual
+			// fix, after which the retry succeeds. A PVC that names another host is a wrong request,
+			// so it is rejected like any other PVC topology mismatch.
+			log.Error(err.Error())
+			setInstanceError(ctx, r, instance, err.Error())
+			return reconcile.Result{RequeueAfter: timeout}, nil
+		}
+		if hostnames := pvHostnameAffinity(pv); len(hostnames) > 0 {
+			msg := fmt.Sprintf("PV %s was created before the PodVM v2 capability was enabled and its node "+
+				"affinity, which cannot be changed, still requires %s in %v. A pod that uses the volume can "+
+				"only be scheduled to a node with that label, and stays Pending if there is none.",
+				pvName, v1.LabelHostname, hostnames)
+			log.Warn(msg)
+			r.recorder.Event(instance, v1.EventTypeWarning, "HostLocalPVHostnameAffinity", msg)
+		}
 	}
 
 	IsPVCCreatedByCNSRegisterVolumeReconciler := false
@@ -1155,6 +1221,9 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			setInstanceError(ctx, r, instance, msg)
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
+		if hostLocalHostMoID != "" {
+			pvcSpec.Annotations[common.AnnESXiHostMoID] = hostLocalHostMoID
+		}
 		log.Debugf("PVC spec is: %+v", pvcSpec)
 		pvc, err = k8sclient.CoreV1().PersistentVolumeClaims(instance.Namespace).Create(ctx,
 			pvcSpec, metav1.CreateOptions{})
@@ -1186,15 +1255,27 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	}
 	if !isBound {
 		// Later passes take the bind-only fast path at the top of Reconcile.
-		setInstanceConditions(ctx, r, instance, falseCondition(cnsregistervolumev1alpha1.ConditionPvcBound,
-			cnsregistervolumev1alpha1.ReasonWaitingForBind, "Waiting for the PVC to be bound"))
+		// A PvcBound=True already recorded is never moved back: reconcileDelete
+		// relies on it to recognise a registration the workload owns.
+		if !isPvcBound(instance) {
+			setInstanceConditions(ctx, r, instance, falseCondition(cnsregistervolumev1alpha1.ConditionPvcBound,
+				cnsregistervolumev1alpha1.ReasonWaitingForBind, "Waiting for the PVC to be bound"))
+		}
 		log.Infof("PVC %s is not bound yet; will re-check", instance.Spec.PvcName)
 		return reconcile.Result{RequeueAfter: pvcBindPollInterval}, nil
 	}
 	{
 		log.Infof("PVC: %s is bound", instance.Spec.PvcName)
-		setInstanceConditions(ctx, r, instance,
-			trueCondition(cnsregistervolumev1alpha1.ConditionPvcBound, cnsregistervolumev1alpha1.ReasonBound, "PVC is bound"))
+		// PvcBound=True must be durable before any post-bind step runs. If the
+		// VM is deleted while a later step is in flight, reconcileDelete reads
+		// this condition to leave the volume to its PVC; without it, the delete
+		// would unregister a disk that the workload owns.
+		if err := publishConditions(ctx, r, instance, trueCondition(cnsregistervolumev1alpha1.ConditionPvcBound,
+			cnsregistervolumev1alpha1.ReasonBound, "PVC is bound")); err != nil {
+			log.Errorf("PVC %s is bound but PvcBound could not be recorded; will retry before any "+
+				"post-bind step: %v", instance.Spec.PvcName, err)
+			return reconcile.Result{RequeueAfter: timeout}, nil
+		}
 		// Allow binding before retrying VSLM, but do not declare registration
 		// complete until the flag clear is durable. Keep this before quota writes:
 		// failed clear attempts must not repeatedly add this volume's usage.
@@ -1233,7 +1314,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			} else {
 				// Create CNSVolumeInfo CR for static pv (pvCapacity set earlier from PVC or backend)
 				err = r.volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeID, instance.Namespace,
-					volume.StoragePolicyId, storageClassName, vc.Config.Host.String(), &pvCapacity, false)
+					volume.StoragePolicyId, storageClassName, "", vc.Config.Host.String(), &pvCapacity, false)
 				if err != nil {
 					log.Errorf("failed to store volumeID %q namespace %s StoragePolicyID %q StorageClassName %q "+
 						"and vCenter %q in CNSVolumeInfo CR. Error: %+v", volumeID, instance.Namespace,
@@ -1269,77 +1350,36 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 				return reconcile.Result{RequeueAfter: timeout}, nil
 			}
 
-			// Patch an increase of "reserved" in storagePolicyUsageCR.
-			patchedStoragePolicyUsageCR := storagePolicyUsageCR.DeepCopy()
-			if storagePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage != nil &&
-				storagePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Reserved != nil {
-				patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Reserved.Add(pvCapacity)
-			} else {
-				var (
-					usedQty     resource.Quantity
-					reservedQty resource.Quantity
-				)
-				reservedQty = *resource.NewQuantity(pvCapacity.Value(), pvCapacity.Format)
-				patchedStoragePolicyUsageCR.Status = storagepolicyusagev1alpha3.StoragePolicyUsageStatus{
-					ResourceTypeLevelQuotaUsage: &storagepolicyusagev1alpha3.QuotaUsageDetails{
-						Reserved: &reservedQty,
-						Used:     &usedQty,
-					},
-				}
-			}
-			err = syncer.PatchStoragePolicyUsage(ctx, cnsOperatorClient, storagePolicyUsageCR, patchedStoragePolicyUsageCR)
+			// Charge this PVC's capacity to Used in a single update. The volume already exists, so
+			// there is no in-flight operation to reserve for; going through Reserved would take two
+			// updates, and a failure between them leaves Reserved inflated, which full sync does not
+			// correct. Reserved is left untouched, so reservations of other in-flight operations on
+			// this StoragePolicyUsage are not affected.
+			err = syncer.UpdateStoragePolicyUsage(ctx, cnsOperatorClient, storagePolicyUsageCR,
+				func(patchedStoragePolicyUsageCR *storagepolicyusagev1alpha3.StoragePolicyUsage) bool {
+					quotaUsage := patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage
+					if quotaUsage == nil {
+						quotaUsage = &storagepolicyusagev1alpha3.QuotaUsageDetails{}
+						patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage = quotaUsage
+					}
+					if quotaUsage.Used != nil {
+						quotaUsage.Used.Add(pvCapacity)
+					} else {
+						usedQty := *resource.NewQuantity(pvCapacity.Value(), pvCapacity.Format)
+						quotaUsage.Used = &usedQty
+					}
+					return true
+				})
 			if err != nil {
+				// Requeue so the volume's usage is not left unaccounted. If the update committed but
+				// its response was lost, Used may be counted twice until full sync recomputes it.
 				log.Errorf("patching operation failed for StoragePolicyUsage CR: %q in namespace: %q. err: %v",
-					storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace, err)
-			}
-			// Retrieve the CR
-			currentStoragePolicyUsageCR := &storagepolicyusagev1alpha3.StoragePolicyUsage{}
-			finalStoragePolicyUsageCR := &storagepolicyusagev1alpha3.StoragePolicyUsage{}
-			key := apitypes.NamespacedName{Namespace: storagePolicyUsageCR.Namespace,
-				Name: storagePolicyUsageCR.Name}
-			err = cnsOperatorClient.Get(ctx, key, currentStoragePolicyUsageCR)
-			if err != nil {
-				log.Errorf("failed to get %s CR from supervisor namespace %q. Error: %+v",
 					storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace, err)
 				return reconcile.Result{RequeueAfter: timeout}, nil
 			}
-			finalStoragePolicyUsageCR = currentStoragePolicyUsageCR.DeepCopy()
-			// Decrease the Reserved field, and increase the Used field, by this PVC's own
-			// capacity only. Reserved is a pool shared across every disk in the same (e.g.
-			// multi-disk VM import) batch, so it may transiently hold other PVCs'
-			// still-outstanding reservations at the moment of this Get; draining the CR's
-			// entire current Reserved value here (instead of just this PVC's pvCapacity
-			// share) would steal those sibling reservations and double-count them into Used.
-			reservedBeforeTransfer := finalStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Reserved
-			if reservedBeforeTransfer.Cmp(pvCapacity) < 0 {
-				// Reserved should always be at least this PVC's own pvCapacity, since it was
-				// added there earlier in this same reconcile. If it isn't, the shared pool is
-				// already inconsistent for reasons outside this PVC's transition; clamp to
-				// zero instead of underflowing Reserved negative, and surface it loudly so the
-				// inconsistency is visible rather than silently compounding.
-				log.Errorf("StoragePolicyUsage CR %q in namespace %q has Reserved (%s) less than "+
-					"this PVC's own capacity (%s) being transferred to Used; the Reserved pool is "+
-					"inconsistent. Clamping Reserved to zero instead of underflowing negative.",
-					currentStoragePolicyUsageCR.Name, currentStoragePolicyUsageCR.Namespace,
-					reservedBeforeTransfer.String(), pvCapacity.String())
-				*finalStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Reserved = resource.Quantity{}
-			} else {
-				finalStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Reserved.Sub(pvCapacity)
-			}
-			finalStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage.Used.Add(pvCapacity)
-			err = syncer.PatchStoragePolicyUsage(ctx, cnsOperatorClient, currentStoragePolicyUsageCR,
-				finalStoragePolicyUsageCR)
-			if err != nil {
-				log.Errorf("patching operation failed for StoragePolicyUsage CR: %q in namespace: %q. err: %v",
-					currentStoragePolicyUsageCR.Name, currentStoragePolicyUsageCR.Namespace, err)
-			} else {
-				log.Infof("Successfully decreased the reserved field by %s "+
-					"for storagepolicyusage CR: %q in namespace: %q",
-					pvCapacity.String(), finalStoragePolicyUsageCR.Name, finalStoragePolicyUsageCR.Namespace)
-				log.Infof("Successfully increased the used field by %s "+
-					"for storagepolicyusage CR: %q in namespace: %q",
-					pvCapacity.String(), finalStoragePolicyUsageCR.Name, finalStoragePolicyUsageCR.Namespace)
-			}
+			log.Infof("Successfully increased the used field by %s "+
+				"for storagepolicyusage CR: %q in namespace: %q",
+				pvCapacity.String(), storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace)
 		}
 	}
 
@@ -1373,10 +1413,23 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 
 // validatePVCTopologyCompatibility checks if the existing PVC's topology annotation is compatible
 // with the volume's actual placement zone.
+//
+// isHostLocal reports a host-local volume, whose topology the caller has already resolved.
+// hostLocalHostMoID is its backing ESX host, set only when the PodVM v2 capability is enabled.
 func validatePVCTopologyCompatibility(ctx context.Context, k8sclient clientset.Interface, pvc *v1.PersistentVolumeClaim,
 	volumeDatastoreURL string, topologyMgr commoncotypes.ControllerTopologyService,
-	vc *cnsvsphere.VirtualCenter, datastoreAccessibleTopology []map[string]string, isHostLocal bool) error {
+	vc *cnsvsphere.VirtualCenter, datastoreAccessibleTopology []map[string]string, isHostLocal bool,
+	hostLocalHostMoID string) error {
 	log := logger.GetLogger(ctx)
+
+	addHostAnnotation := false
+	if hostLocalHostMoID != "" {
+		var err error
+		addHostAnnotation, err = needsAnnotation(pvc, common.AnnESXiHostMoID, hostLocalHostMoID)
+		if err != nil {
+			return fmt.Errorf("PVC %s/%s cannot be reused for the host-local volume: %w", pvc.Namespace, pvc.Name, err)
+		}
+	}
 
 	// Check if PVC has topology annotation
 	topologyAnnotation, exists := pvc.Annotations[common.AnnVolumeAccessibleTopology]
@@ -1399,6 +1452,9 @@ func validatePVCTopologyCompatibility(ctx context.Context, k8sclient clientset.I
 			pvc.Annotations = make(map[string]string)
 		}
 		pvc.Annotations[common.AnnVolumeAccessibleTopology] = topologyAnnotation
+		if addHostAnnotation {
+			pvc.Annotations[common.AnnESXiHostMoID] = hostLocalHostMoID
+		}
 
 		// Persist the topology annotation via a merge patch (resourceVersion-agnostic) instead of a
 		// full-object Update, so this write can't 409 if the PVC was already mutated earlier in this
@@ -1440,8 +1496,8 @@ func validatePVCTopologyCompatibility(ctx context.Context, k8sclient clientset.I
 			pvc.Namespace, pvc.Name, err)
 	}
 
-	// Determine the volume's actual topology. For host-local volumes the caller already resolved the
-	// node-driven {zone, hostname} topology; reuse it directly and skip the shared-datastore
+	// Determine the volume's actual topology. For host-local volumes the caller already resolved it;
+	// reuse it directly and skip the shared-datastore
 	// intersection recompute (GetTopologyInfoFromNodes), which would incorrectly drop the single-host
 	// datastore and reject the PVC.
 	var volumeTopologySegments []map[string]string
@@ -1464,12 +1520,37 @@ func validatePVCTopologyCompatibility(ctx context.Context, k8sclient clientset.I
 	if isTopologyCompatible(pvcTopologySegments, volumeTopologySegments) {
 		log.Infof("PVC %s/%s topology annotation is compatible with volume placement",
 			pvc.Namespace, pvc.Name)
+		if addHostAnnotation {
+			return addHostAnnotationToPVC(ctx, k8sclient, pvc, hostLocalHostMoID)
+		}
 		return nil
 	}
 
 	// No compatible topology found
 	return fmt.Errorf("PVC %s/%s topology annotation %s is not compatible with volume placement in zones %+v",
 		pvc.Namespace, pvc.Name, topologyAnnotation, volumeTopologySegments)
+}
+
+// addHostAnnotationToPVC adds the common.AnnESXiHostMoID annotation to a reused PVC that already has
+// its topology annotation, patching only that key.
+func addHostAnnotationToPVC(ctx context.Context, k8sclient clientset.Interface, pvc *v1.PersistentVolumeClaim,
+	hostMoID string) error {
+	log := logger.GetLogger(ctx)
+	patchBytes, err := annotationPatch(common.AnnESXiHostMoID, hostMoID)
+	if err != nil {
+		return err
+	}
+	if _, err = k8sclient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name,
+		apitypes.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
+		return fmt.Errorf("failed to add annotation %s to PVC %s/%s: %w", common.AnnESXiHostMoID,
+			pvc.Namespace, pvc.Name, err)
+	}
+	if pvc.Annotations == nil {
+		pvc.Annotations = make(map[string]string)
+	}
+	pvc.Annotations[common.AnnESXiHostMoID] = hostMoID
+	log.Infof("Added annotation %s=%s to PVC %s/%s", common.AnnESXiHostMoID, hostMoID, pvc.Namespace, pvc.Name)
+	return nil
 }
 
 // isTopologyCompatible checks if volume topology segments are compatible with PVC topology segments.
@@ -1643,7 +1724,8 @@ func validateAndFixPVVolumeMode(ctx context.Context, k8sclient clientset.Interfa
 	r *ReconcileCnsRegisterVolume, instance *cnsregistervolumev1alpha1.CnsRegisterVolume,
 	pv *v1.PersistentVolume, pvName, volumeID string, pvCapacity resource.Quantity,
 	accessMode v1.PersistentVolumeAccessMode, storageClassName string,
-	pvNodeAffinity *v1.VolumeNodeAffinity, timeout time.Duration, isRestore bool) (*v1.PersistentVolume, error) {
+	pvNodeAffinity *v1.VolumeNodeAffinity, hostLocalHostMoID string, timeout time.Duration,
+	isRestore bool) (*v1.PersistentVolume, error) {
 	log := logger.GetLogger(ctx)
 
 	// Determine expected volumeMode
@@ -1731,6 +1813,9 @@ func validateAndFixPVVolumeMode(ctx context.Context, k8sclient clientset.Interfa
 			accessMode, instance.Spec.VolumeMode, storageClassName, claimRef,
 			instance.Namespace, instance.Name)
 		pvSpec.Spec.NodeAffinity = pvNodeAffinity
+		if hostLocalHostMoID != "" {
+			setHostLocalPVMetadata(pvSpec, hostLocalHostMoID)
+		}
 		if isRestore {
 			setRestoreAnnotations(pvSpec, instance)
 		}
@@ -1874,11 +1959,21 @@ func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessible(ctx context.Context
 // bump metadata.generation.
 func setInstanceConditions(ctx context.Context, r *ReconcileCnsRegisterVolume,
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, conds ...*metav1.Condition) {
+	_ = publishConditions(ctx, r, instance, conds...)
+}
+
+// publishConditions is setInstanceConditions for the one caller that must know
+// whether the write landed: the PvcBound=True checkpoint, which reconcileDelete
+// relies on and which therefore has to be durable before any post-bind step
+// runs. It logs and rolls back exactly like setInstanceConditions, and returns
+// nil when nothing changed.
+func publishConditions(ctx context.Context, r *ReconcileCnsRegisterVolume,
+	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, conds ...*metav1.Condition) error {
 	log := logger.GetLogger(ctx)
 	origInstance := instance.DeepCopy()
 	applyConditions(instance, conds...)
 	if apiequality.Semantic.DeepEqual(origInstance.Status.Conditions, instance.Status.Conditions) {
-		return
+		return nil
 	}
 	if err := patchCnsRegisterVolumeStatus(ctx, r.client, origInstance, instance); err != nil {
 		// Roll the in-memory conditions back so they keep matching the server;
@@ -1886,7 +1981,9 @@ func setInstanceConditions(ctx context.Context, r *ReconcileCnsRegisterVolume,
 		instance.Status.Conditions = origInstance.Status.Conditions
 		log.Errorf("Failed to publish conditions on CnsRegisterVolume instance: %q on namespace: %q. err: %v",
 			instance.Name, instance.Namespace, err)
+		return err
 	}
+	return nil
 }
 
 // registrationSteps are the step conditions, in the order a registration passes
@@ -2196,6 +2293,97 @@ func patchCnsRegisterVolumeStatus(ctx context.Context, cnsOperatorClient client.
 	}
 }
 
+// abandonAfterPvcGone stops a registration whose PVC was deleted after it bound.
+//
+// Nothing left to do can succeed: the PVC belongs to its owner, which is
+// deleting it, and the CR's own deletion follows and is handled by
+// reconcileDelete. Ready records why the registration stopped, and the outcome
+// is recorded in terminalFailures so that requeues scheduled before it do not
+// run the pipeline again. After a restart the same check finds the persisted
+// PvcBound=True and the missing PVC again, so the outcome does not depend on
+// that in-memory record.
+func (r *ReconcileCnsRegisterVolume) abandonAfterPvcGone(ctx context.Context,
+	instance *cnsregistervolumev1alpha1.CnsRegisterVolume) reconcile.Result {
+	log := logger.GetLogger(ctx)
+	log.Infof("PVC %s/%s was bound and is now gone or terminating; abandoning the registration of "+
+		"CnsRegisterVolume %s: its owner is deleting it", instance.Namespace, instance.Spec.PvcName, instance.Name)
+	setInstanceConditions(ctx, r, instance, falseCondition(cnsregistervolumev1alpha1.ConditionReady,
+		cnsregistervolumev1alpha1.ReasonPvcTerminating,
+		"The bound PVC is being deleted by its owner, so the registration was abandoned"))
+	r.terminalFailures.Store(instanceKey(instance),
+		terminalFailure{uid: instance.UID, generation: instance.Generation})
+	return reconcile.Result{}
+}
+
+// isPvcBound reports whether this registration got as far as binding its PVC.
+//
+// The condition is the durable record of that. It is patched to the API server
+// as soon as the bind is observed, before any post-bind step runs, and a True
+// value is deliberately preserved across later passes, so it survives those
+// steps failing and being retried. The PVC itself cannot be consulted instead:
+// by the time a delete is reconciled, garbage collection has usually removed it.
+func isPvcBound(instance *cnsregistervolumev1alpha1.CnsRegisterVolume) bool {
+	cond := conditions.Get(instance, cnsregistervolumev1alpha1.ConditionPvcBound)
+	return cond != nil && cond.Status == metav1.ConditionTrue
+}
+
+// cnsCleanupDeadline bounds how long a deleted CnsRegisterVolume keeps retrying
+// CNS cleanup before giving up and releasing its finalizer.
+//
+// Cleanup failures are usually transient, so retrying is the right default. But
+// a fault that never clears used to hold the finalizer forever, which leaves the
+// Supervisor namespace in Terminating with no resolution short of editing the
+// object by hand. An FCD left registered in CNS can be reclaimed afterwards, so
+// bounding the wait trades a recoverable leak for a recoverable namespace.
+const cnsCleanupDeadline = 10 * time.Minute
+
+// giveUpOnCleanup reports whether a failed CNS cleanup during deletion should
+// stop being retried, and records the failure either way.
+//
+// Within cnsCleanupDeadline of the deletion timestamp it logs the failure and
+// returns false, so the caller requeues. Past the deadline it records the error
+// on the CR and returns true, so the caller can release the finalizer. The
+// message names the volume, because at that point the volume may still be
+// registered in CNS and need manual cleanup.
+func (r *ReconcileCnsRegisterVolume) giveUpOnCleanup(ctx context.Context,
+	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, volumeID string, cause error) bool {
+	log := logger.GetLogger(ctx).With("name", instance.Name).With("namespace", instance.Namespace).
+		With("volumeID", volumeID)
+	if instance.DeletionTimestamp == nil {
+		log.With("error", cause).Error("Failed to cleanup CNS volume")
+		return false
+	}
+	elapsed := time.Since(instance.DeletionTimestamp.Time).Truncate(time.Second)
+	if elapsed <= cnsCleanupDeadline {
+		// elapsed is formatted, not passed as a Duration: zap renders a Duration
+		// as a bare number of seconds, which reads as a timestamp in the logs.
+		log.With("error", cause).With("elapsed", elapsed.String()).
+			With("deadline", cnsCleanupDeadline.String()).
+			Error("Failed to cleanup CNS volume; will retry")
+		return false
+	}
+	msg := fmt.Sprintf("Giving up on CNS cleanup of volume %s after %s: %v. The volume may still be "+
+		"registered in CNS and need manual cleanup. Releasing the finalizer so the namespace can "+
+		"finish deleting.", volumeID, elapsed, cause)
+	log.Error(msg)
+	setInstanceError(ctx, r, instance, msg)
+	return true
+}
+
+// growDeleteBackoff doubles the requeue interval of a delete that is retrying.
+//
+// The delete path otherwise reuses whatever interval the registration left
+// behind, which is one second for a CR that never failed, so a cleanup that
+// keeps failing would re-issue a CNS call every second for as long as it lasts.
+// No event is recorded here: a warning per retry would be noise, and recordEvent
+// already owns the doubling for the paths that do publish one.
+func growDeleteBackoff(request reconcile.Request) {
+	backOffDurationMapMutex.Lock()
+	defer backOffDurationMapMutex.Unlock()
+	backOffDuration[request.NamespacedName] = min(backOffDuration[request.NamespacedName]*2,
+		cnsoperatortypes.MaxBackOffDurationForReconciler)
+}
+
 // reconcileDelete handles deletion of a CnsRegisterVolume instance.
 // This function ensures that:
 //  1. If registration hasn't started or failed early, we can safely delete without cleanup
@@ -2204,7 +2392,8 @@ func patchCnsRegisterVolumeStatus(ctx context.Context, cnsOperatorClient client.
 //  4. If PVC and PV are bound, we can safely remove the finalizer and let
 //     CNSUnregisterVolume workflow handle deletion of PVC and PV
 //
-// The finalizer is only removed after all cleanup is complete.
+// The finalizer is only removed after all cleanup is complete, or after
+// cnsCleanupDeadline has passed with the cleanup still failing.
 func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume,
 	request reconcile.Request, timeout time.Duration) (reconcile.Result, error) {
@@ -2214,8 +2403,19 @@ func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 	// If already registered successfully, the CR's lifecycle belongs to its owner:
 	// the VirtualMachine when VM Operator created it, otherwise the PVC it registered.
 	// We can safely remove the finalizer and let Kubernetes garbage collection handle it.
-	if instance.Status.Registered {
-		log.Info("Instance already registered. Removing finalizer")
+	//
+	// A bound PVC means the same thing even while Registered is still false. The
+	// volume, its PV and its PVC all exist and belong to the workload; only the
+	// post-bind bookkeeping (VM-delete protection, quota, CnsVolumeInfo) had not
+	// finished. Undoing the registration at that point would unregister a disk a
+	// live VM and a bound PVC own, and a CNS fault while doing so requeued forever
+	// and left the Supervisor namespace stuck in Terminating. Deleting the PVC and
+	// the PV owns the volume from here.
+	//
+	// This check must stay ahead of resolveInFlightTaskForDelete below, which
+	// retries the same cleanup silently once the PV is gone.
+	if instance.Status.Registered || isPvcBound(instance) {
+		log.Info("Instance is registered or its PVC is bound. Removing finalizer")
 		err := removeFinalizer(ctx, r.client, instance)
 		if err != nil {
 			log.With("error", err).Error("Failed to remove finalizer")
@@ -2301,8 +2501,8 @@ func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 		// A volume owned by another registration is left alone. Nothing of this
 		// instance remains either way, so the finalizer can be removed.
 		_, err := r.cleanupCNSVolume(ctx, instance, volumeID)
-		if err != nil {
-			log.With("error", err).Error("Failed to cleanup CNS volume")
+		if err != nil && !r.giveUpOnCleanup(ctx, instance, volumeID, err) {
+			growDeleteBackoff(request)
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
 	}
@@ -2545,11 +2745,21 @@ func (r *ReconcileCnsRegisterVolume) cleanupCNSVolume(
 
 // unregisterFCD de-registers a volume as FCD, converting it back to a legacy disk.
 // This is used when the volume was originally registered from a DiskURLPath.
+//
+// A vim.fault.NotFound from CNS means the FCD no longer exists, e.g. because
+// DeleteVolume already removed it when the PVC/PV were reclaimed. Retrying cannot
+// change that, so it is treated as already unregistered. Returning the error
+// instead would requeue the CR forever and keep its finalizer in place.
 func (r *ReconcileCnsRegisterVolume) unregisterFCD(ctx context.Context, volumeID string) error {
 	log := logger.GetLogger(ctx)
 
 	log.With("volumeID", volumeID).Info("Unregistering FCD (unregDisk=true)")
-	if _, err := r.volumeManager.UnregisterVolume(ctx, volumeID, true); err != nil {
+	if faultType, err := r.volumeManager.UnregisterVolume(ctx, volumeID, true); err != nil {
+		if faultType == fault.VimFaultNotFound {
+			log.With("volumeID", volumeID).With("fault", faultType).With("error", err).
+				Warn("FCD not found, treating it as already unregistered")
+			return nil
+		}
 		log.With("volumeID", volumeID).With("error", err).Error("Failed to unregister FCD")
 		return err
 	}
