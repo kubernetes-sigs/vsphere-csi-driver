@@ -3164,10 +3164,8 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if currentSnapshotCount >= snapshotLimit {
 			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"the number of snapshots (%d) on the source volume %s has reached or exceeded "+
-					"the configured maximum (%d) for namespace %s. Review the snapshots of this volume "+
-					"or increase %s in the %s ConfigMap of the namespace",
-				currentSnapshotCount, volumeID, snapshotLimit, volumeSnapshotNamespace,
-				common.ConfigMapKeyMaxSnapshotsPerVolume, common.ConfigMapCSILimits)
+					"the configured maximum (%d) for namespace %s",
+				currentSnapshotCount, volumeID, snapshotLimit, volumeSnapshotNamespace)
 		}
 		log.Infof("Current snapshot count for volume %q is %d, within limit of %d",
 			volumeID, currentSnapshotCount, snapshotLimit)
@@ -3431,8 +3429,8 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 					req.VolumeId)
 			} else {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-					"volume %s has existing snapshots %v and cannot be expanded. "+
-						"Delete the snapshots before expanding the volume", req.VolumeId, snapshots)
+					"volume %s has %d existing snapshots and cannot be expanded",
+						req.VolumeId, len(snapshots))
 			}
 
 		}

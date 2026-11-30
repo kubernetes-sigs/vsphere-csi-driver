@@ -366,10 +366,8 @@ func TestCnsNodeVMBatchAttachmentWhenVmOnVcenterReturnsNotFoundErrorAndInstanceI
 				t.Fatalf("failed to get cnsnodevmbatchattachemnt instance")
 			}
 
-			expectedReconcileError := fmt.Errorf("VM with instance UUID %s does not exist in vCenter. "+
-				"The VirtualMachine CR is deleted or is being deleted, but CnsNodeVMBatchAttachment %s is not. "+
-				"Ask the vSphere administrator to inspect the CnsNodeVMBatchAttachment, which may be stale because its VM "+
-				"no longer exists.", nodeUUID, testCnsNodeVMBatchAttachmentName)
+			expectedReconcileError := fmt.Errorf("VM with instance UUID %s was not found in vCenter, "+
+				"but CnsNodeVMBatchAttachment %s is not being deleted.", nodeUUID, testCnsNodeVMBatchAttachmentName)
 			expectedErrorMsg := expectedReconcileError.Error()
 			assert.Equal(t, expectedErrorMsg, updatedCnsNodeVMBatchAttachment.Status.Conditions[0].Message)
 		})

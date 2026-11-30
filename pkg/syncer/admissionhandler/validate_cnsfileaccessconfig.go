@@ -186,8 +186,8 @@ func cnsFileAccessConfigAlreadyExists(ctx context.Context, clientConfig *rest.Co
 	if len(cnsFileAccessConfigList.Items) > 1 {
 		// We should never reach here but it's good to have this check.
 		return "", fmt.Errorf("found %d CnsFileAccessConfig instances for VM %s and PVC %s; "+
-			"only one is allowed. Remove or correct the duplicate entries (kubectl get cnsfileaccessconfig) and retry",
-			len(cnsFileAccessConfigList.Items), vm, pvc)
+			"only one is allowed; the duplicates are in namespace %s",
+			len(cnsFileAccessConfigList.Items), vm, pvc, namespace)
 	}
 
 	return "", nil

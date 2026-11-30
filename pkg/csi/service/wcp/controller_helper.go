@@ -1154,7 +1154,7 @@ func getSnapshotLimitForNamespace(ctx context.Context, k8sClient kubernetes.Inte
 	if !exists {
 		// Key not found in ConfigMap, fail the request
 		errMsg := fmt.Sprintf("ConfigMap %s exists in namespace %s but is missing required key '%s'. "+
-			"Add the key, or ask the administrator to review the ConfigMap, to use the default",
+			"The default limit is used only when the ConfigMap is not found",
 			common.ConfigMapCSILimits, namespace, common.ConfigMapKeyMaxSnapshotsPerVolume)
 		log.Errorf("getSnapshotLimitForNamespace: %s", errMsg)
 		return 0, errors.New(errMsg)

@@ -320,10 +320,8 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		// If VM is nil, it means it is deleted from the vCenter.
 		if instance.DeletionTimestamp == nil {
 			// If VM is deleted from the VC but CnsNodeVMBatchAttachment is not being deleted, it is an error.
-			err := fmt.Errorf("VM with instance UUID %s does not exist in vCenter. "+
-				"The VirtualMachine CR is deleted or is being deleted, but CnsNodeVMBatchAttachment %s is not. "+
-				"Ask the vSphere administrator to inspect the CnsNodeVMBatchAttachment, which may be stale because its VM "+
-				"no longer exists.", instance.Spec.InstanceUUID, instance.Name)
+			err := fmt.Errorf("VM with instance UUID %s was not found in vCenter, "+
+				"but CnsNodeVMBatchAttachment %s is not being deleted.", instance.Spec.InstanceUUID, instance.Name)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
 		// If CnsNodeVMBatchAttachment is also being deleted, then all volumes on the instance can be considered detached.
