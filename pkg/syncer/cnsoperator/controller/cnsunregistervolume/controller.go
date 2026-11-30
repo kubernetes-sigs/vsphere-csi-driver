@@ -416,7 +416,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to protect associated PVC with error ", err)
 				return "", fmt.Errorf("failed to add the unregister protection finalizer to PVC %s/%s: %v. "+
-					"Verify the PVC exists and the CSI driver has RBAC access to it",
+					"Check API server availability and that the CSI driver may patch PVCs; the operation will be retried",
 					params.namespace, params.pvcName, err)
 			}
 
@@ -430,7 +430,8 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to set reclaim policy to Retain on associated PV with error ", err)
 				return "", fmt.Errorf("failed to set reclaim policy to Retain on PV %s: %v. "+
-					"Verify the PV exists and the CSI driver has RBAC access to it", params.pvName, err)
+					"Check API server availability and that the CSI driver may patch PVs; the operation will be retried",
+					params.pvName, err)
 			}
 
 			log.Info("associated PV not found. Continuing with volume unregistration")
@@ -468,7 +469,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		faultType, err := volMgr.UnregisterVolume(ctx, params.volumeID, unregDisk)
 		if err != nil {
 			log.Error("failed to unregister CNS volume with error ", err)
-			return faultType, fmt.Errorf("failed to unregister volume %s from CNS: %v", params.volumeID, err)
+			return faultType, fmt.Errorf("CNS unregister request failed: %v", err)
 		}
 	}
 

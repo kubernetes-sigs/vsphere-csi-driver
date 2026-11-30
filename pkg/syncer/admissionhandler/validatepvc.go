@@ -49,7 +49,7 @@ const (
 		"VAC update is not supported to or from a host local storage policy"
 	VACChangeCompatibilityCheckFailedErrorMessage = "VolumeAttributesClass modification is not allowed: " +
 		"the host-local storage policy compatibility check could not be completed; " +
-		"check the CSI syncer logs for 'compatibility check failed' and retry"
+		"retry, and if the failure persists ask the vSphere administrator to check the CSI syncer logs"
 )
 
 // hostLocalStorageClassAnn is "true" on StorageClasses/VACs backed by a host local policy.

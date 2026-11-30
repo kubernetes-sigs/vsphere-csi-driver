@@ -403,7 +403,8 @@ func (r *ReconcileVKSRegisterVolume) Reconcile(ctx context.Context,
 	case err == nil:
 		if !guestPVMatchesExpected(existingPV, supervisorPVCName, instance) {
 			msg := fmt.Sprintf("existing guest PV %q does not match the expected volumeHandle %q and "+
-				"claimRef %s/%s. Correct the PV spec or delete the PV, then recreate the VKSRegisterVolume.",
+				"claimRef %s/%s. Inspect the PV and the workload that owns it to verify which volume it refers to, "+
+				"then recreate the VKSRegisterVolume with matching values.",
 				guestPVName, supervisorPVCName, instance.Namespace, instance.Spec.PVCName)
 			log.Errorf("VKSRegisterVolume %s/%s: %s", instance.Namespace, instance.Name, msg)
 			r.setStatusFailed(ctx, instance, msg)

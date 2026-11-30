@@ -85,7 +85,8 @@ func ControllerPublishForFileVolumeServiceVolume(ctx context.Context,
 		// Surface as a retryable error so the external-attacher will retry.
 		msg := fmt.Sprintf("FVS supervisor PVC %q in namespace %q is missing required %q annotation; "+
 			"the supervisor has not yet populated the NFSv4.1 export path. The attach will be retried; "+
-			"if it persists, check the file volume service status on the Supervisor",
+			"if it persists, ask the vSphere administrator to check the file volume service status on the "+
+			"Supervisor",
 			svPVC.Name, svPVC.Namespace, common.Nfsv4ExportPathAnnotationKey)
 		log.Error(msg)
 		return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)

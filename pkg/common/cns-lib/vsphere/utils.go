@@ -546,9 +546,14 @@ func FilterSuspendedDatastores(ctx context.Context, datastoreInfoList []*Datasto
 		}
 	}
 	if len(filteredList) == 0 {
+		if len(datastoreInfoList) == 0 {
+			return filteredList, logger.LogNewErrorf(log,
+				"no datastores are available for volume creation: no candidate datastores were found")
+		}
 		return filteredList, logger.LogNewErrorf(log,
-			"no datastores are available for volume creation: %d candidate datastore(s) were evaluated and those "+
-				"with the custom value cns.vmware.com/datastoreSuspended were excluded", len(datastoreInfoList))
+			"no datastores are available for volume creation: all %d candidate datastore(s) have the custom "+
+				"value cns.vmware.com/datastoreSuspended set. Clear it on a datastore or provision the "+
+				"volume on another datastore", len(datastoreInfoList))
 	}
 	log.Infof("Filtered list of datastores after removing suspended ones are: %+v", filteredList)
 	return filteredList, nil

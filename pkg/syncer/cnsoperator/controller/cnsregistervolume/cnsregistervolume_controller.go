@@ -622,7 +622,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			if pvName != staticPvNamePrefix+volInfo.VolumeID.Id {
 				msg := fmt.Sprintf("PV %q with volume ID %q for volume path %q "+
 					"is already present. Cannot create multiple PVs for the same disk; "+
-					"delete the existing PV or use a different disk.", pvName, volInfo.VolumeID.Id,
+					"verify whether the existing PV already serves this disk, or use a different disk.", pvName, volInfo.VolumeID.Id,
 					instance.Spec.DiskURLPath)
 				log.Errorf(msg)
 				setInstanceError(ctx, r, instance, msg)
@@ -1152,7 +1152,8 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		log.Errorf("Duplicate Request. There already exists a PV: %s which is bound", pvName)
 		setInstanceError(ctx, r, instance,
 			fmt.Sprintf("PV %q is already bound to a different PVC. Use a different volume, "+
-				"or delete the existing PV and PVC before registering this volume again.", pvName))
+				"or inspect the existing PV and PVC to verify that spec.volumeID, spec.pvcName and "+
+				"spec.diskURLPath are correct.", pvName))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
 	// A host-local PV that already exists may have been created before the host pin existed; add
@@ -1193,7 +1194,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			// created to import a new volume with PVC name which is already
 			// created and is bound.
 			msg := fmt.Sprintf("PVC %s in namespace %s is already bound to PV %q. "+
-				"Choose a different pvcName or delete the existing PVC.",
+				"Choose a different pvcName.",
 				instance.Spec.PvcName, instance.Namespace, pvc.Spec.VolumeName)
 			log.Errorf(msg)
 			setInstanceError(ctx, r, instance, msg)
@@ -1687,7 +1688,7 @@ func validateCnsRegisterVolumeSpec(ctx context.Context, instance *cnsregistervol
 				if pvName != staticPvNamePrefix+instance.Spec.VolumeID {
 					msg = fmt.Sprintf("PV %q with volume ID %q "+
 						"is already present. Cannot create multiple PVs for the same volume ID; "+
-						"delete the existing PV first.", pvName, instance.Spec.VolumeID)
+						"verify whether the existing PV already serves this volume.", pvName, instance.Spec.VolumeID)
 				}
 			}
 		}

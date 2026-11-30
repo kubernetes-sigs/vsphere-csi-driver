@@ -2722,7 +2722,7 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 
 		if taskResult == nil {
 			return logger.LogNewErrorf(log,
-				"CNS returned no result for the ConfigureVolumeACLs task: %q"+
+				"CNS returned no result for the ConfigureVolumeACLs task (opId %q)"+
 					"; retry the operation, and if it persists check the CNS service health on vCenter. "+
 					"ConfigureVolumeACLsSpec: %q",
 				taskInfo.ActivationId, spew.Sdump(spec))
@@ -4325,15 +4325,23 @@ func (m *defaultManager) BatchAttachVolumes(ctx context.Context,
 		var overallError error
 		var errMsg string
 		if len(volumesThatFailedToAttach) != 0 {
-			errMsg = strings.Join(volumesThatFailedToAttach, ",")
+			quotedIDs := make([]string, 0, len(volumesThatFailedToAttach))
+			for _, id := range volumesThatFailedToAttach {
+				quotedIDs = append(quotedIDs, fmt.Sprintf("%q", id))
+			}
+			errMsg = strings.Join(quotedIDs, ",")
 			perVolumeErrs := make([]string, 0, len(volumesThatFailedToAttach))
 			for _, res := range batchAttachResult {
 				if res.Error != nil {
 					perVolumeErrs = append(perVolumeErrs, fmt.Sprintf("%q: %v", res.VolumeID, res.Error))
 				}
 			}
+			perVolumeMsg := strings.Join(perVolumeErrs, "; ")
+			if perVolumeMsg == "" {
+				perVolumeMsg = "no per-volume error was reported"
+			}
 			overallError = fmt.Errorf("failed to attach volumes %s to the node VM %q (opID %q): %s. Retry the "+
-				"operation", errMsg, vm.UUID, taskInfo.ActivationId, strings.Join(perVolumeErrs, "; "))
+				"operation", errMsg, vm.UUID, taskInfo.ActivationId, perVolumeMsg)
 			return batchAttachResult, csifault.CSIBatchAttachFault, overallError
 		}
 		log.Infof("BatchAttach: all volumes attached successfully with opID %s", taskInfo.ActivationId)
@@ -4768,8 +4776,8 @@ func TranslateVslmError(ctx context.Context, err error) error {
 				"changeID mismatch. The caller should correct the error and resubmit the call: %v", err)
 		default:
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"An internal error occurred, for example a CBT disk open failure, a locked FCD or a missing disk. "+
-					"The caller should retry the operation: %v", err)
+				"vCenter reported an internal error while querying changed blocks: %v. Check the state of the "+
+					"volume and snapshot in vCenter before retrying", err)
 		}
 	case vim25types.SystemError:
 		return logger.LogNewErrorCodef(log, codes.Internal,
@@ -4810,17 +4818,34 @@ func describeFault(fault *vim25types.LocalizedMethodFault) string {
 	if fault == nil {
 		return "no fault details returned by CNS"
 	}
-	desc := fmt.Sprintf("%T", fault.Fault)
+	desc := ""
+	if fault.Fault != nil {
+		desc = strings.TrimPrefix(fmt.Sprintf("%T", fault.Fault), "*types.")
+	}
 	if fault.LocalizedMessage != "" {
-		desc += ": " + fault.LocalizedMessage
+		if desc != "" {
+			desc += ": "
+		}
+		desc += fault.LocalizedMessage
+	}
+	if desc == "" {
+		desc = "no fault details returned by CNS"
 	}
 	if fault.Fault != nil {
 		if mf := fault.Fault.GetMethodFault(); mf != nil && mf.FaultCause != nil {
-			desc += fmt.Sprintf(" (cause %T", mf.FaultCause.Fault)
-			if mf.FaultCause.LocalizedMessage != "" {
-				desc += ": " + mf.FaultCause.LocalizedMessage
+			cause := ""
+			if mf.FaultCause.Fault != nil {
+				cause = strings.TrimPrefix(fmt.Sprintf("%T", mf.FaultCause.Fault), "*types.")
 			}
-			desc += ")"
+			if mf.FaultCause.LocalizedMessage != "" {
+				if cause != "" {
+					cause += ": "
+				}
+				cause += mf.FaultCause.LocalizedMessage
+			}
+			if cause != "" {
+				desc += " (cause: " + cause + ")"
+			}
 		}
 	}
 	return desc

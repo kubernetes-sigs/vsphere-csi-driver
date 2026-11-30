@@ -681,8 +681,7 @@ func TestUnregisterVolume(t *testing.T) {
 		}
 		mockMgr := volume.NewMockManager(true, errors.New(errMsg), fault.VimFaultCNSFault)
 		params := params{volumeID: "mock-volume-id"}
-		expErr := fmt.Sprintf("failed to unregister volume %s from CNS: %s",
-			params.volumeID, errMsg)
+		expErr := fmt.Sprintf("CNS unregister request failed: %s", errMsg)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), mockMgr, request, params)

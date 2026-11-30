@@ -425,7 +425,8 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 		}
 		operationMode = guestInitParams.OperationMode
 	} else {
-		return nil, fmt.Errorf("wrong orchestrator params type %T for cluster flavor %q", params, controllerClusterFlavor)
+		return nil, fmt.Errorf("internal error: unexpected orchestrator parameters for cluster flavor %q",
+			controllerClusterFlavor)
 	}
 
 	// Add the snapshot informer factory only for guest clusters where ImprovedVolumeVisibility is
@@ -2363,8 +2364,8 @@ func (c *K8sOrchestrator) IsLinkedCloneRequest(ctx context.Context, pvcName stri
 			pvcName, pvcNamespace)
 		return false, errors.New("linked clone support is not enabled for the linked clone " +
 			"request pvc " + pvcName + " in namespace " + pvcNamespace +
-			". Enable the " + fss + " capability or remove the " + common.AnnKeyLinkedClone +
-			" annotation from the PVC")
+			". Ask the vSphere administrator to enable the " + fss + " capability, or remove the " +
+			common.AnnKeyLinkedClone + " annotation from the PVC")
 	}
 	if hasLinkedCloneAnn {
 		return true, nil

@@ -1377,16 +1377,16 @@ func QueryVolumeCryptoKeyByID(
 
 	blockVolumeInfo, ok := result.VolumeInfo.(*cnstypes.CnsBlockVolumeInfo)
 	if !ok {
-		return nil, fmt.Errorf("failed to retrieve CNS block volume info for volume %q: unexpected volume info type %T",
-			volumeID, result.VolumeInfo)
+		return nil, fmt.Errorf("failed to retrieve CNS block volume info for volume %q: "+
+			"CNS did not return block volume info, so the volume may not be a block volume", volumeID)
 	}
 
 	storageObj := blockVolumeInfo.VStorageObject
 
 	diskFileBackingInfo, ok := storageObj.Config.Backing.(*vim25types.BaseConfigInfoDiskFileBackingInfo)
 	if !ok {
-		return nil, fmt.Errorf("failed to retrieve disk backing info for volume %q: unexpected backing type %T",
-			volumeID, storageObj.Config.Backing)
+		return nil, fmt.Errorf("failed to retrieve disk backing info for volume %q: "+
+			"the volume does not have a file-backed disk", volumeID)
 	}
 
 	return diskFileBackingInfo.KeyId, nil

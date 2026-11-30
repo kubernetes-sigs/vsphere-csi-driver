@@ -402,7 +402,7 @@ func (r *ReconcileSnapshotMetadataService) Reconcile(ctx context.Context,
 	secretName := cert.Spec.SecretName
 	if secretName == "" {
 		msg := fmt.Sprintf("Certificate %s/%s has no spec.secretName, so the CA cannot be synced. "+
-			"Set spec.secretName on the Certificate (cert-manager)", cert.Namespace, cert.Name)
+			"Set spec.secretName on the Certificate (cert-manager).", cert.Namespace, cert.Name)
 		recordEvent(ctx, r, sms, v1.EventTypeWarning, msg)
 		reconcileLog.Errorf("Operation failed, reporting failure status to Prometheus."+
 			" Fault Type: %q", csifault.CSIInternalFault)

@@ -198,14 +198,15 @@ func (l *ListViewImpl) createListView(ctx context.Context, tasks []types.Managed
 	vc := l.vc()
 	if err := vc.Connect(ctx); err != nil {
 		// Connect's error already names the vCenter and carries the connectivity/credentials advice.
-		return logger.LogNewErrorf(log, "failed to connect to vCenter for the ListView: %+v", err)
+		return logger.LogNewErrorf(log, "%+v", err)
 	} else {
 		log.Debugf("connection to vc successful")
 	}
 	client := vc.VimClient()
 	if client == nil {
 		return logger.LogNewErrorf(log, "failed to create a ListView on vCenter %q: "+
-			"the vCenter client is nil after connect",
+			"the connection to vCenter returned no client. Verify vCenter connectivity and the credentials "+
+			"in the vSphere config secret, then retry",
 			vc.Config.Host.String())
 	}
 	l.setClient(client)

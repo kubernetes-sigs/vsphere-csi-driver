@@ -371,7 +371,7 @@ func TestValidatePVCRequestForCryptoInfeasibleVAC(t *testing.T) {
 			name:               "Non-encrypted current VAC is denied",
 			encryptedVACPolicy: ptr.To(false),
 			expectedResult:     false,
-			expectedReason:     `effective status.currentVolumeAttributesClassName "test-vac"`,
+			expectedReason:     `VolumeAttributesClass "test-vac" that is currently applied`,
 		},
 		{
 			name:           "Missing current VAC is denied as not found",

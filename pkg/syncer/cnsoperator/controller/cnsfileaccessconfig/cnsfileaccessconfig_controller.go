@@ -871,7 +871,7 @@ func validateVmAndPvc(ctx context.Context, instanceLabels map[string]string, ins
 
 	for key := range vm.Labels {
 		if strings.Contains(key, capvVmLabelKey) {
-			msg := fmt.Sprintf("A CnsFileAccessConfig created directly by a user cannot target TKG VM %s. "+
+			msg := fmt.Sprintf("A CnsFileAccessConfig created directly by a user cannot target VKS guest cluster VM %s. "+
 				"Delete this CnsFileAccessConfig.", vm.Name)
 			log.Errorf(msg)
 			err := errors.New(msg)

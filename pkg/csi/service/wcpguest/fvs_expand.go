@@ -112,7 +112,8 @@ func controllerExpandForFVSFileVolume(ctx context.Context,
 		if waitErr := checkForSupervisorPVCCapacityReached(ctx, c.supervisorClient, clone,
 			gcPvcRequestSize, timeout); waitErr != nil {
 			msg := fmt.Sprintf("expansion of FVS file volume %s did not complete: %v. "+
-				"Check the events on the Supervisor PVC and the storage quota, then retry", volumeID, waitErr)
+				"Ask the vSphere administrator to check the Supervisor PVC events and the storage quota, "+
+				"then retry", volumeID, waitErr)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 		}
@@ -128,7 +129,8 @@ func controllerExpandForFVSFileVolume(ctx context.Context,
 			if err := checkForSupervisorPVCCapacityReached(ctx, c.supervisorClient, svPVC,
 				gcPvcRequestSize, timeout); err != nil {
 				msg := fmt.Sprintf("expansion of FVS file volume %s did not complete: %v. "+
-					"Check the events on the Supervisor PVC and the storage quota, then retry", volumeID, err)
+					"Ask the vSphere administrator to check the Supervisor PVC events and the storage quota, "+
+					"then retry", volumeID, err)
 				log.Error(msg)
 				return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 			}

@@ -355,7 +355,8 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 	}
 	if !allVCentersSupportvSANFileService {
 		return logger.LogNewErrorf(log, "vSAN file service is not supported on one or more of the configured vCenters. "+
-			"Use a vCenter version that supports vSAN file service or do not create file volumes.")
+			"The controller cannot start until every configured vCenter supports vSAN file service: "+
+			"upgrade those vCenters or remove them from the vSphere config.")
 	}
 
 	// CSI Transaction Support requires both FSS to be enabled AND all vCenters to support CNS transactions
@@ -1593,8 +1594,8 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 
 				if isvSANFileServicesDisabledInAllVCs {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.FailedPrecondition,
-						"file volume creation is not supported on vSAN 6.7 U3. "+
-							"Upgrade to a vSAN/vCenter release that supports vSAN file service")
+						"file volume creation is not possible because vSAN file service is not supported "+
+							"on the configured vCenter. Use a vCenter that supports vSAN file service")
 				}
 				return c.createFileVolume(ctx, req)
 			} else {
@@ -1606,8 +1607,8 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				}
 				if !isvSANFileServicesSupported {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.FailedPrecondition,
-						"file volume creation is not supported on vSAN 6.7 U3. "+
-							"Upgrade to a vSAN/vCenter release that supports vSAN file service")
+						"file volume creation is not possible because vSAN file service is not supported "+
+							"on the configured vCenter. Use a vCenter that supports vSAN file service")
 				}
 				return c.createFileVolume(ctx, req)
 			}

@@ -738,10 +738,9 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		isBound, boundPVC, err := isPVCInSupervisorClusterBound(ctx, c.supervisorClient,
 			pvc, time.Duration(getProvisionTimeoutInMin(ctx))*time.Minute)
 		if !isBound {
-			unboundMsg := fmt.Sprintf("supervisor PVC %q in namespace %q did not become bound: %v",
-				pvc.Name, c.supervisorNamespace, err)
-			msg := unboundMsg + ". Check the events on the supervisor PVC and the StorageClass and " +
-				"storage quota of the vSphere Namespace; the provisioner will retry"
+			unboundMsg := fmt.Sprintf("failed to wait for the supervisor PVC to become bound: %v", err)
+			msg := unboundMsg + ". Ask the vSphere administrator to check the events on the supervisor PVC " +
+				"and the StorageClass and storage quota of the vSphere Namespace; the provisioner will retry"
 			log.Error(msg)
 			eventList, err := c.supervisorClient.CoreV1().Events(c.supervisorNamespace).List(ctx,
 				metav1.ListOptions{
@@ -1526,8 +1525,9 @@ func controllerPublishForFileVolume(ctx context.Context, req *csi.ControllerPubl
 		cnsfileaccessconfig, ok := event.Object.(*cnsfileaccessconfigv1alpha1.CnsFileAccessConfig)
 		if !ok {
 			msg := fmt.Sprintf("timed out waiting for CnsFileAccessConfig instance %q to become ready. "+
-				"Last seen error on the instance: %q. Check the CnsFileAccessConfig status and the Supervisor "+
-				"CSI driver logs, then retry", cnsFileAccessConfigInstance.Name, cnsFileAccessConfigInstanceErr)
+				"Last seen error on the instance: %q. Ask the vSphere administrator to check the "+
+				"CnsFileAccessConfig status and the Supervisor CSI driver logs, then retry",
+				cnsFileAccessConfigInstance.Name, cnsFileAccessConfigInstanceErr)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 		}
@@ -2714,7 +2714,8 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 				log.Infof("Timeout waiting for supervisor PVC %s modify volume completion", pvcName)
 				return status.Errorf(codes.DeadlineExceeded,
 					"timed out waiting for the Supervisor to complete the modify operation for volume %s. "+
-						"Check the Supervisor PVC ModifyVolumeStatus and events; the resizer will retry", pvcName)
+						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events; "+
+						"the resizer will retry", pvcName)
 			}
 			log.Infof("Context cancelled while waiting for supervisor PVC %s modify volume completion", pvcName)
 			return status.Errorf(codes.DeadlineExceeded,
@@ -2724,7 +2725,8 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 				log.Infof("Watch channel closed for supervisor PVC %s, timeout reached", pvcName)
 				return status.Errorf(codes.DeadlineExceeded,
 					"timed out waiting for the Supervisor to complete the modify operation for volume %s. "+
-						"Check the Supervisor PVC ModifyVolumeStatus and events; the resizer will retry", pvcName)
+						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events; "+
+						"the resizer will retry", pvcName)
 			}
 
 			pvc, ok := event.Object.(*corev1.PersistentVolumeClaim)
@@ -2751,7 +2753,8 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 					// so the user can retry with a different policy.
 					return status.Errorf(codes.InvalidArgument,
 						"modify volume operation for volume %s was marked infeasible by the Supervisor for "+
-							"VolumeAttributesClass %q. Check the Supervisor PVC events for the reason, then retry "+
+							"VolumeAttributesClass %q. Ask the vSphere administrator to check the Supervisor PVC events for "+
+							"the reason, then retry "+
 							"with a different VolumeAttributesClass", pvcName, targetVAC)
 				}
 			}

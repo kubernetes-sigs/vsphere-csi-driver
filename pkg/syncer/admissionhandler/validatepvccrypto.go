@@ -125,11 +125,20 @@ func validatePVCCrypto(
 		allErrs = append(allErrs, field.NotFound(vacPath, vacName))
 	case err != nil:
 		allErrs = append(allErrs, field.InternalError(encClassNamePath, err))
+	case !ok && source == crypto.StoragePolicySourceVAC && vacPath.String() == "status.currentVolumeAttributesClassName":
+		allErrs = append(allErrs, field.Invalid(
+			encClassNamePath,
+			encClassName,
+			fmt.Sprintf("requires the VolumeAttributesClass %q that is currently applied to the volume to "+
+				"specify an encryption storage policy. Set spec.volumeAttributesClassName to a "+
+				"VolumeAttributesClass whose policy is encrypted, or remove the encryption class annotation",
+				vacName)))
 	case !ok && source == crypto.StoragePolicySourceVAC:
 		allErrs = append(allErrs, field.Invalid(
 			encClassNamePath,
 			encClassName,
-			fmt.Sprintf("requires the effective %s %q to specify an encryption storage policy",
+			fmt.Sprintf("requires the effective %s %q to specify an encryption storage policy. Use a "+
+				"VolumeAttributesClass whose policy is encrypted, or remove the encryption class annotation",
 				vacPath, vacName)))
 	case !ok:
 		allErrs = append(allErrs, field.Invalid(

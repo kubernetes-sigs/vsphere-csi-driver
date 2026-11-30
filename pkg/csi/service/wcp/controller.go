@@ -2487,7 +2487,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"volumeAttachment %q already has the attached status as true. "+
 					"Assuming this attach request is a duplicate caused by a force sync from the CSI attacher; "+
-					"no action is required if the volume is already attached to the node",
+					"the existing attachment is left unchanged and the attacher reconciles its status",
 				volumeAttachment.Name)
 		}
 
@@ -2541,8 +2541,7 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		err = vc.Connect(ctx)
 		if err != nil {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to connect to Virtual Center %s: %v. Verify vCenter connectivity and the credentials "+
-					"in the vsphere config secret", vc.Config.Host, err)
+				"cannot attach disk: %v", err)
 		}
 
 		podVM, err := getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, vmuuid)
@@ -2696,8 +2695,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				err = vc.Connect(ctx)
 				if err != nil {
 					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to connect to Virtual Center %s: %v. Verify vCenter connectivity and the "+
-							"credentials in the vsphere config secret", vc.Config.Host, err)
+						"cannot detach disk: %v", err)
 				}
 				podVM, err := getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, vmuuid)
 				if err != nil {
@@ -2765,8 +2763,7 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 						err = vc.Connect(ctx)
 						if err != nil {
 							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"failed to connect to Virtual Center %s: %v. Verify vCenter connectivity and the "+
-									"credentials in the vsphere config secret", vc.Config.Host, err)
+								"cannot detach disk: %v", err)
 						}
 						isStillAttached := false
 						timeout := 4 * time.Minute
