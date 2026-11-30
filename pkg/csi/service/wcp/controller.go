@@ -3164,7 +3164,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if currentSnapshotCount >= snapshotLimit {
 			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"the number of snapshots (%d) on the source volume %s has reached or exceeded "+
-					"the configured maximum (%d) for namespace %s. Delete unused snapshots of the volume "+
+					"the configured maximum (%d) for namespace %s. Review the snapshots of this volume "+
 					"or increase %s in the %s ConfigMap of the namespace",
 				currentSnapshotCount, volumeID, snapshotLimit, volumeSnapshotNamespace,
 				common.ConfigMapKeyMaxSnapshotsPerVolume, common.ConfigMapCSILimits)

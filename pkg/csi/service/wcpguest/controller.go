@@ -1979,8 +1979,8 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 				for _, vmVolume := range vmInstance.Status.Volumes {
 					if vmVolume.Name == volumeID && vmVolume.Attached {
 						msg := fmt.Sprintf("cannot expand volume %q while it is attached to a node: only offline "+
-							"volume expansion is supported. Stop the workload using the volume (scale it to 0 or "+
-							"delete the pod), then retry", volumeID)
+							"volume expansion is supported. Detach the volume by stopping the workload "+
+							"that uses it, then retry", volumeID)
 						log.Error(msg)
 						return nil, csifault.CSIInvalidArgumentFault, status.Error(codes.FailedPrecondition, msg)
 					}

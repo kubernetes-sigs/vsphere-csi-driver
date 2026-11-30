@@ -599,7 +599,8 @@ func TestUnregisterVolume(t *testing.T) {
 			namespace: "mock-namespace",
 		}
 		expErr := fmt.Sprintf("failed to add the unregister protection finalizer to PVC %s/%s: %s. "+
-			"Verify the PVC exists and the CSI driver has RBAC access to it", params.namespace, params.pvcName, errMsg)
+			"Check API server availability and that the CSI driver may patch PVCs; the operation will be retried",
+			params.namespace, params.pvcName, errMsg)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
@@ -618,7 +619,8 @@ func TestUnregisterVolume(t *testing.T) {
 		}
 		params := params{pvName: "mock-pv"}
 		expErr := fmt.Sprintf("failed to set reclaim policy to Retain on PV %s: %s. "+
-			"Verify the PV exists and the CSI driver has RBAC access to it", params.pvName, errMsg)
+			"Check API server availability and that the CSI driver may patch PVs; the operation will be retried",
+			params.pvName, errMsg)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
