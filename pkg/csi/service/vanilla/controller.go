@@ -355,8 +355,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 	}
 	if !allVCentersSupportvSANFileService {
 		return logger.LogNewErrorf(log, "vSAN file service is not supported on one or more of the configured vCenters. "+
-			"The controller cannot start until every configured vCenter supports vSAN file service: "+
-			"upgrade those vCenters or remove them from the vSphere config.")
+			"The controller cannot start until every configured vCenter supports vSAN file service.")
 	}
 
 	// CSI Transaction Support requires both FSS to be enabled AND all vCenters to support CNS transactions

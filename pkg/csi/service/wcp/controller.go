@@ -3430,7 +3430,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			} else {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 					"volume %s has %d existing snapshots and cannot be expanded",
-						req.VolumeId, len(snapshots))
+					req.VolumeId, len(snapshots))
 			}
 
 		}
