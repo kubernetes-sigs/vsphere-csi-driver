@@ -755,7 +755,8 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	// A retry of a linked clone request, for a PVC that fell back to a full clone, still asks for a linked clone. The
 	// full clone may already exist, and the idempotency feature then returns it for this request: treated as a
 	// linked clone, it would get the linked clone attribute and CnsVolumeInfo. So repeat the full clone request that
-	// the fallback made, which does not ask for a linked clone.
+	// the fallback made, which does not ask for a linked clone. This does not depend on the feature state that gates the
+	// fallback: a PVC that fell back before it was switched off still holds a full clone.
 	if isLinkedCloneRequest {
 		fellBack, err := c.isLinkedCloneFallbackRecorded(ctx, pvcName, pvcNamespace)
 		if err != nil {
@@ -1374,6 +1375,15 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	}
 	if err != nil {
 		if isLinkedCloneRequest && cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+			// The fallback is behind a feature state, which is off by default. Fail the request when it is off, as it did
+			// before the fallback existed. Switching it off only stops new fallbacks: the check for a PVC that already
+			// fell back, above, does not depend on it.
+			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback) {
+				log.Warnf("linked clone is not supported for volume %q, and the %q feature state is off, so no full "+
+					"clone is created instead. Reason: %v", req.Name, common.LinkedCloneFullCloneFallback, err)
+				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to create volume. Error: %+v", err)
+			}
 			// CNS cannot create this volume as a linked clone: for example the storage policy uses encryption or a
 			// VMFS "Reserve space" or "Fully initialized" allocation, or no host supports linked clones. Whoever asks
 			// for a linked clone cannot know beforehand whether it is supported, so create a full clone of the

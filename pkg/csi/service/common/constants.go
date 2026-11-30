@@ -687,6 +687,12 @@ const (
 	LinkedCloneSupport = "supports_FCD_linked_clone"
 	// LinkedCloneSupportFSS is an FSS for LinkedClone support in pvcsi
 	LinkedCloneSupportFSS = "linked-clone-support"
+	// LinkedCloneFullCloneFallback is a supervisor (cns-csi) FSS that lets CSI create a full clone of the snapshot when
+	// CNS rejects a linked clone as not supported. It is off by default: the supervisor manifests set it to false, and
+	// a ConfigMap without the key has it off, like any other missing FSS. When it is off, the request fails as it did
+	// before the fallback existed. Switching it off again only stops new fallbacks: a PVC that already fell back keeps
+	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and pvCSI still honor.
+	LinkedCloneFullCloneFallback = "linked-clone-full-clone-fallback"
 	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
 	VsanFileVolumeService = "supports_vsan_fileservice"
 	// VsanFileVolumeServiceSupportFSS is the PVCSI FSS paired with VsanFileVolumeService on the supervisor.

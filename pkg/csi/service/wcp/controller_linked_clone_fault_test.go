@@ -208,7 +208,7 @@ func newLinkedCloneRequestBuilder(t *testing.T, ct *controllerTest,
 		IsMultipleClustersPerVsphereZoneFSSEnabled = originalMultiCluster
 	})
 	IsMultipleClustersPerVsphereZoneFSSEnabled = true
-	fss := map[string]bool{common.LinkedCloneSupport: true}
+	fss := map[string]bool{common.LinkedCloneSupport: true, common.LinkedCloneFullCloneFallback: true}
 	for name, enabled := range fssOverrides {
 		fss[name] = enabled
 	}
@@ -507,6 +507,79 @@ func TestCreateBlockVolumeLinkedCloneFallbackRetry(t *testing.T) {
 	if want := []bool{false}; !reflect.DeepEqual(infos.linkedClone, want) {
 		t.Errorf("CnsVolumeInfo recorded as linked clone = %v, want %v", infos.linkedClone, want)
 	}
+}
+
+// TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff verifies that switching the fallback off stops new fallbacks, and
+// only those: a PVC that already fell back still gets a full clone, as its retry would otherwise take the full clone
+// for a linked clone.
+func TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff(t *testing.T) {
+	ct := getControllerTest(t)
+	newRequest := newLinkedCloneRequestBuilder(t, ct, map[string]bool{
+		common.FCDTransactionSupport:        true,
+		common.LinkedCloneFullCloneFallback: false,
+	})
+	typedErr := errors.New("linked clone is not supported (" + csifault.VimFaultCnsLinkedCloneNotSupported + "): " +
+		lcCryptoReason)
+	typed := createOutcome{faultType: csifault.VimFaultCnsLinkedCloneNotSupported, err: typedErr}
+	fullClone := createOutcome{info: &cnsvolume.CnsVolumeInfo{
+		VolumeID: cnstypes.CnsVolumeId{Id: fullCloneVolumeID},
+		Clusters: []vim25types.ManagedObjectReference{
+			{Type: "ClusterComputeResource", Value: clusterComputeResourceMoIds[0]},
+		},
+	}}
+
+	t.Run("linked clone not supported: the request fails, and nothing is created or recorded", func(t *testing.T) {
+		client := useLinkedClonePVC(t, ct, nil)
+		scripted, infos := scriptCreateVolume(t, ct, client, typed)
+
+		_, faultType, err := ct.controller.createBlockVolume(ctx, newRequest("pvc-"+uuid.New().String()), true,
+			clusterComputeResourceMoIds)
+
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("expected code %v, got %v: %v", codes.Internal, status.Code(err), err)
+		}
+		if st, _ := status.FromError(err); st.Message() != "failed to create volume. Error: "+typedErr.Error() {
+			t.Errorf("unexpected message %q", st.Message())
+		}
+		if faultType != csifault.VimFaultCnsLinkedCloneNotSupported {
+			t.Errorf("expected fault type %q, got %q", csifault.VimFaultCnsLinkedCloneNotSupported, faultType)
+		}
+		wantCalls := []createCall{{carriedVolumeID: true, linkedClone: true}}
+		if !reflect.DeepEqual(scripted.calls, wantCalls) {
+			t.Errorf("CreateVolume calls = %+v, want %+v", scripted.calls, wantCalls)
+		}
+		if fallbackRecordedOn(t, client) {
+			t.Error("the fallback must not be recorded on the PVC when it is switched off")
+		}
+		if len(infos.linkedClone) != 0 {
+			t.Errorf("no CnsVolumeInfo should be created, got %v", infos.linkedClone)
+		}
+	})
+
+	t.Run("the fallback was recorded before it was switched off: a full clone is created at once", func(t *testing.T) {
+		client := useLinkedClonePVC(t, ct, map[string]string{common.AnnKeyLinkedCloneFallback: "true"})
+		scripted, infos := scriptCreateVolume(t, ct, client, fullClone)
+
+		resp, _, err := ct.controller.createBlockVolume(ctx, newRequest("pvc-"+uuid.New().String()), true,
+			clusterComputeResourceMoIds)
+
+		if err != nil {
+			t.Fatalf("expected the request to succeed: %v", err)
+		}
+		if resp.Volume.VolumeId != fullCloneVolumeID {
+			t.Errorf("expected volume %q, got %q", fullCloneVolumeID, resp.Volume.VolumeId)
+		}
+		if _, ok := resp.Volume.VolumeContext[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]; ok {
+			t.Errorf("a full clone must not carry the linked clone attribute: %v", resp.Volume.VolumeContext)
+		}
+		wantCalls := []createCall{{carriedVolumeID: true, fallbackRecorded: true}}
+		if !reflect.DeepEqual(scripted.calls, wantCalls) {
+			t.Errorf("CreateVolume calls = %+v, want %+v", scripted.calls, wantCalls)
+		}
+		if want := []bool{false}; !reflect.DeepEqual(infos.linkedClone, want) {
+			t.Errorf("CnsVolumeInfo recorded as linked clone = %v, want %v", infos.linkedClone, want)
+		}
+	})
 }
 
 // TestCreateBlockVolumeLinkedCloneFallbackRecordFailures verifies that the fallback to a full clone does not go on when
