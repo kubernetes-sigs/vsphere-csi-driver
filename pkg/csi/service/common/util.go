@@ -287,7 +287,7 @@ func ParseStorageClassParams(ctx context.Context, params map[string]string) (*St
 		}
 	} else {
 		if len(otherParams) != 0 {
-			return nil, fmt.Errorf("unsupported StorageClass parameters: %v. Remove them from the StorageClass", otherParams)
+			return nil, fmt.Errorf("unsupported StorageClass parameters: %v", otherParams)
 		}
 	}
 

@@ -98,12 +98,10 @@ func validateWCPCreateVolumeRequest(ctx context.Context, req *csi.CreateVolumeRe
 	for paramName, value := range params {
 		paramName = strings.ToLower(paramName)
 		if isBlockRequest && !validateCreateBlockReqParam(paramName, value) {
-			msg := fmt.Sprintf("Volume parameter %s is not a valid WCP CSI parameter for block volumes. "+
-				"Remove it from the StorageClass parameters.", paramName)
+			msg := fmt.Sprintf("Volume parameter %s is not a valid WCP CSI parameter for block volumes", paramName)
 			return status.Error(codes.InvalidArgument, msg)
 		} else if !isBlockRequest && !validateCreateFileReqParam(paramName, value) {
-			msg := fmt.Sprintf("Volume parameter %s is not a valid WCP CSI parameter for file volumes. "+
-				"Remove it from the StorageClass parameters.", paramName)
+			msg := fmt.Sprintf("Volume parameter %s is not a valid WCP CSI parameter for file volumes", paramName)
 			return status.Error(codes.InvalidArgument, msg)
 		}
 	}

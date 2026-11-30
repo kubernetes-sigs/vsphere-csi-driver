@@ -799,7 +799,7 @@ func runPostProcessor(ctx context.Context, cfg *Config) error {
 	if p == nil {
 		if cfg.Global.VSphereServiceAccount != "" {
 			return errors.New("vsphere-service-account is set but the driver has no source registered to load the " +
-				"vCenter credentials: remove vsphere-service-account from the vSphere config")
+				"vCenter credentials")
 		}
 		return nil
 	}

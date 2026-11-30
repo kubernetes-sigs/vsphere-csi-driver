@@ -1138,8 +1138,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		if sourceSnapshot == nil {
 			return nil, csifault.CSIInvalidArgumentFault,
 				logger.LogNewErrorCode(log, codes.InvalidArgument,
-					"unsupported VolumeContentSource type: only a VolumeSnapshot source is supported. "+
-						"Remove the dataSource from the PVC or set it to a VolumeSnapshot")
+					"unsupported VolumeContentSource type: only a VolumeSnapshot source is supported")
 		}
 		contentSourceSnapshotID = sourceSnapshot.GetSnapshotId()
 		// Retrieving the original source CNS volume-id from the snapshot-id

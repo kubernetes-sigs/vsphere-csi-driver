@@ -547,8 +547,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			}
 
 			if isFileVolumeRequest && isLinkedCloneRequest {
-				msg := "cannot create a linked clone volume for a file volume. " +
-					"Create the PVC from a block volume StorageClass or remove the snapshot data source"
+				msg := "cannot create a linked clone volume for a file volume"
 				return nil, csifault.CSIInternalFault, status.Error(codes.FailedPrecondition, msg)
 			}
 
@@ -665,8 +664,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 							!isHostLocalStorageSupportFSSEnabled {
 							msg := fmt.Sprintf("host-local storage policy volume provisioning is not supported "+
 								"because the %s capability is disabled, but the requested topology contains the "+
-								"key %s. Remove the host topology requirement from the StorageClass or PVC, or ask "+
-								"the vSphere administrator to enable the capability",
+								"key %s, so the host topology constraint cannot be honored",
 								common.HostLocalStorageSupportFSS, common.GuestClusterTopologyLabelHost)
 							return nil, csifault.CSIUnimplementedFault, status.Error(codes.Unimplemented, msg)
 						}
