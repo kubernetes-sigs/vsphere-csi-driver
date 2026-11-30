@@ -254,8 +254,11 @@ func TestServerTransportCredentialsClientIdentity(t *testing.T) {
 	})
 }
 
-// TLS 1.2 clients keep working: the groups only matter for TLS 1.3 negotiation, and MinVersion is unchanged.
-func TestServerTransportCredentialsTLS12Client(t *testing.T) {
+// A TLS 1.2 client using the default groups can still connect under COMPATIBLE, and MinVersion is
+// unchanged. This is deliberately narrow: CurvePreferences also restricts the ECDHE groups used in
+// TLS 1.2, so other profiles (for example CNSA_10, which allows only P-384 and ML-KEM) can refuse
+// TLS 1.2 clients whose groups they do not allow.
+func TestServerTransportCredentialsTLS12ClientCompatible(t *testing.T) {
 	t.Setenv(tlsprofile.ProfileEnvVar, "COMPATIBLE")
 	ca := newTestCA(t)
 	dir := t.TempDir()
@@ -267,6 +270,23 @@ func TestServerTransportCredentialsTLS12Client(t *testing.T) {
 	cfg.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384}
 	_, err := connect(t, startCreds(t, dir), cfg)
 	assert.NoError(t, err)
+}
+
+// Under CNSA_10 (P-384 and ML-KEM only) a TLS 1.2 client that offers only P-256 is refused, which shows
+// that the groups also constrain TLS 1.2 and that TLS 1.2 compatibility is profile-dependent.
+func TestServerTransportCredentialsTLS12P256ClientRefusedByCNSA10(t *testing.T) {
+	t.Setenv(tlsprofile.ProfileEnvVar, "CNSA_10")
+	ca := newTestCA(t)
+	dir := t.TempDir()
+	writeServerDir(t, dir, ca)
+
+	cfg := clientConfig(t, ca, strPtr(k8sCloudOperatorClientCertCN))
+	cfg.MinVersion = tls.VersionTLS12
+	cfg.MaxVersion = tls.VersionTLS12
+	cfg.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384}
+	cfg.CurvePreferences = []tls.CurveID{tls.CurveP256}
+	_, err := connect(t, startCreds(t, dir), cfg)
+	assert.Error(t, err)
 }
 
 // After a certificate and CA rotation, new handshakes use the new identity and still obey the profile,

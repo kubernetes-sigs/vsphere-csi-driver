@@ -149,12 +149,16 @@ func TestWebhookHandshakePerProfile(t *testing.T) {
 	}
 }
 
-// A TLS 1.2 client (for example an older kube-apiserver) must still be able to reach the webhook, and
-// TLS 1.3 clients that only offer a classical group must work unless the profile excludes it.
+// Compatibility of classical clients with the webhook. CurvePreferences also restricts the ECDHE groups
+// negotiated in TLS 1.2, so a client's reach depends on the profile. The guarantee tested here is narrow:
+//   - under COMPATIBLE, a TLS 1.2 client and a classical P-256-only client can connect;
+//   - under CNSA_10 (P-384 and ML-KEM only), a P-256-only client is refused, in TLS 1.3 and in TLS 1.2.
+//
+// It does not claim that TLS 1.2 clients work under every profile.
 func TestWebhookHandshakeCompatibility(t *testing.T) {
 	cert := testServerCert(t)
 
-	t.Run("TLS 1.2 client", func(t *testing.T) {
+	t.Run("TLS 1.2 client against COMPATIBLE", func(t *testing.T) {
 		t.Setenv(tlsprofile.ProfileEnvVar, "COMPATIBLE")
 		client := &tls.Config{
 			InsecureSkipVerify: true, //nolint:gosec
@@ -177,6 +181,18 @@ func TestWebhookHandshakeCompatibility(t *testing.T) {
 	t.Run("P-256 only client against CNSA_10 is refused", func(t *testing.T) {
 		t.Setenv(tlsprofile.ProfileEnvVar, "CNSA_10")
 		client := &tls.Config{InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.CurveP256}} //nolint:gosec
+		_, _, err := webhookHandshake(t, newWebhookTLSConfig(context.Background(), cert), client)
+		assert.Error(t, err)
+	})
+
+	t.Run("TLS 1.2 P-256-only client against CNSA_10 is refused", func(t *testing.T) {
+		t.Setenv(tlsprofile.ProfileEnvVar, "CNSA_10")
+		client := &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec
+			MaxVersion:         tls.VersionTLS12,
+			CipherSuites:       []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384},
+			CurvePreferences:   []tls.CurveID{tls.CurveP256},
+		}
 		_, _, err := webhookHandshake(t, newWebhookTLSConfig(context.Background(), cert), client)
 		assert.Error(t, err)
 	})
