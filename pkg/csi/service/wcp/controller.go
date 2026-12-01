@@ -3655,6 +3655,58 @@ func getStoragePolicyIDFromMutableParameters(mutableParameters map[string]string
 	return ""
 }
 
+// checkModifyTargetSuperseded returns a FailedPrecondition error when the
+// requested target storage policy has been superseded by a newer VAC on the
+// PVC, and nil otherwise.
+//
+// After a non-final error (DeadlineExceeded), csi-resizer keeps retrying the
+// target recorded in status.modifyVolumeStatus even if the PVC spec VAC has
+// since changed (e.g. a StoragePolicyChange deleted and recreated with a new
+// policy). The Syncer then records conditions only for the new policy, so a
+// request for the old one would never reach a terminal state. FailedPrecondition
+// is a final error that keeps the PVC InProgress, so csi-resizer drops the old
+// target and retries with the PVC's current VAC.
+//
+// The PVC is checked only when CNSVolumeInfo tracks another policy. A rollback
+// to an empty VAC is not treated as superseded, since csi-resizer keeps the
+// previous target in that case regardless of the error returned. Lookup
+// failures are treated as not superseded, keeping the existing wait behavior.
+func (c *controller) checkModifyTargetSuperseded(ctx context.Context, volumeID, targetPolicyID string,
+	cvi *cnsvolumeinfov1alpha1.CNSVolumeInfo) error {
+	log := logger.GetLogger(ctx)
+	if cvi.Status.MigrationTargetStoragePolicyID == targetPolicyID {
+		return nil
+	}
+	pvcName, pvcNamespace, ok := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(volumeID)
+	if !ok {
+		return nil
+	}
+	pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, pvcNamespace)
+	if err != nil {
+		return nil
+	}
+	modifyStatus := pvc.Status.ModifyVolumeStatus
+	if pvc.Spec.VolumeAttributesClassName == nil || *pvc.Spec.VolumeAttributesClassName == "" ||
+		modifyStatus == nil || modifyStatus.Status != v1.PersistentVolumeClaimModifyVolumeInProgress ||
+		modifyStatus.TargetVolumeAttributesClassName == *pvc.Spec.VolumeAttributesClassName {
+		return nil
+	}
+	specVACName := *pvc.Spec.VolumeAttributesClassName
+	vac, err := c.k8sClient.StorageV1().VolumeAttributesClasses().Get(ctx, specVACName, metav1.GetOptions{})
+	if err != nil {
+		log.Debugf("failed to get VolumeAttributesClass %q of PVC %s/%s: %v", specVACName,
+			pvcNamespace, pvcName, err)
+		return nil
+	}
+	if getStoragePolicyIDFromMutableParameters(vac.Parameters) == targetPolicyID {
+		return nil
+	}
+	return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+		"requested storage policy %q for volume %s is superseded: PVC %s/%s now requests "+
+			"VolumeAttributesClass %q; csi-resizer should retry with it", targetPolicyID, volumeID,
+		pvcNamespace, pvcName, specVACName)
+}
+
 // ControllerModifyVolume implements the CSI ControllerModifyVolume RPC for the
 // Supervisor (WCP) flavor. It polls the volume's CNSVolumeInfo CR for the
 // terminal state of MigrationConditions written by the CSI Syncer (which in
@@ -3685,6 +3737,10 @@ func getStoragePolicyIDFromMutableParameters(mutableParameters map[string]string
 //     fast-retries via the uncertain cache; the
 //     next poll observes the eventual Complete and
 //     finishes cleanly.
+//   - codes.FailedPrecondition   - the requested policy was superseded by a
+//     newer VAC on the PVC. Final but not
+//     Infeasible; csi-resizer drops the old target
+//     and retries with the PVC's current VAC.
 //   - codes.Internal             - unexpected K8s API failure (e.g., persistent
 //     failure to GET CNSVolumeInfo). Final but not
 //     Infeasible; resizer slow-retries with PVC
@@ -3729,6 +3785,9 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 	if resp, terminalErr, done := checkMigrationTerminalConditions(ctx, volumeID, targetPolicyID, cvi); done {
 		return resp, terminalErr
 	}
+	if err := c.checkModifyTargetSuperseded(ctx, volumeID, targetPolicyID, cvi); err != nil {
+		return nil, err
+	}
 
 	ticker := time.NewTicker(modifyVolumePollInterval)
 	defer ticker.Stop()
@@ -3750,6 +3809,9 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 			}
 			if resp, terminalErr, done := checkMigrationTerminalConditions(ctx, volumeID, targetPolicyID, cvi); done {
 				return resp, terminalErr
+			}
+			if err := c.checkModifyTargetSuperseded(ctx, volumeID, targetPolicyID, cvi); err != nil {
+				return nil, err
 			}
 		}
 	}
