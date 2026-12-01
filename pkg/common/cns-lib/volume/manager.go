@@ -1386,8 +1386,8 @@ func (m *defaultManager) AttachVolume(ctx context.Context,
 								log.Infof("NotSupported fault extracted message: %s", extractedMessage)
 								log.Errorf("AttachVolume fault details: %s", spew.Sdump(volumeOperationRes.Fault))
 								return "", faultType, logger.LogNewErrorf(log,
-									"%q Failed to attach cns volume: %q to node vm: %q. fault: %s. opId: %q",
-									extractedMessage, volumeID, vm.String(),
+									"failed to attach cns volume %q to node vm %q: %s. fault: %s. opId: %q",
+									volumeID, vm.String(), extractedMessage,
 									describeFault(volumeOperationRes.Fault), taskInfo.ActivationId)
 							}
 
@@ -1984,9 +1984,10 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 				IsCnsNotRegisteredFault(ctx, volumeOperationRes.Fault) {
 				// If we've already retried once after re-registration, return error to prevent infinite loop
 				if hasRetriedAfterReregister {
-					return logger.LogNewErrorf(log, "failed to update volume after re-registration. "+
-						"updateSpec: %q, fault: CnsNotRegisteredFault, opID: %q",
-						spew.Sdump(spec), taskInfo.ActivationId)
+					log.Errorf("UpdateVolumeMetadata updateSpec after re-registration: %s", spew.Sdump(spec))
+					return logger.LogNewErrorf(log, "failed to update volume metadata for volume %q after "+
+						"re-registration: CnsNotRegisteredFault (opID %q)",
+						spec.VolumeId.Id, taskInfo.ActivationId)
 				}
 				log.Infof("observed CnsNotRegisteredFault while updating volume metadata for volume: %q. "+
 					"Attempting to re-register volume", spec.VolumeId.Id)
@@ -2072,9 +2073,10 @@ func (m *defaultManager) UpdateVolumeCrypto(ctx context.Context, spec *cnstypes.
 				IsCnsNotRegisteredFault(ctx, volumeOperationRes.Fault) {
 				// If we've already retried once after re-registration, return error to prevent infinite loop
 				if hasRetriedAfterReregister {
-					return logger.LogNewErrorf(log, "failed to update volume crypto after re-registration. "+
-						"updateSpec: %q, fault: CnsNotRegisteredFault, opID: %q",
-						spew.Sdump(spec), taskInfo.ActivationId)
+					log.Errorf("UpdateVolumeCrypto updateSpec after re-registration: %s", spew.Sdump(spec))
+					return logger.LogNewErrorf(log, "failed to update volume crypto for volume %q after "+
+						"re-registration: CnsNotRegisteredFault (opID %q)",
+						spec.VolumeId.Id, taskInfo.ActivationId)
 				}
 				log.Infof("observed CnsNotRegisteredFault while updating volume crypto for volume: %q. "+
 					"Attempting to re-register volume", spec.VolumeId.Id)
@@ -2607,8 +2609,10 @@ func (m *defaultManager) QueryVolumeInfo(ctx context.Context,
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
 		if volumeOperationRes.Fault != nil {
-			return nil, logger.LogNewErrorf(log, "failed to Query volumes: %v, fault: %q, opID: %q",
-				volumeIDList, spew.Sdump(volumeOperationRes.Fault), taskInfo.ActivationId)
+			log.Errorf("QueryVolumeInfo fault details for volumes %v: %s", volumeIDList,
+				spew.Sdump(volumeOperationRes.Fault))
+			return nil, logger.LogNewErrorf(log, "failed to query volume info for volumes %v: %s (opID %q)",
+				volumeIDList, describeFault(volumeOperationRes.Fault), taskInfo.ActivationId)
 		}
 		volumeInfoResult := interface{}(taskResult).(*cnstypes.CnsQueryVolumeInfoResult)
 		log.Infof("QueryVolumeInfo successfully returned volumeInfo volumeIDList %v:, opId: %q",
@@ -2707,10 +2711,10 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 		}
 
 		if taskResult == nil {
+			log.Errorf("ConfigureVolumeACLs spec for the task with no result: %s", spew.Sdump(spec))
 			return logger.LogNewErrorf(log,
-				"CNS returned no result for the ConfigureVolumeACLs task (opId %q). "+
-					"ConfigureVolumeACLsSpec: %q",
-				taskInfo.ActivationId, spew.Sdump(spec))
+				"CNS returned no result for the ConfigureVolumeACLs task on volume %q (opID %q)",
+				spec.VolumeId.Id, taskInfo.ActivationId)
 		}
 		volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
 		if volumeOperationRes.Fault != nil {
@@ -2855,9 +2859,10 @@ func (m *defaultManager) QueryVolumeAsync(ctx context.Context, queryFilter cnsty
 	}
 	volumeOperationRes := queryVolumeAsyncTaskResult.GetCnsVolumeOperationResult()
 	if volumeOperationRes.Fault != nil {
+		log.Errorf("QueryVolumeAsync fault details: %s", spew.Sdump(volumeOperationRes.Fault))
 		return nil, logger.LogNewErrorf(log,
-			"failed to query volumes using CnsQueryVolumeAsync, fault: %q, opID: %q",
-			spew.Sdump(volumeOperationRes.Fault), queryVolumeAsyncTaskInfo.ActivationId)
+			"failed to query volumes using CnsQueryVolumeAsync: %s (opID %q)",
+			describeFault(volumeOperationRes.Fault), queryVolumeAsyncTaskInfo.ActivationId)
 	}
 	queryVolumeAsyncResult := interface{}(queryVolumeAsyncTaskResult).(*cnstypes.CnsAsyncQueryResult)
 	log.Infof("QueryVolumeAsync successfully returned CnsQueryResult, opId: %q", queryVolumeAsyncTaskInfo.ActivationId)
@@ -3187,7 +3192,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 			err = soap.WrapVimFault(createSnapshotsOperationRes.Fault.Fault)
 			if cnsvsphere.IsCnsSnapshotCreatedFaultError(err) {
 				errMsg = fmt.Sprintf("snapshot %q on volume %q got created, but post-processing failed. "+
-					"Fault: %q, opID: %q", instanceName, volumeID, spew.Sdump(createSnapshotsOperationRes.Fault),
+					"Fault: %s, opID: %q", instanceName, volumeID, describeFault(createSnapshotsOperationRes.Fault),
 					createSnapshotsTaskInfo.ActivationId)
 				snapshotId := createSnapshotsOperationRes.Fault.Fault.(*cnstypes.CnsSnapshotCreatedFault).SnapshotId.Id
 				volumeOperationDetails = createRequestDetails(instanceName, volumeID, snapshotId, 0, nil,
@@ -3770,8 +3775,11 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 				"with the error %v. Ignore the error for DeleteSnapshot", snapshotID, volumeID,
 				spew.Sdump(deleteSnapshotsOperationRes.Fault))
 		} else {
-			errMsg := fmt.Sprintf("failed to delete snapshot %q on volume %q. fault: %q, opId: %q",
-				snapshotID, volumeID, spew.Sdump(deleteSnapshotsOperationRes.Fault), deleteSnapshotsTaskInfo.ActivationId)
+			log.Errorf("DeleteSnapshot fault details for snapshot %q on volume %q: %s",
+				snapshotID, volumeID, spew.Sdump(deleteSnapshotsOperationRes.Fault))
+			errMsg := fmt.Sprintf("failed to delete snapshot %q on volume %q: %s (opID %q)",
+				snapshotID, volumeID, describeFault(deleteSnapshotsOperationRes.Fault),
+				deleteSnapshotsTaskInfo.ActivationId)
 
 			if m.idempotencyHandlingEnabled {
 				volumeOperationDetails = createRequestDetails(instanceName, "", "", 0, nil,

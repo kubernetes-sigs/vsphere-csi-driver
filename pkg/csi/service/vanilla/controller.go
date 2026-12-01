@@ -2252,8 +2252,8 @@ func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesReques
 				"threshold: %d, and completely out of sync.", len(volIDsInK8s), len(CNSVolumesforListVolume),
 				cfg.Global.ListVolumeThreshold)
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"number of Kubernetes volumes (%d) exceeds number of CNS volumes (%d) by more than "+
-					"the list-volume-threshold (%d)",
+				"difference between number of K8s volumes and CNS volumes is greater than threshold: "+
+					"Kubernetes has %d volumes and CNS has %d, which exceeds the list-volume-threshold (%d)",
 				len(volIDsInK8s), len(CNSVolumesforListVolume), cfg.Global.ListVolumeThreshold)
 		}
 

@@ -19,6 +19,7 @@ package cnsregistervolume
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -116,14 +117,16 @@ func (r *ReconcileCnsRegisterVolume) reconcileVMDeleteProtection(ctx context.Con
 		// whereas this step has its own fixed retry interval.
 		original := instance.DeepCopy()
 		instance.Status.Registered = false
-		instance.Status.Error = err.Error()
+		errMsg := fmt.Sprintf("VM-delete-protection configuration failed for volume %s (PVC %s/%s): %v",
+			volumeID, instance.Namespace, instance.Spec.PvcName, err)
+		instance.Status.Error = errMsg
 		applyConditions(instance, falseCondition(api.ConditionVMDeleteProtectionConfigured, reason, message))
 		if patchErr := patchCnsRegisterVolumeStatus(ctx, r.client, original, instance); patchErr != nil {
 			log.Errorf("Failed to report VM-delete-protection failure: %v", patchErr)
 		}
 		log.Errorf("VM-delete-protection attempt for volume %s failed; retrying in %s: %v",
 			volumeID, vmDeleteProtectionRetryInterval, err)
-		r.recorder.Event(instance, v1.EventTypeWarning, reason, err.Error())
+		r.recorder.Event(instance, v1.EventTypeWarning, reason, errMsg)
 		return pvc, &reconcile.Result{RequeueAfter: vmDeleteProtectionRetryInterval}
 	}
 	reason, message := api.ReasonNotRequired, "This PVC does not require keepAfterDeleteVm clearing"

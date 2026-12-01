@@ -5686,7 +5686,7 @@ func TestReconcileHostLocalDuplicateRequestDoesNotPinPV(t *testing.T) {
 
 	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{}
 	assert.NoError(t, r.client.Get(ctx, req.NamespacedName, instance))
-	assert.Contains(t, instance.Status.Error, "is already bound to a different PVC")
+	assert.Contains(t, instance.Status.Error, "Duplicate Request")
 
 	pv, err := k8sclient.CoreV1().PersistentVolumes().Get(ctx, staticPvNamePrefix+"dummy-volume-id",
 		metav1.GetOptions{})

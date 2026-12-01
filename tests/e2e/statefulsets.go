@@ -965,7 +965,7 @@ var _ = ginkgo.Describe("statefulset", func() {
 
 		if vanillaCluster {
 			ginkgo.By("Delete volume from CNS and verify the error message")
-			logMessage = "by more than the list-volume-threshold"
+			logMessage = "difference between number of K8s volumes and CNS volumes is greater than threshold"
 			_, err = e2eVSphere.deleteCNSvolume(volumesBeforeScaleUp[0], false)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			_, err = e2eVSphere.deleteCNSvolume(volumesBeforeScaleUp[1], false)

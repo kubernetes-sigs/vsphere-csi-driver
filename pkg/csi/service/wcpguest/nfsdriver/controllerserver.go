@@ -124,7 +124,8 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 
 	if err := isValidVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid volume capabilities for CreateVolume of volume %q: %v", name, err)
 	}
 
 	mountPermissions := cs.Driver.mountPermissions
@@ -166,7 +167,8 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	nfsVol, err := newNFSVolume(name, reqCapacity, parameters, cs.Driver.defaultOnDeletePolicy)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid parameters for CreateVolume of volume %q: %v", name, err)
 	}
 
 	volCap := getVolumeCapabilityFromSecret(name, req.GetSecrets())
@@ -318,7 +320,8 @@ func (cs *ControllerServer) ValidateVolumeCapabilities(_ context.Context, req *c
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
 	}
 	if err := isValidVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Errorf(codes.InvalidArgument,
+			"invalid volume capabilities for ValidateVolumeCapabilities of volume %q: %v", req.GetVolumeId(), err)
 	}
 
 	return &csi.ValidateVolumeCapabilitiesResponse{
@@ -565,7 +568,8 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 	dstVol *nfsVolume) error {
 	snap, err := getNfsSnapFromID(req.VolumeContentSource.GetSnapshot().GetSnapshotId())
 	if err != nil {
-		return status.Error(codes.NotFound, err.Error())
+		return status.Errorf(codes.NotFound, "cannot create volume %q from snapshot %q: %v",
+			dstVol.id, req.VolumeContentSource.GetSnapshot().GetSnapshotId(), err)
 	}
 	snapVol := volumeFromSnapshot(snap)
 
@@ -626,7 +630,8 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume) error {
 	srcVol, err := getNfsVolFromID(req.GetVolumeContentSource().GetVolume().GetVolumeId())
 	if err != nil {
-		return status.Error(codes.NotFound, err.Error())
+		return status.Errorf(codes.NotFound, "cannot create volume %q from source volume %q: %v",
+			dstVol.id, req.GetVolumeContentSource().GetVolume().GetVolumeId(), err)
 	}
 	// Note that the source path must include trailing '/.', can't use 'filepath.Join()' as it performs path cleaning
 	srcPath := fmt.Sprintf("%v/.", getInternalVolumePath(cs.Driver.workingMountDir, srcVol))

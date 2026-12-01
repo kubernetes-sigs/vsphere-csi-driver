@@ -3407,8 +3407,9 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 					req.VolumeId)
 			} else {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-					"volume %s has %d existing snapshots and cannot be expanded",
-					req.VolumeId, len(snapshots))
+					"volume %s has %d existing snapshots (%s) and cannot be expanded. "+
+						"Delete the snapshots before expanding the volume.",
+					req.VolumeId, len(snapshots), summarizeSnapshotIDs(snapshots))
 			}
 
 		}
@@ -3712,4 +3713,24 @@ func (c *controller) updateCNSVolumeInfoSnapshotDetails(ctx context.Context, vol
 			"failed to update CnsVolumeInfo snapshot details for volume %q. Error: %+v", volumeID, err)
 	}
 	return nil
+}
+
+// maxSnapshotIDsInMessage is the maximum number of snapshot IDs listed in an error message.
+const maxSnapshotIDsInMessage = 5
+
+// summarizeSnapshotIDs returns a comma-separated list of the IDs of the given snapshots,
+// limited to the first maxSnapshotIDsInMessage entries followed by "and N more" if truncated.
+func summarizeSnapshotIDs(snapshots []*csi.Snapshot) string {
+	ids := make([]string, 0, maxSnapshotIDsInMessage)
+	for i, snapshot := range snapshots {
+		if i >= maxSnapshotIDsInMessage {
+			break
+		}
+		ids = append(ids, snapshot.GetSnapshotId())
+	}
+	summary := strings.Join(ids, ", ")
+	if len(snapshots) > maxSnapshotIDsInMessage {
+		summary += fmt.Sprintf(", and %d more", len(snapshots)-maxSnapshotIDsInMessage)
+	}
+	return summary
 }

@@ -576,7 +576,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		msg := fmt.Sprintf("Failed to get virtual center instance with error: %+v", err)
 		log.Error(msg)
 		setInstanceError(ctx, r, instance,
-			fmt.Sprintf("Failed to obtain a vCenter session for volume registration: %v", err))
+			fmt.Sprintf("Unable to connect to VC for volume registration: %v", err))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
 	var (
@@ -1148,7 +1148,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	if pv.Status.Phase == v1.VolumeBound && isPVClaimedByOtherPVC(pv, instance) {
 		log.Errorf("Duplicate Request. There already exists a PV: %s which is bound", pvName)
 		setInstanceError(ctx, r, instance,
-			fmt.Sprintf("PV %q is already bound to a different PVC.", pvName))
+			fmt.Sprintf("Duplicate Request: PV %q is already bound to a different PVC.", pvName))
 		return reconcile.Result{RequeueAfter: timeout}, nil
 	}
 	// A host-local PV that already exists may have been created before the host pin existed; add
@@ -1188,7 +1188,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			// is bound. This happens when a new CnsRegisterVolume instance is
 			// created to import a new volume with PVC name which is already
 			// created and is bound.
-			msg := fmt.Sprintf("PVC %s in namespace %s is already bound to PV %q. "+
+			msg := fmt.Sprintf("Another PVC: %s already exists in namespace: %s which is Bound to a different PV %q. "+
 				"Choose a different pvcName.",
 				instance.Spec.PvcName, instance.Namespace, pvc.Spec.VolumeName)
 			log.Errorf(msg)

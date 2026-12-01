@@ -1255,7 +1255,7 @@ var _ = ginkgo.Describe("Basic Static Provisioning", func() {
 		ginkgo.By("Verify the error message, when already used FCD is used")
 		cnsRegisterVolume2 = getCNSRegistervolume(ctx, restConfig, cnsRegisterVolume2)
 		actualErrorMsg := cnsRegisterVolume2.Status.Error
-		expectedErrorMsg := "is already bound to a different PVC"
+		expectedErrorMsg := "Duplicate Request"
 		gomega.Expect(strings.Contains(actualErrorMsg, expectedErrorMsg), gomega.BeTrue())
 
 		ginkgo.By("Update CRD with new FCD ID")
@@ -1355,7 +1355,8 @@ var _ = ginkgo.Describe("Basic Static Provisioning", func() {
 		ginkgo.By("Verify Error message when duplicate PVC is used")
 		cnsRegisterVolume = getCNSRegistervolume(ctx, restConfig, cnsRegisterVolume)
 		actualErrorMsg := cnsRegisterVolume.Status.Error
-		expectedErrorMsg := "PVC " + pvcName + " in namespace " + namespace + " is already bound to PV"
+		expectedErrorMsg := "Another PVC: " + pvcName + " already exists in namespace: " +
+			namespace + " which is Bound to a different PV"
 		gomega.Expect(strings.Contains(actualErrorMsg, expectedErrorMsg), gomega.BeTrue())
 
 		updatedpvcName := "unique-pvc" + curtimeinstring

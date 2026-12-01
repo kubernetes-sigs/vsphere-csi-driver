@@ -227,8 +227,7 @@ func GetVirtualCenterConfig(ctx context.Context, cfg *config.Config) (*VirtualCe
 func GetVirtualCenterConfigs(ctx context.Context, cfg *config.Config) ([]*VirtualCenterConfig, error) {
 	log := logger.GetLogger(ctx)
 	if len(cfg.VirtualCenter) == 0 {
-		return nil, errors.New("no vCenter hosts were found in the vSphere config: add a [VirtualCenter] " +
-			"section to the config secret (csi-vsphere.conf)")
+		return nil, errors.New("no vCenter hosts were found in the vSphere config")
 	}
 	VirtualCenterConfigs := make([]*VirtualCenterConfig, 0, len(cfg.VirtualCenter))
 	for host, vcConfigEntry := range cfg.VirtualCenter {
@@ -280,8 +279,7 @@ func getFirstVirtualCenter(cfg *config.Config) (commontypes.FQDN, *config.Virtua
 	for host, vcConfigEntry := range cfg.VirtualCenter {
 		return host, vcConfigEntry, nil
 	}
-	return commontypes.FQDN{}, nil, errors.New("no vCenter hosts were found in the vSphere config: " +
-		"add a [VirtualCenter] section to the config secret (csi-vsphere.conf)")
+	return commontypes.FQDN{}, nil, errors.New("no vCenter hosts were found in the vSphere config")
 }
 
 // GetLabelsMapFromKeyValue creates a  map object from given parameter.

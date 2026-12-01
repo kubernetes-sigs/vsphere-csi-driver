@@ -737,7 +737,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		if !isBound {
 			unboundMsg := fmt.Sprintf("failed to wait for the supervisor PVC to become bound: %v", err)
 			msg := unboundMsg + fmt.Sprintf(". Ask the vSphere administrator to check the events on the supervisor PVC "+
-				"%s/%s; the provisioner will retry", c.supervisorNamespace, pvc.Name)
+				"%s/%s", c.supervisorNamespace, pvc.Name)
 			log.Error(msg)
 			eventList, err := c.supervisorClient.CoreV1().Events(c.supervisorNamespace).List(ctx,
 				metav1.ListOptions{
@@ -2705,8 +2705,8 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 				log.Infof("Timeout waiting for supervisor PVC %s modify volume completion", pvcName)
 				return status.Errorf(codes.DeadlineExceeded,
 					"timed out waiting for the Supervisor to complete the modify operation for volume %s. "+
-						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events; "+
-						"the resizer will retry", pvcName)
+						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events",
+					pvcName)
 			}
 			log.Infof("Context cancelled while waiting for supervisor PVC %s modify volume completion", pvcName)
 			return status.Errorf(codes.DeadlineExceeded,
@@ -2716,8 +2716,8 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 				log.Infof("Watch channel closed for supervisor PVC %s, timeout reached", pvcName)
 				return status.Errorf(codes.DeadlineExceeded,
 					"timed out waiting for the Supervisor to complete the modify operation for volume %s. "+
-						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events; "+
-						"the resizer will retry", pvcName)
+						"Ask the vSphere administrator to check the Supervisor PVC ModifyVolumeStatus and events",
+					pvcName)
 			}
 
 			pvc, ok := event.Object.(*corev1.PersistentVolumeClaim)

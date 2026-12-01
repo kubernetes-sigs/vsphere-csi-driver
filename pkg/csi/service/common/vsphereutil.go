@@ -200,7 +200,7 @@ func CreateBlockVolumeUtil(
 					// TODO: Need to figure out which fault need to return when datastore is empty.
 					// Currently, just return csi.fault.Internal.
 					return nil, csifault.CSIInternalFault,
-						logger.LogNewErrorf(log, "datastore URL %q (from the StoragePool) was not found, or the datastore is "+
+						logger.LogNewErrorf(log, "datastore URL %q was not found, or the datastore is "+
 							"suspended, in the datacenters configured for the vCenter",
 							spec.VsanDatastoreURL)
 				}

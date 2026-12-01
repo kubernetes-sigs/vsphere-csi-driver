@@ -338,7 +338,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 		if err != nil {
 			msg := fmt.Sprintf("failed to find datacenter moref from config for CnsNodeVmAttachment "+
 				"request with name: %q on namespace: %q. Err: %+v", request.Name, request.Namespace, err)
-			instance.Status.Error = err.Error()
+			instance.Status.Error = fmt.Sprintf("Failed to find the datacenter moref in the vSphere config "+
+				"to attach volume %q to VM with UUID %q: %v", instance.Spec.VolumeName, instance.Spec.NodeUUID, err)
 			err = k8s.UpdateStatus(internalCtx, r.client, instance)
 			if err != nil {
 				log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)

@@ -293,7 +293,9 @@ func GetSVMotionPlan(ctx context.Context, client kubernetes.Interface,
 		log.Warnf("Unexpected number of accessible nodes found for storage pool %v. Expected 1 found %v",
 			storagePoolName, len(accessibleNodes))
 		if len(accessibleNodes) == 0 {
-			return nil, fmt.Errorf("the given datastore/StoragePool is not accessible from any host")
+			return nil, fmt.Errorf("the given datastore/StoragePool is not accessible from any host: " +
+				"the datastore may be unmounted from every host, or every host it is mounted on may be " +
+				"in maintenance mode")
 		}
 		// If datastore is accessible from multiple host, ignore the error.
 	}
