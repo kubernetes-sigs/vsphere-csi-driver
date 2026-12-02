@@ -30,10 +30,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/pbm"
@@ -100,6 +102,24 @@ var restLoginCooldown = loginCooldown
 // a constant so tests can shorten it.
 var restLoginTimeout = 60 * time.Second
 
+// sessionCheckInterval is how long a session that Connect has verified with
+// vCenter is trusted before Connect verifies it again.
+//
+// Verifying takes two round trips, a SOAP UserSession read and a rest session
+// read, and it runs under ClientMutex, which every caller of Connect shares.
+// Connect is called before nearly every vCenter operation, so verifying on every
+// call capped the whole process at however many verifications the lock let
+// through: about 27 a second at 10-30ms each, and 3-4 a second when a loaded
+// vCenter took ~140ms to answer the rest read. Every vCenter operation in the
+// process queued behind that, while vCenter itself had capacity to spare.
+//
+// Trusting a verified session for this long does not delay noticing a lost one:
+// a SOAP call that fails with NotAuthenticated withdraws the trust at once (see
+// MetricRoundTripper.onNotAuthenticated), and the next Connect verifies and logs
+// in again. Only a session lost without any SOAP call noticing waits out the
+// interval. A variable rather than a constant so tests can change it.
+var sessionCheckInterval = 30 * time.Second
+
 // VirtualCenter holds details of a virtual center instance.
 type VirtualCenter struct {
 	// Config represents the virtual center configuration.
@@ -116,7 +136,10 @@ type VirtualCenter struct {
 	VsanClient *vsan.Client
 	// VslmClient represents the Vslm client instance.
 	VslmClient *vslm.Client
-	// ClientMutex is used for exclusive connection creation.
+	// ClientMutex is used for exclusive connection creation. Connect holds it
+	// for every call, so nothing that can take a network round trip should run
+	// under it on the common path: a session verified within
+	// sessionCheckInterval is trusted without one.
 	ClientMutex *sync.Mutex
 	// restLoginCooldownUntil is the time before which connect() will not
 	// attempt another rest re-login, set when one was rejected as an
@@ -134,11 +157,52 @@ type VirtualCenter struct {
 	// and restLoginCooldownUntil have.
 	loginCooldownUntil time.Time
 	loginCooldownErr   error
+	// sessionVerifiedAt is when Connect last confirmed with vCenter that the
+	// session is live, in Unix nanoseconds. Zero means it must be confirmed on
+	// the next Connect. Accessed only through sync/atomic rather than guarded by
+	// ClientMutex, because the SOAP round tripper clears it on a
+	// NotAuthenticated fault from whichever goroutine made the call, and that
+	// goroutine may not hold the lock. A plain int64 rather than atomic.Int64
+	// because callers in the storagepool package shallow-copy VirtualCenter.
+	sessionVerifiedAt int64
+	// sessionInvalidations counts invalidateSessionCheck calls. connect()
+	// samples it before verifying, and the verification is recorded only if no
+	// invalidation landed in between: a NotAuthenticated seen on another
+	// goroutine while connect() was running may be about the session connect()
+	// just verified, and recording the verification would hide it for a full
+	// sessionCheckInterval.
+	sessionInvalidations uint64
+}
+
+// markSessionVerified records that the session was confirmed live, unless an
+// invalidation has happened since the given sessionInvalidations sample.
+func (vc *VirtualCenter) markSessionVerified(invalidationsBefore uint64) {
+	if atomic.LoadUint64(&vc.sessionInvalidations) != invalidationsBefore {
+		return
+	}
+	atomic.StoreInt64(&vc.sessionVerifiedAt, time.Now().UnixNano())
+}
+
+// invalidateSessionCheck makes the next Connect confirm the session with
+// vCenter rather than trusting the last confirmation.
+func (vc *VirtualCenter) invalidateSessionCheck() {
+	atomic.AddUint64(&vc.sessionInvalidations, 1)
+	atomic.StoreInt64(&vc.sessionVerifiedAt, 0)
+}
+
+// sessionRecentlyVerified reports whether the session was confirmed live within
+// sessionCheckInterval.
+func (vc *VirtualCenter) sessionRecentlyVerified() bool {
+	verifiedAt := atomic.LoadInt64(&vc.sessionVerifiedAt)
+	return verifiedAt != 0 && time.Since(time.Unix(0, verifiedAt)) < sessionCheckInterval
 }
 
 type MetricRoundTripper struct {
 	roundTripper soap.RoundTripper
 	clientName   string
+	// onNotAuthenticated, if set, is called when a request fails with a
+	// NotAuthenticated fault, i.e. the session the client rides on is gone.
+	onNotAuthenticated func()
 }
 
 var (
@@ -301,7 +365,10 @@ func (vc *VirtualCenter) NewClient(ctx context.Context, useragent string) (*govm
 		vc.Config.RoundTripperCount = DefaultRoundTripperCount
 	}
 	rt := vim25.Retry(client.RoundTripper, vim25.TemporaryNetworkError(vc.Config.RoundTripperCount))
-	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt}
+	// The soap client carries the property-collector traffic, the busiest
+	// stream of calls this process makes, so a lost session shows up here first.
+	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt,
+		onNotAuthenticated: vc.invalidateSessionCheck}
 	return client, restClient, nil
 }
 
@@ -473,6 +540,7 @@ func (vc *VirtualCenter) restLogin(ctx context.Context, client *govmomi.Client, 
 // This helper is used during error handling and retry logic.
 func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 	log := logger.GetLogger(ctx)
+	vc.invalidateSessionCheck()
 	if vc.Client != nil {
 		if err := vc.Client.Logout(ctx); err != nil {
 			log.With("err", err).Warn("Could not logout of VC session")
@@ -501,6 +569,12 @@ func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 //
 // For any other failure, it fails immediately. After each login attempt, the
 // client is cleaned up to avoid resource leaks.
+//
+// A session confirmed live within sessionCheckInterval is trusted without
+// asking vCenter again, so the common call holds ClientMutex only long enough
+// to read a timestamp. Confirming takes two round trips, and Connect runs before
+// nearly every vCenter operation in the process, all of them queued on this one
+// lock; see sessionCheckInterval.
 func (vc *VirtualCenter) Connect(ctx context.Context) error {
 	log := logger.GetLogger(ctx)
 
@@ -514,10 +588,16 @@ func (vc *VirtualCenter) Connect(ctx context.Context) error {
 		return vc.loginCooldownErr
 	}
 
+	if vc.Client != nil && vc.RestClient != nil && vc.sessionRecentlyVerified() {
+		return nil
+	}
+
+	invalidationsBefore := atomic.LoadUint64(&vc.sessionInvalidations)
 	err := vc.connect(ctx)
 	if err == nil {
 		log.Debug("Successfully connected to vCenter")
 		vc.loginCooldownUntil, vc.loginCooldownErr = time.Time{}, nil
+		vc.markSessionVerified(invalidationsBefore)
 		return nil
 	}
 
@@ -983,6 +1063,9 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
 
+	// Whatever happens below, the next Connect must not trust a session that
+	// was confirmed before this disconnect.
+	vc.invalidateSessionCheck()
 	if vc.Client == nil {
 		log.Info("Client wasn't connected, ignoring")
 		return nil
@@ -1293,6 +1376,9 @@ func (mrt *MetricRoundTripper) RoundTrip(ctx context.Context, req, resp soap.Has
 	requestTime := time.Now()
 	err := mrt.roundTripper.RoundTrip(ctx, req, resp)
 	if err != nil {
+		if mrt.onNotAuthenticated != nil && fault.Is(err, &types.NotAuthenticated{}) {
+			mrt.onNotAuthenticated()
+		}
 		timeTaken := time.Since(requestTime).Seconds()
 		prometheus.RequestOpsMetric.WithLabelValues(requestName, mrt.clientName, statusFailUnknown).Observe(timeTaken)
 		return err
