@@ -25,11 +25,8 @@ import (
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	testclient "k8s.io/client-go/kubernetes/fake"
-	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
@@ -127,64 +124,6 @@ func TestControllerPublishForFileVolume_GateOn_FVSSC_MissingExportAnnotation(t *
 	}
 	if faultType != csifault.CSIInternalFault {
 		t.Fatalf("faultType=%q want %q", faultType, csifault.CSIInternalFault)
-	}
-}
-
-func TestControllerUnpublishForFileVolume_GateOn_FVSSupervisorPVC(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	pvc := newPVC(fvsTestSupervisorPVC, common.StorageClassVsanFileServicePolicy, fvsTestNfsv41Endpoint)
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(pvc),
-		supervisorNamespace: fvsTestNamespace,
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: fvsTestSupervisorPVC, NodeId: fvsTestNodeID}
-
-	resp, faultType, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err != nil {
-		t.Fatalf("unexpected error: %v fault=%q", err, faultType)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
-	}
-}
-
-func TestControllerUnpublishForFileVolume_GateOn_LateBindingFVS(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	pvc := newPVC(fvsTestSupervisorPVC, common.StorageClassVsanFileServicePolicyLateBinding, fvsTestNfsv41Endpoint)
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(pvc),
-		supervisorNamespace: fvsTestNamespace,
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: fvsTestSupervisorPVC, NodeId: fvsTestNodeID}
-
-	resp, _, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
-	}
-}
-
-func TestControllerUnpublishForFileVolume_GateOn_SupervisorPVCNotFound(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	scheme := runtime.NewScheme()
-	if err := cnsoperatorv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatalf("failed to build scheme: %v", err)
-	}
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(),
-		supervisorNamespace: fvsTestNamespace,
-		cnsOperatorClient:   ctrlclientfake.NewClientBuilder().WithScheme(scheme).Build(),
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: "missing-supervisor-pvc", NodeId: fvsTestNodeID}
-
-	resp, _, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
 	}
 }
 

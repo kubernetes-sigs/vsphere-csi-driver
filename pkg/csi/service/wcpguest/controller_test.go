@@ -19,6 +19,7 @@ package wcpguest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -35,9 +36,11 @@ import (
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	clientset "k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
@@ -45,11 +48,13 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsfileaccessconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsfileaccessconfig/v1alpha1"
 	fakesnapshotclient "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fakesnapshot"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
@@ -1717,9 +1722,9 @@ func TestControllerModifyVolume(t *testing.T) {
 	})
 }
 
-// TestIsFileVolumeAttachment tests the isFileVolumeAttachment helper function used by
-// ControllerUnpublishVolume to decide between the file and block volume teardown paths.
-func TestIsFileVolumeAttachment(t *testing.T) {
+// TestGetUnpublishAttachment tests the getUnpublishAttachment helper used by
+// ControllerUnpublishVolume to decide which teardown paths to run.
+func TestGetUnpublishAttachment(t *testing.T) {
 	ctx := context.Background()
 
 	const (
@@ -1747,158 +1752,258 @@ func TestIsFileVolumeAttachment(t *testing.T) {
 	cnsOperatorScheme := runtime.NewScheme()
 	require.NoError(t, cnsoperatorv1alpha1.AddToScheme(cnsOperatorScheme))
 
-	t.Run("FVS-backed supervisor PVC is a file volume, regardless of CnsFileAccessConfig", func(t *testing.T) {
-		origFVSEnabled := IsVsanFileVolumeServiceEnabled
-		IsVsanFileVolumeServiceEnabled = true
-		defer func() { IsVsanFileVolumeServiceEnabled = origFVSEnabled }()
+	newCR := func() *cnsfileaccessconfigv1alpha1.CnsFileAccessConfig {
+		return &cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      mockNodeID + "-" + mockVolumeID,
+				Namespace: mockSupervisorNamespace,
+			},
+		}
+	}
+
+	newController := func(supervisorClient *testclient.Clientset, cnsOperatorClient ctrlclient.Client) *controller {
+		return &controller{
+			supervisorClient:    supervisorClient,
+			supervisorNamespace: mockSupervisorNamespace,
+			cnsOperatorClient:   cnsOperatorClient,
+		}
+	}
+
+	t.Run("FVS-backed supervisor PVC is an FVS file attachment, regardless of CnsFileAccessConfig", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, true)
 
 		supervisorClient := testclient.NewClientset()
 		makeSupervisorPVC(supervisorClient, common.StorageClassVsanFileServicePolicy)
-		cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build()
+		c := newController(supervisorClient,
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).WithObjects(newCR()).Build())
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   cnsOperatorClient,
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
 		assert.NoError(t, err)
-		assert.True(t, isFileVolume)
+		assert.Equal(t, fvsFileAttachment, attachment.kind)
+		assert.Nil(t, attachment.cnsFileAccessConfig)
 	})
 
-	t.Run("CnsFileAccessConfig CR exists for this node/volume is a file volume", func(t *testing.T) {
+	t.Run("late-binding FVS supervisor PVC is an FVS file attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, true)
+
+		supervisorClient := testclient.NewClientset()
+		makeSupervisorPVC(supervisorClient, common.StorageClassVsanFileServicePolicyLateBinding)
+		c := newController(supervisorClient,
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build())
+
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
+		assert.NoError(t, err)
+		assert.Equal(t, fvsFileAttachment, attachment.kind)
+	})
+
+	t.Run("CnsFileAccessConfig CR exists for this node/volume is a CnsFileAccess attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, false)
+
 		supervisorClient := testclient.NewClientset()
 		makeSupervisorPVC(supervisorClient, "")
-		cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).WithObjects(
-			&cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      mockNodeID + "-" + mockVolumeID,
-					Namespace: mockSupervisorNamespace,
-				},
-			},
-		).Build()
+		c := newController(supervisorClient,
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).WithObjects(newCR()).Build())
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   cnsOperatorClient,
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
 		assert.NoError(t, err)
-		assert.True(t, isFileVolume)
+		assert.Equal(t, cnsFileAccessAttachment, attachment.kind)
+		require.NotNil(t, attachment.cnsFileAccessConfig)
+		assert.Equal(t, mockNodeID+"-"+mockVolumeID, attachment.cnsFileAccessConfig.Name)
 	})
 
-	t.Run("no CnsFileAccessConfig CR and non-FVS PVC is a block volume", func(t *testing.T) {
+	t.Run("no CnsFileAccessConfig CR and non-FVS PVC is a block attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, false)
+
 		supervisorClient := testclient.NewClientset()
 		makeSupervisorPVC(supervisorClient, "")
-		cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build()
+		c := newController(supervisorClient,
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build())
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   cnsOperatorClient,
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
 		assert.NoError(t, err)
-		assert.False(t, isFileVolume)
+		assert.Equal(t, blockAttachment, attachment.kind)
 	})
 
-	t.Run("mis-registered static RWX PV sharing a volumeHandle with the real RWO PV "+
-		"is still a block volume when no CnsFileAccessConfig CR exists for this attachment", func(t *testing.T) {
-		supervisorClient := testclient.NewClientset()
-		makeSupervisorPVC(supervisorClient, "")
-		cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build()
+	t.Run("orphaned CnsFileAccessConfig CR is still found when the supervisor PVC is gone", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, true)
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   cnsOperatorClient,
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
+		c := newController(testclient.NewClientset(),
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).WithObjects(newCR()).Build())
+
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
 		assert.NoError(t, err)
-		assert.False(t, isFileVolume)
+		assert.Equal(t, cnsFileAccessAttachment, attachment.kind)
 	})
 
-	t.Run("orphaned CnsFileAccessConfig CR is still a file volume when the supervisor PVC is gone",
-		func(t *testing.T) {
-			cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).WithObjects(
-				&cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      mockNodeID + "-" + mockVolumeID,
-						Namespace: mockSupervisorNamespace,
-					},
-				},
-			).Build()
+	t.Run("supervisor PVC gone and no CR is a block attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, true)
 
-			c := &controller{
-				supervisorClient:    testclient.NewClientset(), // no Supervisor PVC at all
-				supervisorNamespace: mockSupervisorNamespace,
-				cnsOperatorClient:   cnsOperatorClient,
-			}
-			isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
-			assert.NoError(t, err)
-			assert.True(t, isFileVolume)
-		})
+		c := newController(testclient.NewClientset(),
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build())
 
-	t.Run("supervisor PVC gone and no CR is a block volume", func(t *testing.T) {
-		c := &controller{
-			supervisorClient:    testclient.NewClientset(),
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build(),
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
 		assert.NoError(t, err)
-		assert.False(t, isFileVolume)
+		assert.Equal(t, blockAttachment, attachment.kind)
 	})
 
 	t.Run("supervisor PVC API failure under FVS returns an error", func(t *testing.T) {
-		origFVSEnabled := IsVsanFileVolumeServiceEnabled
-		IsVsanFileVolumeServiceEnabled = true
-		defer func() { IsVsanFileVolumeServiceEnabled = origFVSEnabled }()
+		setVsanFileVolumeServiceEnabledForTest(t, true)
 
 		supervisorClient := testclient.NewClientset()
 		supervisorClient.PrependReactor("get", "persistentvolumeclaims",
 			func(action ktesting.Action) (handled bool, ret runtime.Object, err error) {
 				return true, nil, errors.NewInternalError(assert.AnError)
 			})
+		c := newController(supervisorClient,
+			ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build())
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build(),
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
-		assert.Error(t, err)
-		assert.False(t, isFileVolume)
+		_, err := c.getUnpublishAttachment(ctx, newReq())
+		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to retrieve supervisor PVC")
 	})
 
 	t.Run("CnsFileAccessConfig Get API failure returns an error", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, false)
+
 		supervisorClient := testclient.NewClientset()
 		makeSupervisorPVC(supervisorClient, "")
-		cnsOperatorClient := ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build()
+		c := newController(supervisorClient, errorInjectingClient{
+			Client: ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build(),
+			err:    errors.NewInternalError(assert.AnError),
+		})
 
-		c := &controller{
-			supervisorClient:    supervisorClient,
-			supervisorNamespace: mockSupervisorNamespace,
-			cnsOperatorClient:   errorInjectingClient{Client: cnsOperatorClient},
-		}
-		isFileVolume, err := c.isFileVolumeAttachment(ctx, newReq())
-		assert.Error(t, err)
-		assert.False(t, isFileVolume)
+		_, err := c.getUnpublishAttachment(ctx, newReq())
+		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to get CnsFileAccessConfig instance")
+	})
+
+	t.Run("CnsFileAccessConfig CRD not installed (NoKindMatch) is a block attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, false)
+
+		supervisorClient := testclient.NewClientset()
+		makeSupervisorPVC(supervisorClient, "")
+		noMatchErr := &meta.NoKindMatchError{
+			GroupKind:        cnsoperatorv1alpha1.SchemeGroupVersion.WithKind("CnsFileAccessConfig").GroupKind(),
+			SearchedVersions: []string{cnsoperatorv1alpha1.SchemeGroupVersion.Version},
+		}
+		c := newController(supervisorClient, errorInjectingClient{
+			Client: ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build(),
+			err:    noMatchErr,
+		})
+
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
+		assert.NoError(t, err)
+		assert.Equal(t, blockAttachment, attachment.kind)
+	})
+
+	t.Run("Forbidden reading CnsFileAccessConfig is a block attachment", func(t *testing.T) {
+		setVsanFileVolumeServiceEnabledForTest(t, false)
+
+		supervisorClient := testclient.NewClientset()
+		makeSupervisorPVC(supervisorClient, "")
+		c := newController(supervisorClient, errorInjectingClient{
+			Client: ctrlclientfake.NewClientBuilder().WithScheme(cnsOperatorScheme).Build(),
+			err: errors.NewForbidden(schema.GroupResource{Resource: "cnsfileaccessconfigs"},
+				mockNodeID+"-"+mockVolumeID, assert.AnError),
+		})
+
+		attachment, err := c.getUnpublishAttachment(ctx, newReq())
+		assert.NoError(t, err)
+		assert.Equal(t, blockAttachment, attachment.kind)
 	})
 }
 
-// errorInjectingClient wraps a controller-runtime client and forces every Get call to fail
-// with a non-NotFound error, used to exercise isFileVolumeAttachment's generic error path.
-type errorInjectingClient struct {
-	ctrlclient.Client
+// TestUnpublishAttachment tests which teardown paths unpublishAttachment runs for each attachment kind.
+func TestUnpublishAttachment(t *testing.T) {
+	const (
+		mockSupervisorNamespace = "mock-namespace"
+		mockVolumeID            = "test-volume-123"
+		mockNodeID              = "test-node"
+	)
+	newReq := func() *csi.ControllerUnpublishVolumeRequest {
+		return &csi.ControllerUnpublishVolumeRequest{VolumeId: mockVolumeID, NodeId: mockNodeID}
+	}
+
+	vmScheme := runtime.NewScheme()
+	require.NoError(t, vmoperatortypes.AddToScheme(vmScheme))
+
+	// newVMClient returns a VM client that counts every VirtualMachine Get, so a test can tell whether
+	// block teardown ran. No VM exists, so block teardown returns success ("assuming already detached").
+	newVMClient := func(vmGets *int) ctrlclient.Client {
+		return ctrlclientfake.NewClientBuilder().WithScheme(vmScheme).WithInterceptorFuncs(
+			interceptor.Funcs{
+				Get: func(ctx context.Context, cl ctrlclient.WithWatch, key ctrlclient.ObjectKey,
+					obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+					*vmGets++
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+	}
+
+	t.Run("block attachment runs block teardown only", func(t *testing.T) {
+		vmGets := 0
+		c := &controller{vmOperatorClient: newVMClient(&vmGets), supervisorNamespace: mockSupervisorNamespace}
+
+		resp, _, err := c.unpublishAttachment(context.Background(), newReq(),
+			unpublishAttachment{kind: blockAttachment})
+		assert.NoError(t, err)
+		assert.NotNil(t, resp)
+		assert.Equal(t, 1, vmGets)
+	})
+
+	t.Run("FVS file attachment skips block teardown", func(t *testing.T) {
+		vmGets := 0
+		c := &controller{vmOperatorClient: newVMClient(&vmGets), supervisorNamespace: mockSupervisorNamespace}
+
+		resp, _, err := c.unpublishAttachment(context.Background(), newReq(),
+			unpublishAttachment{kind: fvsFileAttachment})
+		assert.NoError(t, err)
+		assert.NotNil(t, resp)
+		assert.Equal(t, 0, vmGets)
+	})
+
+	// With an unreachable API server, the file teardown fails at the watch. That proves the file path is
+	// taken first, and that its failure stops the RPC before block teardown.
+	for _, fssEnabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("CnsFileAccess attachment runs file teardown first and stops on its failure "+
+			"(FileVolume FSS enabled=%v)", fssEnabled), func(t *testing.T) {
+			co := useFakeCO(t)
+			require.NoError(t, co.EnableFSS(context.Background(), common.FileVolume))
+			if !fssEnabled {
+				require.NoError(t, co.DisableFSS(context.Background(), common.FileVolume))
+			}
+			vmGets := 0
+			c := &controller{
+				vmOperatorClient:    newVMClient(&vmGets),
+				supervisorNamespace: mockSupervisorNamespace,
+				restClientConfig:    &rest.Config{Host: "http://127.0.0.1:1"},
+			}
+
+			resp, faultType, err := c.unpublishAttachment(context.Background(), newReq(), unpublishAttachment{
+				kind: cnsFileAccessAttachment,
+				cnsFileAccessConfig: &cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: mockNodeID + "-" + mockVolumeID},
+				},
+			})
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.Equal(t, csifault.CSIInternalFault, faultType)
+			assert.Equal(t, codes.Internal, status.Code(err))
+			assert.Equal(t, 0, vmGets)
+		})
+	}
 }
 
-func (errorInjectingClient) Get(ctx context.Context, key ctrlclient.ObjectKey, obj ctrlclient.Object,
+// errorInjectingClient wraps a controller-runtime client and forces every Get call to fail
+// with the configured error, used to exercise getUnpublishAttachment's error handling.
+type errorInjectingClient struct {
+	ctrlclient.Client
+	err error
+}
+
+func (c errorInjectingClient) Get(ctx context.Context, key ctrlclient.ObjectKey, obj ctrlclient.Object,
 	opts ...ctrlclient.GetOption) error {
-	return errors.NewInternalError(assert.AnError)
+	return c.err
 }
 
 // TestWaitForSupervisorPVCModifyVolume tests the waitForSupervisorPVCModifyVolume helper function
