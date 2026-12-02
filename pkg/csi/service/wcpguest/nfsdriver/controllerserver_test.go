@@ -226,7 +226,7 @@ func TestGetNfsSnapFromID(t *testing.T) {
 	}{
 		{name: "valid snapshot", id: good},
 		{name: "valid snapshot without prefix", id: "10.0.0.1#export#snap-1#snap-1#pvc-1"},
-		{name: "empty uuid deletes the share mount", id: VolumeIDPrefix + "10.0.0.1#export###pvc-1", errPart: "snapshot uuid"},
+		{name: "empty uuid", id: VolumeIDPrefix + "10.0.0.1#export###pvc-1", errPart: "snapshot uuid"},
 		{name: "uuid is dot", id: VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1", errPart: "snapshot uuid"},
 		{name: "uuid is parent", id: VolumeIDPrefix + "10.0.0.1#export#..#..#pvc-1", errPart: "snapshot uuid"},
 		{name: "uuid contains a slash", id: VolumeIDPrefix + "10.0.0.1#export#a/b#a/b#pvc-1", errPart: "must not contain"},
