@@ -53,7 +53,7 @@ func TestValidateCreateVolumeParameters(t *testing.T) {
 			"csi.storage.k8s.io/pv/name": "pvc-1",
 		}),
 		{"server": "fd00::1", "share": "/export"},
-		{"server": "NAS.Example.COM"},
+		{"server": "NAS.Example.COM", "share": "/export"},
 	}
 	for _, p := range good {
 		require.NoError(t, ValidateCreateVolumeParameters(p), "%v", p)
@@ -65,7 +65,9 @@ func TestValidateCreateVolumeParameters(t *testing.T) {
 		"supervisor storage class":  ok(map[string]string{"svStorageClass": "gold"}),
 		"unknown key":               ok(map[string]string{"foo": "bar"}),
 		"other external metadata":   ok(map[string]string{"csi.storage.k8s.io/other": "x"}),
-		"empty server":              {"server": ""},
+		"empty server":              {"server": "", "share": "/export"},
+		"missing share":             {"server": "10.0.0.1"},
+		"empty share":               {"server": "10.0.0.1", "share": ""},
 		"server with a path":        {"server": "10.0.0.1/export"},
 		"server with a port":        {"server": "10.0.0.1:2049"},
 		"server with whitespace":    {"server": "nas 1"},
@@ -81,6 +83,9 @@ func TestValidateCreateVolumeParameters(t *testing.T) {
 	err := ValidateCreateVolumeParameters(ok(map[string]string{"storagePolicyName": "gold"}))
 	require.Contains(t, err.Error(), "storagePolicyName")
 	require.Contains(t, err.Error(), "supported parameters")
+
+	err = ValidateCreateVolumeParameters(map[string]string{"server": "10.0.0.1"})
+	require.ErrorContains(t, err, "share is a required parameter")
 }
 
 // The prefix is added when an ID is minted and removed when it is decoded, so IDs pass through

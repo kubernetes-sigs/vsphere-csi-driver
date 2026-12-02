@@ -115,7 +115,11 @@ func TestNewNFSVolumeValidation(t *testing.T) {
 		{name: "hash in the volume name", volName: "pvc#1", params: base(nil), errPart: "must not contain"},
 		{name: "volume name that is a root alias", volName: ".", params: base(nil), errPart: "share root"},
 		{name: "missing server", volName: "pvc-1", params: map[string]string{paramShare: "/export"},
-			errPart: "required"},
+			errPart: "server is a required parameter"},
+		{name: "missing share", volName: "pvc-1", params: map[string]string{paramServer: "10.0.0.1"},
+			errPart: "share is a required parameter"},
+		{name: "empty share", volName: "pvc-1", params: map[string]string{paramServer: "10.0.0.1", paramShare: ""},
+			errPart: "share is a required parameter"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -260,12 +264,18 @@ func TestCreateVolumeRejectsUnsafeRequests(t *testing.T) {
 		{"unknown access mode", &csi.CreateVolumeRequest{
 			Name: "pvc-1", Parameters: params("tenant"),
 			VolumeCapabilities: []*csi.VolumeCapability{mountCap(csi.VolumeCapability_AccessMode_UNKNOWN)}}},
+		{"missing share", &csi.CreateVolumeRequest{
+			Name: "pvc-1", Parameters: map[string]string{paramServer: "10.0.0.1"},
+			VolumeCapabilities: []*csi.VolumeCapability{mountCap(rwx)}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := cs.CreateVolume(context.Background(), tc.req)
 			require.Nil(t, resp)
 			require.Equal(t, codes.InvalidArgument, status.Code(err), "got: %v", err)
+			if tc.name == "missing share" {
+				require.ErrorContains(t, err, "share is a required parameter")
+			}
 		})
 	}
 

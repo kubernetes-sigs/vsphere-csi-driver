@@ -804,6 +804,11 @@ func newNFSVolume(name string, size int64, params map[string]string, defaultOnDe
 	if server == "" {
 		return nil, fmt.Errorf("%v is a required parameter", paramServer)
 	}
+	// An empty share validates as a path and then mounts "<server>:/". Reject it here, before
+	// that mount, with the same message NodePublishVolume uses.
+	if baseDir == "" {
+		return nil, fmt.Errorf("%v is a required parameter", paramShare)
+	}
 
 	if err := validatePath(baseDir); err != nil {
 		return nil, fmt.Errorf("invalid share %q: %v", baseDir, err)
