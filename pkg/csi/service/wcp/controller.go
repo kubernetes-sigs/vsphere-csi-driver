@@ -156,12 +156,15 @@ type snapshotLockManager struct {
 type controller struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedSnapshotMetadataServer
-	authMgr          common.AuthorizationService
-	topologyMgr      commoncotypes.ControllerTopologyService
-	k8sClient        kubernetes.Interface
-	dynamicClient    dynamic.Interface
-	cbtClient        ctrlclient.Client
-	namespaceLister  corelisters.NamespaceLister
+	authMgr         common.AuthorizationService
+	topologyMgr     commoncotypes.ControllerTopologyService
+	k8sClient       kubernetes.Interface
+	dynamicClient   dynamic.Interface
+	cbtClient       ctrlclient.Client
+	namespaceLister corelisters.NamespaceLister
+	// podLister serves the consumer Pod lookup of host-local WaitForFirstConsumer provisioning
+	// with PodVM v2 from a shared informer cache instead of a namespace-wide LIST per request.
+	podLister        corelisters.PodLister
 	fileVolumeClient ctrlclient.Client
 	manager          *common.Manager
 	snapshotLockMgr  *snapshotLockManager
@@ -399,6 +402,17 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 		c.namespaceLister = im.GetNamespaceLister()
 		log.Info("Namespace informer for FVS initialized")
+	}
+
+	if isHostLocalStorageAndPodVMV2Enabled(ctx) {
+		im := k8s.NewInformer(ctx, c.k8sClient)
+		im.InitPodInformer()
+		im.Listen()
+		if podSynced := im.PodInformerSynced(); podSynced != nil && !cache.WaitForCacheSync(ctx.Done(), podSynced) {
+			return logger.LogNewErrorf(log, "host-local placement Pod informer cache sync failed")
+		}
+		c.podLister = im.GetPodLister()
+		log.Info("Pod informer for host-local placement initialized")
 	}
 
 	vc, err := common.GetVCenter(ctx, c.manager)
@@ -705,6 +719,8 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		// snapshotSourceHostMoRef is the ESX host that exclusively mounts the datastore of the
 		// snapshot's source volume, when restoring from a host-local volume. The restore is a disk
 		// copy that only that host can run, so the candidate host set is narrowed to it below.
+		// With HostLocalStorage + PodVM v2 it is also set for a linked clone, which CNS places on
+		// the source datastore.
 		snapshotSourceHostMoRef *types.ManagedObjectReference
 	)
 	linkedCloneSupportEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneSupport)
@@ -881,6 +897,17 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			}
 			if linkedCloneDatastores != nil {
 				sharedDatastores = linkedCloneDatastores
+				if isHostLocalPodVMV2Request {
+					// CNS places a linked clone on its source datastore and is given no hosts. Narrow
+					// the candidates to the host that mounts that datastore, so a request whose
+					// topology or placement excludes that host fails before the clone is created
+					// rather than in the result check, which would have to delete it.
+					snapshotSourceHostMoRef, err = getHostExclusiveDatastoreHost(ctx, linkedCloneDatastores[0],
+						req.GetVolumeContentSource().GetSnapshot().GetSnapshotId())
+					if err != nil {
+						return nil, csifault.CSIInternalFault, err
+					}
+				}
 			} else {
 				snapshotSourceHostMoRef, err = c.getSnapshotSourceHostToPinPlacement(ctx, req)
 				if err != nil {
@@ -1260,7 +1287,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		if isHostLocalPodVMV2Request {
 			// A VirtualNode identifies a cluster, so a WaitForFirstConsumer claim needs the
 			// scheduler's committed host; a bound claim keeps its PV's host pin.
-			hostMoRefs, err = constrainToPodPlacement(ctx, c.k8sClient, c.readPodVMPlacement,
+			hostMoRefs, err = constrainToPodPlacement(ctx, c.k8sClient, c.podLister, c.readPodVMPlacement,
 				vc.Client.ServiceContent.About.InstanceUuid, pvcNamespace, pvcName, hostMoRefs, hostLocalHosts)
 			if err != nil {
 				placementStatus, ok := status.FromError(err)
@@ -1849,6 +1876,14 @@ func (c *controller) getHostExclusiveSnapshotSourceHost(ctx context.Context,
 			"failed to find the datastore of the source volume of snapshot %q: %v",
 			contentSourceSnapshotID, err)
 	}
+	return getHostExclusiveDatastoreHost(ctx, datastoreInfo, contentSourceSnapshotID)
+}
+
+// getHostExclusiveDatastoreHost returns the ESX host that exclusively mounts the datastore of the
+// snapshot's source volume, or nil when more than one host mounts it.
+func getHostExclusiveDatastoreHost(ctx context.Context, datastoreInfo *cnsvsphere.DatastoreInfo,
+	contentSourceSnapshotID string) (*types.ManagedObjectReference, error) {
+	log := logger.GetLogger(ctx)
 	hostMounts, err := datastoreHostMounts(ctx, datastoreInfo)
 	if err != nil {
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
@@ -1861,13 +1896,13 @@ func (c *controller) getHostExclusiveSnapshotSourceHost(ctx context.Context,
 			contentSourceSnapshotID)
 	}
 	if len(hostMounts) > 1 {
-		log.Debugf("getHostExclusiveSnapshotSourceHost: datastore %q of snapshot %q is mounted by %d "+
+		log.Debugf("getHostExclusiveDatastoreHost: datastore %q of snapshot %q is mounted by %d "+
 			"hosts, placement needs no host constraint", datastoreInfo.Info.Url, contentSourceSnapshotID,
 			len(hostMounts))
 		return nil, nil
 	}
 	sourceHost := hostMounts[0].Key
-	log.Infof("getHostExclusiveSnapshotSourceHost: datastore %q of snapshot %q is exclusive to host %q",
+	log.Infof("getHostExclusiveDatastoreHost: datastore %q of snapshot %q is exclusive to host %q",
 		datastoreInfo.Info.Url, contentSourceSnapshotID, sourceHost.Value)
 	return &sourceHost, nil
 }
