@@ -19,6 +19,7 @@ package cnsregistervolume
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
@@ -314,8 +315,8 @@ func (r *ReconcileCnsRegisterVolume) resolveTaskDirectly(ctx context.Context,
 		// also protects deletion in the interval before a replacement task
 		// would otherwise be submitted.
 		filter := cnstypes.CnsQueryFilter{}
-		if normalizedVolumeID(instance) != "" {
-			filter.VolumeIds = []cnstypes.CnsVolumeId{{Id: normalizedVolumeID(instance)}}
+		if cnsVolumeID(instance) != "" {
+			filter.VolumeIds = []cnstypes.CnsVolumeId{{Id: cnsVolumeID(instance)}}
 		} else {
 			filter.Names = []string{createSpec.Name}
 		}
@@ -343,7 +344,7 @@ func (r *ReconcileCnsRegisterVolume) resolveTaskDirectly(ctx context.Context,
 		volumeID := ""
 		if len(result.Volumes) == 1 {
 			volumeID = result.Volumes[0].VolumeId.Id
-			if volumeID == "" || (normalizedVolumeID(instance) != "" && normalizedVolumeID(instance) != volumeID) {
+			if volumeID == "" || (cnsVolumeID(instance) != "" && !strings.EqualFold(cnsVolumeID(instance), volumeID)) {
 				return nil, &reconcile.Result{RequeueAfter: timeout}, nil
 			}
 		}

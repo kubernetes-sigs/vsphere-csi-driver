@@ -455,6 +455,16 @@ func normalizedVolumeID(instance *cnsregistervolumev1alpha1.CnsRegisterVolume) s
 	return strings.ToLower(strings.TrimSpace(instance.Spec.VolumeID))
 }
 
+// cnsVolumeID returns CnsRegisterVolume.Spec.VolumeID, trimmed but otherwise as
+// the user wrote it, for requests sent to CNS. A CNS that predates
+// case-insensitive volume IDs matches IDs exactly, so the spelling it is sent
+// must stay the one the user supplied; a current CNS accepts any spelling and
+// answers in lower case. Use normalizedVolumeID for everything local: the PV
+// name, CR names, labels, locks and comparisons.
+func cnsVolumeID(instance *cnsregistervolumev1alpha1.CnsRegisterVolume) string {
+	return strings.TrimSpace(instance.Spec.VolumeID)
+}
+
 // scParamStoragePolicyID is the StorageClass parameter key under which Supervisor
 // storage classes carry the vSphere storage policy ID directly (as opposed to a
 // policy name requiring PBM resolution, which is the vanilla/guest-cluster convention).
@@ -541,13 +551,13 @@ func constructCreateSpecForInstance(ctx context.Context, r *ReconcileCnsRegister
 		// (VKSRegisterVolume restore path — ss-metadata-manager supplies both fields).
 		// Guard is required: older vCenters do not support this combination and would
 		// return an error.
-		createSpec.VolumeId = &cnstypes.CnsVolumeId{Id: normalizedVolumeID(instance)}
+		createSpec.VolumeId = &cnstypes.CnsVolumeId{Id: cnsVolumeID(instance)}
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
 			BackingDiskUrlPath: instance.Spec.DiskURLPath,
 		}
 	} else if normalizedVolumeID(instance) != "" {
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
-			BackingDiskId: normalizedVolumeID(instance),
+			BackingDiskId: cnsVolumeID(instance),
 		}
 	} else if instance.Spec.DiskURLPath != "" {
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{

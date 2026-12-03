@@ -2492,7 +2492,8 @@ func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 
 	// Step 4: Cleanup CNS volume registration
 	// Extract volumeID from instance spec or PV spec
-	volumeID := normalizedVolumeID(instance)
+	// This ID goes to CNS for the cleanup, so keep the spelling the user supplied.
+	volumeID := cnsVolumeID(instance)
 	if volumeID == "" && pv.Spec.CSI != nil {
 		volumeID = pv.Spec.CSI.VolumeHandle
 	}

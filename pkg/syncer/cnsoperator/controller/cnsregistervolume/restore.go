@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -147,6 +148,9 @@ func (r *ReconcileCnsRegisterVolume) startRestore(ctx context.Context,
 // another CnsRegisterVolume has just written.
 func (r *ReconcileCnsRegisterVolume) restoreOwner(ctx context.Context, volumeID string) (string, error) {
 	log := logger.GetLogger(ctx)
+	// The PV name and the CnsVolumeInfo CR are keyed by the lower-case ID, but
+	// the caller may hold the spelling it sends to CNS.
+	volumeID = strings.ToLower(volumeID)
 	pvName := staticPvNamePrefix + volumeID
 	pv, err := r.k8sclient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	switch {
