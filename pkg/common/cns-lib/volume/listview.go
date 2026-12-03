@@ -125,7 +125,7 @@ func NewListViewImpl(ctx context.Context, virtualCenter *cnsvsphere.VirtualCente
 	}
 	err := t.createListView(ctx, nil)
 	if err != nil {
-		return nil, logger.LogNewErrorf(log, "failed to create a ListView. error: %+v", err)
+		return nil, logger.LogNewErrorf(log, "failed to create a ListView: %+v", err)
 	}
 	go t.listenToTaskUpdates()
 	go t.restartContainer()
@@ -152,7 +152,7 @@ func (l *ListViewImpl) restartContainer() {
 				waitMu.Lock()
 				defer waitMu.Unlock()
 				if !l.IsListViewReady() {
-					log.Infof("credentials are correct but listview is not ready within 2 minutes. " +
+					log.Infof("vCenter credentials are valid but the ListView was not ready within 2 minutes; " +
 						"restarting the container")
 					os.Exit(1)
 				}
@@ -197,13 +197,16 @@ func (l *ListViewImpl) createListView(ctx context.Context, tasks []types.Managed
 	log := logger.GetLogger(ctx)
 	vc := l.vc()
 	if err := vc.Connect(ctx); err != nil {
-		return logger.LogNewErrorf(log, "failed to create a ListView. error: %+v", err)
+		// Connect's error already names the vCenter.
+		return logger.LogNewErrorf(log, "%+v", err)
 	} else {
 		log.Debugf("connection to vc successful")
 	}
 	client := vc.VimClient()
 	if client == nil {
-		return logger.LogNewError(log, "failed to create a ListView. error: vCenter client is nil after connect")
+		return logger.LogNewErrorf(log, "failed to create a ListView on vCenter %q: "+
+			"the connection to vCenter returned no client",
+			vc.Config.Host.String())
 	}
 	l.setClient(client)
 	return l.newListView(ctx, client, tasks)

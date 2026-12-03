@@ -262,7 +262,8 @@ func (c *controller) instanceNamespaceHasReadyFileVolumeService(ctx context.Cont
 		return nil
 	}
 	return fmt.Errorf("no FileVolumeService in namespace %q has healthState=Ready and "+
-		"%q condition with status=True", instanceNS, fvsServiceReadyConditionType)
+		"%q condition with status=True",
+		instanceNS, fvsServiceReadyConditionType)
 }
 
 // fileVolumeServiceHasServiceReadyCondition reports whether the unstructured FileVolumeService object
@@ -410,7 +411,7 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 	candidateNamespaces, err := c.listFVSCandidateInstanceNamespaces(ctx, pvcNamespace, requestedZones)
 	if err != nil {
 		return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-			"%v", err)
+			"failed to select an FVS instance namespace for PVC %s/%s: %v", pvcNamespace, pvcName, err)
 	}
 
 	// Phase 1: see if a FileVolume CR with this name (PVC UID) already exists in any candidate instance namespace.
@@ -566,7 +567,7 @@ func (c *controller) deleteFileVolumeViaFVS(ctx context.Context, volumeID string
 	instanceNS, fvName, err := common.ParseFVSVolumeHandle(volumeID)
 	if err != nil {
 		return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
-			"%v", err)
+			"invalid volume handle for FVS DeleteVolume: %v", err)
 	}
 
 	// fileVolumeClient is initialized in controller.Init only when the FVS FSS is enabled. If we are
@@ -644,7 +645,7 @@ func (c *controller) expandFileVolumeViaFVS(ctx context.Context, req *csi.Contro
 	instanceNS, fvName, err := common.ParseFVSVolumeHandle(req.GetVolumeId())
 	if err != nil {
 		return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
-			"%v", err)
+			"invalid volume handle for FVS ControllerExpandVolume: %v", err)
 	}
 
 	// fileVolumeClient is initialized in controller.Init only when the FVS FSS is enabled. If we are

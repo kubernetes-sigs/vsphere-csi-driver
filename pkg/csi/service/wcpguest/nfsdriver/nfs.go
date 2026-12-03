@@ -125,10 +125,10 @@ func NewDriver(options *DriverOptions) *Driver {
 	getter := func(_ string) (interface{}, error) { return nil, nil }
 	volStatsCacheExpire := time.Duration(options.VolStatsCacheExpireInMinutes) * time.Minute
 	if n.volStatsCache, err = NewTimedCache(volStatsCacheExpire, getter, false); err != nil {
-		klog.Fatalf("%v", err)
+		klog.Fatalf("failed to create the volume stats cache: %v", err)
 	}
 	if n.volDeletionCache, err = NewTimedCache(time.Minute, getter, false); err != nil {
-		klog.Fatalf("%v", err)
+		klog.Fatalf("failed to create the volume deletion cache: %v", err)
 	}
 	return n
 }

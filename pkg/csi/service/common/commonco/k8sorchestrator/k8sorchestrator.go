@@ -425,7 +425,8 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 		}
 		operationMode = guestInitParams.OperationMode
 	} else {
-		return nil, fmt.Errorf("wrong orchestrator params type")
+		return nil, fmt.Errorf("internal error: unsupported cluster flavor %q",
+			controllerClusterFlavor)
 	}
 
 	// Add the snapshot informer factory only for guest clusters where ImprovedVolumeVisibility is
@@ -2362,7 +2363,8 @@ func (c *K8sOrchestrator) IsLinkedCloneRequest(ctx context.Context, pvcName stri
 		log.Errorf("linked clone support is not enabled for the linked clone request pvc %s in namespace %s",
 			pvcName, pvcNamespace)
 		return false, errors.New("linked clone support is not enabled for the linked clone " +
-			"request pvc " + pvcName + " in namespace " + pvcNamespace)
+			"request pvc " + pvcName + " in namespace " + pvcNamespace +
+			"; the " + fss + " capability is not enabled")
 	}
 	if hasLinkedCloneAnn {
 		return true, nil

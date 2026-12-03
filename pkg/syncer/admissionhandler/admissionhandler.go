@@ -378,7 +378,7 @@ func validationHandler(w http.ResponseWriter, r *http.Request) {
 		log.Errorf("Can't decode body: %v", err)
 		admissionResponse = &admissionv1.AdmissionResponse{
 			Result: &metav1.Status{
-				Message: err.Error(),
+				Message: fmt.Sprintf("Admission webhook could not decode the AdmissionReview request: %v", err),
 			},
 		}
 	} else {

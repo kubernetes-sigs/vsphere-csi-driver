@@ -326,7 +326,9 @@ func validateCreateVolumeResponseFault(ctx context.Context, name string,
 		}, nil
 	}
 
-	return nil, logger.LogNewErrorf(log, "failed to create volume with fault: %q", spew.Sdump(resp.Fault))
+	log.Errorf("CreateVolume fault details for volume %q: %s", name, spew.Sdump(resp.Fault))
+	return nil, logger.LogNewErrorf(log, "failed to create volume %q: CNS reported fault (%s)",
+		name, describeFault(resp.Fault))
 
 }
 
