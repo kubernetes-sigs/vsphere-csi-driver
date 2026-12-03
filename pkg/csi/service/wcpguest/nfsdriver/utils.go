@@ -370,6 +370,70 @@ func pathIsStrictlyInside(root, target string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// relInside returns target relative to root. It fails unless target is strictly below root.
+func relInside(root, target string) (string, error) {
+	if !pathIsStrictlyInside(root, target) {
+		return "", fmt.Errorf("%q is not inside %q", target, root)
+	}
+	return filepath.Rel(filepath.Clean(root), filepath.Clean(target))
+}
+
+// The helpers below change the export through an os.Root opened on the mount. pathIsStrictlyInside
+// only compares the text of two paths, so on its own it accepts "tenant/data" even when "tenant"
+// is a symlink on the export that points at a controller directory, and os.RemoveAll or
+// os.Rename then act outside the mount. A Root refuses any path that leaves it through a symlink,
+// and does so without a separate check that could race with the operation.
+
+// removeAllInside is os.RemoveAll for a target strictly inside root: a target that does not exist
+// is not an error, and a symlink that is the last element is removed, not followed.
+func removeAllInside(root, target string) error {
+	rel, err := relInside(root, target)
+	if err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer r.Close()
+	return r.RemoveAll(rel)
+}
+
+// mkdirAllInside is os.MkdirAll for a dir strictly inside root.
+func mkdirAllInside(root, dir string, perm os.FileMode) error {
+	rel, err := relInside(root, dir)
+	if err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return r.MkdirAll(rel, perm)
+}
+
+// renameInside is os.Rename between two paths that are both strictly inside root.
+func renameInside(root, oldPath, newPath string) error {
+	oldRel, err := relInside(root, oldPath)
+	if err != nil {
+		return err
+	}
+	newRel, err := relInside(root, newPath)
+	if err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return r.Rename(oldRel, newRel)
+}
+
 // validateIDComponent rejects a value that cannot be safely embedded in a CSI volume or
 // snapshot ID. IDs are joined with separator and split on it again by getNfsVolFromID, so a
 // component containing separator would be decoded as different (possibly unrelated)

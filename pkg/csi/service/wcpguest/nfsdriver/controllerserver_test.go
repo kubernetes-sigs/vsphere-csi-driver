@@ -528,3 +528,63 @@ func TestArchiveVolumeDirMovesSource(t *testing.T) {
 	require.FileExists(t, filepath.Join(workDir, "pvc-1", "archived-pvc-1", "data.txt"))
 	require.NoFileExists(t, filepath.Join(workDir, "pvc-1", "archived-pvc-1", "stale.txt"))
 }
+
+// plantSymlink makes "link" under the mounted export point at a directory outside it, which holds
+// "data/precious", the way a client with write access to the export could.
+func plantSymlink(t *testing.T, link string) (outside string) {
+	t.Helper()
+	outside = t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "data"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "data", "precious"), []byte("x"), 0644))
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0755))
+	require.NoError(t, os.Symlink(outside, link))
+	return outside
+}
+
+// A subDir with a directory level, one of whose levels is a symlink on the export, passes the
+// textual "inside the mount" check. DeleteVolume must not delete what the link points at.
+func TestDeleteVolumeDoesNotFollowSymlinkOutOfMount(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	outside := plantSymlink(t, filepath.Join(workDir, "pvc-1", "tenant"))
+
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#"})
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	require.FileExists(t, filepath.Join(outside, "data", "precious"))
+}
+
+// Archiving renames the volume to an "archived-" sibling. A symlink at that sibling's parent
+// must not let the rename carry the volume out of the export.
+func TestDeleteVolumeArchiveDoesNotFollowSymlinkOutOfMount(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-1", "tenant/data")
+	outside := plantSymlink(t, filepath.Join(workDir, "pvc-1", "archived-tenant"))
+	// No "data" directory outside, so an unconfined rename would succeed and move the volume there.
+	require.NoError(t, os.RemoveAll(filepath.Join(outside, "data")))
+
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#archive"})
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	require.FileExists(t, filepath.Join(workDir, "pvc-1", "tenant", "data", "data.txt"))
+	require.NoDirExists(t, filepath.Join(outside, "data"))
+}
+
+// The same nested subDir without a symlink still deletes, and archives, normally.
+func TestDeleteVolumeNestedSubDirStillWorks(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	vol := seedVolume(t, workDir, "pvc-1", "tenant/data")
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#"})
+	require.NoError(t, err)
+	require.NoDirExists(t, vol)
+
+	cs, workDir = newTestControllerServer(t)
+	vol = seedVolume(t, workDir, "pvc-2", "tenant/data")
+	_, err = cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-2#archive"})
+	require.NoError(t, err)
+	require.NoDirExists(t, vol)
+	require.FileExists(t, filepath.Join(workDir, "pvc-2", "archived-tenant", "data", "data.txt"))
+}
