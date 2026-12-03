@@ -135,28 +135,34 @@ func TestExpiredSessionRebuildsListView(t *testing.T) {
 	requireTaskSucceeded(t, ch)
 	require.NoError(t, l.RemoveTask(ctx, first.Reference()))
 
-	// expire logs the session out while holding one shared slot of viewMu.
-	// The listener notices the logout on its own, but its recovery needs viewMu
-	// exclusively, so until release is called it can neither mark the view not
-	// ready nor log in again. The call under test therefore really reaches
-	// vCenter with the expired session, instead of racing the listener.
-	expire := func() (release func()) {
+	// expireDuringNextCall logs the session out from inside the next AddTask or
+	// RemoveTask, once that call holds its shared slot of viewMu and before it
+	// talks to vCenter. The listener may notice the logout on its own, but its
+	// recovery needs viewMu exclusively, so it cannot mark the view not ready or
+	// log in again until the call returns. The call under test therefore really
+	// reaches vCenter with the expired session, instead of racing the listener.
+	// Logging out any earlier would let the listener queue for viewMu first, and
+	// the call's own shared acquisition would then wait behind it.
+	expireDuringNextCall := func() (disarm func()) {
 		t.Helper()
-		require.NoError(t, l.viewMu.RLock(ctx))
-		require.NoError(t, session.NewManager(vc.VimClient()).Logout(ctx))
-		return l.viewMu.RUnlock
+		vimClient := vc.VimClient()
+		hook := func() {
+			l.afterViewRLock.Store(nil)
+			require.NoError(t, session.NewManager(vimClient).Logout(ctx))
+		}
+		l.afterViewRLock.Store(&hook)
+		return func() { l.afterViewRLock.Store(nil) }
 	}
 
 	// An expired session fails the Add itself.
 	pending := newReconfigureTask(ctx, t, vc, vm)
-	release := expire()
-	require.True(t, l.IsListViewReady(), "the view must still look usable when the call is made")
+	disarm := expireDuringNextCall()
 	err = l.AddTask(ctx, pending.Reference(), make(chan TaskResult, 1))
+	disarm()
 	require.ErrorIs(t, err, ErrListViewTaskAddition)
 	require.False(t, l.IsListViewReady(), "the failed Add itself must mark the view for rebuild")
 	_, ok := l.taskMap.Get(pending.Reference())
 	require.False(t, ok, "a failed registration must not stay in the task map")
-	release()
 
 	// The listener logs in again and rebuilds the view; new tasks are
 	// watched again, including the one whose registration failed.
@@ -166,11 +172,11 @@ func TestExpiredSessionRebuildsListView(t *testing.T) {
 	requireTaskSucceeded(t, ch)
 
 	// An expired session fails the Remove too, and the view recovers again.
-	release = expire()
-	require.True(t, l.IsListViewReady())
-	require.Error(t, l.RemoveTask(ctx, pending.Reference()))
+	disarm = expireDuringNextCall()
+	err = l.RemoveTask(ctx, pending.Reference())
+	disarm()
+	require.Error(t, err)
 	require.False(t, l.IsListViewReady(), "the failed Remove itself must mark the view for rebuild")
-	release()
 	requireEventually(t, l.IsListViewReady, "listview was not rebuilt after the session expired on removal")
 	next := newReconfigureTask(ctx, t, vc, vm)
 	ch = make(chan TaskResult, 1)

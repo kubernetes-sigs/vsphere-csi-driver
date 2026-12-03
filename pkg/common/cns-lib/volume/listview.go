@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi/property"
@@ -67,6 +68,17 @@ type ListViewImpl struct {
 	viewMu viewLock
 	// isReady defines the ready state of the listview + property collector mechanism
 	isReady bool
+	// afterViewRLock, if set, is called by AddTask and RemoveTask once they
+	// hold viewMu shared, before they talk to vCenter. Tests only: it lets a
+	// test change vCenter state at a point the listener cannot overtake.
+	afterViewRLock atomic.Pointer[func()]
+}
+
+// runAfterViewRLock calls the afterViewRLock test hook, if one is set.
+func (l *ListViewImpl) runAfterViewRLock() {
+	if hook := l.afterViewRLock.Load(); hook != nil {
+		(*hook)()
+	}
 }
 
 // viewLockSharedSlots bounds how many task registrations and removals may be
@@ -298,6 +310,7 @@ func (l *ListViewImpl) AddTask(ctx context.Context, taskMoRef types.ManagedObjec
 		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
 	}
 	defer l.viewMu.RUnlock()
+	l.runAfterViewRLock()
 	log := logger.GetLogger(ctx)
 	log.Infof("AddTask called for %+v", taskMoRef)
 
@@ -368,6 +381,7 @@ func (l *ListViewImpl) RemoveTask(ctx context.Context, taskMoRef types.ManagedOb
 		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
 	}
 	defer l.viewMu.RUnlock()
+	l.runAfterViewRLock()
 	log := logger.GetLogger(ctx)
 
 	if !l.IsListViewReady() {

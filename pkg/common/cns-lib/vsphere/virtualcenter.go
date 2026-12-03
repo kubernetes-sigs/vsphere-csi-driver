@@ -30,7 +30,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi"
@@ -157,44 +156,114 @@ type VirtualCenter struct {
 	// and restLoginCooldownUntil have.
 	loginCooldownUntil time.Time
 	loginCooldownErr   error
-	// sessionVerifiedAt is when Connect last confirmed with vCenter that the
-	// session is live, in Unix nanoseconds. Zero means it must be confirmed on
-	// the next Connect. Accessed only through sync/atomic rather than guarded by
-	// ClientMutex, because the SOAP round tripper clears it on a
-	// NotAuthenticated fault from whichever goroutine made the call, and that
-	// goroutine may not hold the lock. A plain int64 rather than atomic.Int64
-	// because callers in the storagepool package shallow-copy VirtualCenter.
-	sessionVerifiedAt int64
-	// sessionInvalidations counts invalidateSessionCheck calls. connect()
-	// samples it before verifying, and the verification is recorded only if no
-	// invalidation landed in between: a NotAuthenticated seen on another
-	// goroutine while connect() was running may be about the session connect()
-	// just verified, and recording the verification would hide it for a full
-	// sessionCheckInterval.
-	sessionInvalidations uint64
+	// sessionTrust records which client Connect last confirmed with vCenter,
+	// and when. It is held by pointer, like ClientMutex, so every copy of this
+	// VirtualCenter (see Snapshot) shares it, and a NotAuthenticated fault seen
+	// through any of them withdraws the trust for all. Created on first use by
+	// sessionTrustLocked, under ClientMutex.
+	sessionTrust *sessionTrust
 }
 
-// markSessionVerified records that the session was confirmed live, unless an
-// invalidation has happened since the given sessionInvalidations sample.
-func (vc *VirtualCenter) markSessionVerified(invalidationsBefore uint64) {
-	if atomic.LoadUint64(&vc.sessionInvalidations) != invalidationsBefore {
+// sessionTrust is the state behind Connect's sessionCheckInterval fast path.
+//
+// It has its own mutex rather than relying on ClientMutex, because the SOAP
+// round tripper withdraws the trust on a NotAuthenticated fault from whichever
+// goroutine made the call, and that goroutine may not hold ClientMutex, or may
+// be connect() itself, holding it. mu is never held across a network call or
+// while taking ClientMutex, so taking it never waits on anything slow.
+type sessionTrust struct {
+	mu sync.Mutex
+	// client is the client whose session was confirmed. The trust applies to
+	// that client only: a copy of the VirtualCenter that logged in again on its
+	// own has a different client, and the session the original still holds was
+	// not the one confirmed.
+	client *govmomi.Client
+	// verifiedAt is when the session was confirmed. Zero means the next Connect
+	// must confirm it.
+	verifiedAt time.Time
+	// invalidations counts invalidate calls. connect() samples it before
+	// verifying, and the verification is recorded only if no invalidation
+	// landed in between: a NotAuthenticated seen on another goroutine while
+	// connect() was running may be about the session connect() just verified,
+	// and recording the verification would hide it for a full
+	// sessionCheckInterval.
+	invalidations uint64
+}
+
+// generation returns the invalidation count, to pass to markVerified.
+func (s *sessionTrust) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.invalidations
+}
+
+// markVerified records that client's session was confirmed live, unless an
+// invalidation has happened since generation returned gen. The check and the
+// write happen under one lock, so an invalidation cannot land between them.
+func (s *sessionTrust) markVerified(gen uint64, client *govmomi.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.invalidations != gen {
 		return
 	}
-	atomic.StoreInt64(&vc.sessionVerifiedAt, time.Now().UnixNano())
+	s.client, s.verifiedAt = client, time.Now()
+}
+
+// invalidate makes the next Connect confirm the session with vCenter rather
+// than trusting the last confirmation.
+func (s *sessionTrust) invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidations++
+	s.client, s.verifiedAt = nil, time.Time{}
+}
+
+// trusted reports whether client's session was confirmed live within
+// sessionCheckInterval.
+func (s *sessionTrust) trusted(client *govmomi.Client) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return client != nil && s.client == client && !s.verifiedAt.IsZero() &&
+		time.Since(s.verifiedAt) < sessionCheckInterval
+}
+
+// sessionTrustLocked returns vc's sessionTrust, creating it on first use. The
+// caller must hold ClientMutex, which is what makes the lazy creation safe.
+func (vc *VirtualCenter) sessionTrustLocked() *sessionTrust {
+	if vc.sessionTrust == nil {
+		vc.sessionTrust = &sessionTrust{}
+	}
+	return vc.sessionTrust
 }
 
 // invalidateSessionCheck makes the next Connect confirm the session with
-// vCenter rather than trusting the last confirmation.
+// vCenter rather than trusting the last confirmation. The caller must hold
+// ClientMutex.
 func (vc *VirtualCenter) invalidateSessionCheck() {
-	atomic.AddUint64(&vc.sessionInvalidations, 1)
-	atomic.StoreInt64(&vc.sessionVerifiedAt, 0)
+	vc.sessionTrustLocked().invalidate()
 }
 
-// sessionRecentlyVerified reports whether the session was confirmed live within
-// sessionCheckInterval.
+// sessionRecentlyVerified reports whether vc.Client's session was confirmed
+// live within sessionCheckInterval. The caller must hold ClientMutex.
 func (vc *VirtualCenter) sessionRecentlyVerified() bool {
-	verifiedAt := atomic.LoadInt64(&vc.sessionVerifiedAt)
-	return verifiedAt != 0 && time.Since(time.Unix(0, verifiedAt)) < sessionCheckInterval
+	return vc.sessionTrustLocked().trusted(vc.Client)
+}
+
+// Snapshot returns a copy of vc taken under ClientMutex, for callers that want
+// a VirtualCenter whose client fields a concurrent Disconnect cannot clear
+// from under them. Copying without the lock races every write connect() and
+// Disconnect make to those fields.
+//
+// The copy shares ClientMutex and the session trust with vc, so a
+// NotAuthenticated fault seen through either withdraws the trust for both. It
+// does not share the client fields: a Connect on the copy that has to log in
+// again updates the copy only, and vc then verifies its own session rather
+// than trusting the copy's.
+func (vc *VirtualCenter) Snapshot() VirtualCenter {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	vc.sessionTrustLocked()
+	return *vc
 }
 
 type MetricRoundTripper struct {
@@ -367,8 +436,12 @@ func (vc *VirtualCenter) NewClient(ctx context.Context, useragent string) (*govm
 	rt := vim25.Retry(client.RoundTripper, vim25.TemporaryNetworkError(vc.Config.RoundTripperCount))
 	// The soap client carries the property-collector traffic, the busiest
 	// stream of calls this process makes, so a lost session shows up here first.
+	// The hook is bound to the shared sessionTrust rather than to vc, so it
+	// withdraws the trust for every copy of vc, including the one the hook was
+	// not created from. NewClient is called only from connect(), under
+	// ClientMutex.
 	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt,
-		onNotAuthenticated: vc.invalidateSessionCheck}
+		onNotAuthenticated: vc.sessionTrustLocked().invalidate}
 	return client, restClient, nil
 }
 
@@ -588,16 +661,17 @@ func (vc *VirtualCenter) Connect(ctx context.Context) error {
 		return vc.loginCooldownErr
 	}
 
-	if vc.Client != nil && vc.RestClient != nil && vc.sessionRecentlyVerified() {
+	trust := vc.sessionTrustLocked()
+	if vc.Client != nil && vc.RestClient != nil && trust.trusted(vc.Client) {
 		return nil
 	}
 
-	invalidationsBefore := atomic.LoadUint64(&vc.sessionInvalidations)
+	gen := trust.generation()
 	err := vc.connect(ctx)
 	if err == nil {
 		log.Debug("Successfully connected to vCenter")
 		vc.loginCooldownUntil, vc.loginCooldownErr = time.Time{}, nil
-		vc.markSessionVerified(invalidationsBefore)
+		trust.markVerified(gen, vc.Client)
 		return nil
 	}
 
