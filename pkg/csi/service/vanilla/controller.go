@@ -342,7 +342,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 		if !isvSANFileServicesSupported {
 			allVCentersSupportvSANFileService = false
-			vCentersWithoutvSANFileService = append(vCentersWithoutvSANFileService, vcconfig.Host)
+			vCentersWithoutvSANFileService = append(vCentersWithoutvSANFileService, vcconfig.Host.String())
 		}
 
 		isCnsTransactionSupported, err := c.managers.VcenterManager.IsCnsTransactionSupported(ctx,
