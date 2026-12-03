@@ -39,7 +39,7 @@ func restClientTo(t *testing.T, rawURL string) *rest.Client {
 // vcsimFor starts a vcsim instance, with the CNS and PBM APIs registered so
 // tests can build real, working clients against it, and returns its host and
 // port.
-func vcsimFor(t *testing.T) (string, int) {
+func vcsimFor(t testing.TB) (string, int) {
 	t.Helper()
 	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
 	require.NoError(t, os.WriteFile(confPath, []byte(
@@ -77,7 +77,7 @@ func unreachableAddr(t *testing.T) (string, int) {
 }
 
 // connectedVC returns a VirtualCenter with a live SOAP session against vcsim.
-func connectedVC(t *testing.T, ctx context.Context, host string, port int) *VirtualCenter {
+func connectedVC(t testing.TB, ctx context.Context, host string, port int) *VirtualCenter {
 	t.Helper()
 	vc := &VirtualCenter{
 		Config: &VirtualCenterConfig{

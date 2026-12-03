@@ -231,9 +231,9 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 	reconcileAllMutex.Lock()
 	defer reconcileAllMutex.Unlock()
 
-	// Shallow copy VC to prevent nil pointer dereference exception caused due
-	// to vc.Disconnect func running in parallel.
-	vc := *spCtl.vc
+	// Copy VC, under its ClientMutex, to prevent nil pointer dereference
+	// exception caused due to vc.Disconnect func running in parallel.
+	vc := spCtl.vc.Snapshot()
 	err := vc.Connect(ctx)
 	if err != nil {
 		log.Errorf("failed to connect to vCenter. Err: %+v", err)

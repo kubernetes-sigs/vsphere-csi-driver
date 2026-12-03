@@ -211,6 +211,11 @@ func sessionManagerFor(t *testing.T, ctx context.Context, vcsimURL *url.URL) str
 // vc.Connect and cleanupVCClient, so vc.Client and vc.RestClient stay set to
 // now-invalid clients -- reproduces an expired session against vcsim.
 func TestConnectRecreatesClientsAfterSessionExpiry(t *testing.T) {
+	// The logout below bypasses everything that would withdraw Connect's trust
+	// in the session (vcsim answers the UserSession read of a logged-out
+	// session without the NotAuthenticated fault a real vCenter returns), so
+	// have Connect verify on every call to reach connect()'s expiry branch.
+	withSessionCheckInterval(t, 0)
 	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
 	require.NoError(t, os.WriteFile(confPath, []byte(
 		"[Global]\ncluster-id = \"c\"\n\n"+

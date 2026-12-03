@@ -34,6 +34,7 @@ import (
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/pbm"
@@ -101,6 +102,24 @@ var restLoginCooldown = loginCooldown
 // a constant so tests can shorten it.
 var restLoginTimeout = 60 * time.Second
 
+// sessionCheckInterval is how long a session that Connect has verified with
+// vCenter is trusted before Connect verifies it again.
+//
+// Verifying takes two round trips, a SOAP UserSession read and a rest session
+// read, and it runs under ClientMutex, which every caller of Connect shares.
+// Connect is called before nearly every vCenter operation, so verifying on every
+// call capped the whole process at however many verifications the lock let
+// through: about 27 a second at 10-30ms each, and 3-4 a second when a loaded
+// vCenter took ~140ms to answer the rest read. Every vCenter operation in the
+// process queued behind that, while vCenter itself had capacity to spare.
+//
+// Trusting a verified session for this long does not delay noticing a lost one:
+// a SOAP call that fails with NotAuthenticated withdraws the trust at once (see
+// MetricRoundTripper.onNotAuthenticated), and the next Connect verifies and logs
+// in again. Only a session lost without any SOAP call noticing waits out the
+// interval. A variable rather than a constant so tests can change it.
+var sessionCheckInterval = 30 * time.Second
+
 // VirtualCenter holds details of a virtual center instance.
 type VirtualCenter struct {
 	// Config represents the virtual center configuration.
@@ -117,7 +136,10 @@ type VirtualCenter struct {
 	VsanClient *vsan.Client
 	// VslmClient represents the Vslm client instance.
 	VslmClient *vslm.Client
-	// ClientMutex is used for exclusive connection creation.
+	// ClientMutex is used for exclusive connection creation. Connect holds it
+	// for every call, so nothing that can take a network round trip should run
+	// under it on the common path: a session verified within
+	// sessionCheckInterval is trusted without one.
 	ClientMutex *sync.Mutex
 	// restLoginCooldownUntil is the time before which connect() will not
 	// attempt another rest re-login, set when one was rejected as an
@@ -135,11 +157,122 @@ type VirtualCenter struct {
 	// and restLoginCooldownUntil have.
 	loginCooldownUntil time.Time
 	loginCooldownErr   error
+	// sessionTrust records which client Connect last confirmed with vCenter,
+	// and when. It is held by pointer, like ClientMutex, so every copy of this
+	// VirtualCenter (see Snapshot) shares it, and a NotAuthenticated fault seen
+	// through any of them withdraws the trust for all. Created on first use by
+	// sessionTrustLocked, under ClientMutex.
+	sessionTrust *sessionTrust
+}
+
+// sessionTrust is the state behind Connect's sessionCheckInterval fast path.
+//
+// It has its own mutex rather than relying on ClientMutex, because the SOAP
+// round tripper withdraws the trust on a NotAuthenticated fault from whichever
+// goroutine made the call, and that goroutine may not hold ClientMutex, or may
+// be connect() itself, holding it. mu is never held across a network call or
+// while taking ClientMutex, so taking it never waits on anything slow.
+type sessionTrust struct {
+	mu sync.Mutex
+	// client is the client whose session was confirmed. The trust applies to
+	// that client only: a copy of the VirtualCenter that logged in again on its
+	// own has a different client, and the session the original still holds was
+	// not the one confirmed.
+	client *govmomi.Client
+	// verifiedAt is when the session was confirmed. Zero means the next Connect
+	// must confirm it.
+	verifiedAt time.Time
+	// invalidations counts invalidate calls. connect() samples it before
+	// verifying, and the verification is recorded only if no invalidation
+	// landed in between: a NotAuthenticated seen on another goroutine while
+	// connect() was running may be about the session connect() just verified,
+	// and recording the verification would hide it for a full
+	// sessionCheckInterval.
+	invalidations uint64
+}
+
+// generation returns the invalidation count, to pass to markVerified.
+func (s *sessionTrust) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.invalidations
+}
+
+// markVerified records that client's session was confirmed live, unless an
+// invalidation has happened since generation returned gen. The check and the
+// write happen under one lock, so an invalidation cannot land between them.
+func (s *sessionTrust) markVerified(gen uint64, client *govmomi.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.invalidations != gen {
+		return
+	}
+	s.client, s.verifiedAt = client, time.Now()
+}
+
+// invalidate makes the next Connect confirm the session with vCenter rather
+// than trusting the last confirmation.
+func (s *sessionTrust) invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidations++
+	s.client, s.verifiedAt = nil, time.Time{}
+}
+
+// trusted reports whether client's session was confirmed live within
+// sessionCheckInterval.
+func (s *sessionTrust) trusted(client *govmomi.Client) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return client != nil && s.client == client && !s.verifiedAt.IsZero() &&
+		time.Since(s.verifiedAt) < sessionCheckInterval
+}
+
+// sessionTrustLocked returns vc's sessionTrust, creating it on first use. The
+// caller must hold ClientMutex, which is what makes the lazy creation safe.
+func (vc *VirtualCenter) sessionTrustLocked() *sessionTrust {
+	if vc.sessionTrust == nil {
+		vc.sessionTrust = &sessionTrust{}
+	}
+	return vc.sessionTrust
+}
+
+// invalidateSessionCheck makes the next Connect confirm the session with
+// vCenter rather than trusting the last confirmation. The caller must hold
+// ClientMutex.
+func (vc *VirtualCenter) invalidateSessionCheck() {
+	vc.sessionTrustLocked().invalidate()
+}
+
+// sessionRecentlyVerified reports whether vc.Client's session was confirmed
+// live within sessionCheckInterval. The caller must hold ClientMutex.
+func (vc *VirtualCenter) sessionRecentlyVerified() bool {
+	return vc.sessionTrustLocked().trusted(vc.Client)
+}
+
+// Snapshot returns a copy of vc taken under ClientMutex, for callers that want
+// a VirtualCenter whose client fields a concurrent Disconnect cannot clear
+// from under them. Copying without the lock races every write connect() and
+// Disconnect make to those fields.
+//
+// The copy shares ClientMutex and the session trust with vc, so a
+// NotAuthenticated fault seen through either withdraws the trust for both. It
+// does not share the client fields: a Connect on the copy that has to log in
+// again updates the copy only, and vc then verifies its own session rather
+// than trusting the copy's.
+func (vc *VirtualCenter) Snapshot() VirtualCenter {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	vc.sessionTrustLocked()
+	return *vc
 }
 
 type MetricRoundTripper struct {
 	roundTripper soap.RoundTripper
 	clientName   string
+	// onNotAuthenticated, if set, is called when a request fails with a
+	// NotAuthenticated fault, i.e. the session the client rides on is gone.
+	onNotAuthenticated func()
 }
 
 var (
@@ -305,7 +438,14 @@ func (vc *VirtualCenter) NewClient(ctx context.Context, useragent string) (*govm
 		vc.Config.RoundTripperCount = DefaultRoundTripperCount
 	}
 	rt := vim25.Retry(client.RoundTripper, vim25.TemporaryNetworkError(vc.Config.RoundTripperCount))
-	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt}
+	// The soap client carries the property-collector traffic, the busiest
+	// stream of calls this process makes, so a lost session shows up here first.
+	// The hook is bound to the shared sessionTrust rather than to vc, so it
+	// withdraws the trust for every copy of vc, including the one the hook was
+	// not created from. NewClient is called only from connect(), under
+	// ClientMutex.
+	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt,
+		onNotAuthenticated: vc.sessionTrustLocked().invalidate}
 	return client, restClient, nil
 }
 
@@ -477,6 +617,7 @@ func (vc *VirtualCenter) restLogin(ctx context.Context, client *govmomi.Client, 
 // This helper is used during error handling and retry logic.
 func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 	log := logger.GetLogger(ctx)
+	vc.invalidateSessionCheck()
 	if vc.Client != nil {
 		if err := vc.Client.Logout(ctx); err != nil {
 			log.With("err", err).Warn("Could not logout of VC session")
@@ -505,6 +646,12 @@ func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 //
 // For any other failure, it fails immediately. After each login attempt, the
 // client is cleaned up to avoid resource leaks.
+//
+// A session confirmed live within sessionCheckInterval is trusted without
+// asking vCenter again, so the common call holds ClientMutex only long enough
+// to read a timestamp. Confirming takes two round trips, and Connect runs before
+// nearly every vCenter operation in the process, all of them queued on this one
+// lock; see sessionCheckInterval.
 func (vc *VirtualCenter) Connect(ctx context.Context) error {
 	log := logger.GetLogger(ctx)
 
@@ -518,10 +665,17 @@ func (vc *VirtualCenter) Connect(ctx context.Context) error {
 		return vc.loginCooldownErr
 	}
 
+	trust := vc.sessionTrustLocked()
+	if vc.Client != nil && vc.RestClient != nil && trust.trusted(vc.Client) {
+		return nil
+	}
+
+	gen := trust.generation()
 	err := vc.connect(ctx)
 	if err == nil {
 		log.Debug("Successfully connected to vCenter")
 		vc.loginCooldownUntil, vc.loginCooldownErr = time.Time{}, nil
+		trust.markVerified(gen, vc.Client)
 		return nil
 	}
 
@@ -987,6 +1141,9 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
 
+	// Whatever happens below, the next Connect must not trust a session that
+	// was confirmed before this disconnect.
+	vc.invalidateSessionCheck()
 	if vc.Client == nil {
 		log.Info("Client wasn't connected, ignoring")
 		return nil
@@ -1297,6 +1454,9 @@ func (mrt *MetricRoundTripper) RoundTrip(ctx context.Context, req, resp soap.Has
 	requestTime := time.Now()
 	err := mrt.roundTripper.RoundTrip(ctx, req, resp)
 	if err != nil {
+		if mrt.onNotAuthenticated != nil && fault.Is(err, &types.NotAuthenticated{}) {
+			mrt.onNotAuthenticated()
+		}
 		timeTaken := time.Since(requestTime).Seconds()
 		prometheus.RequestOpsMetric.WithLabelValues(requestName, mrt.clientName, statusFailUnknown).Observe(timeTaken)
 		return err
