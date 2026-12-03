@@ -189,8 +189,11 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // volume.Metadata.EntityMetadata.ClusterID with value from
 // volume.Metadata.ContainerCluster.ClusterId. This is required to make
 // driver code compatible to vSphere 67 release.
+//
+// The vCenter version is read through ClientVersion because the client can be gone by the time a
+// long query returns. In that case the version is unknown and the result is returned unchanged.
 func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
-	if m.virtualCenter.Client.Version == cns.ReleaseVSAN67u3 {
+	if m.virtualCenter.ClientVersion() == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)
 		for volumeIndex, volume := range res.Volumes {
 			for metadataIndex, metadata := range volume.Metadata.EntityMetadata {
