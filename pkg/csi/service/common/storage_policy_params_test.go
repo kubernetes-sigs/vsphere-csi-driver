@@ -43,3 +43,24 @@ func TestGetStoragePolicyIDFromParams(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalVolumeID(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"already lower case", "a1b2c3d4-0000-4000-8000-0123456789ab", "a1b2c3d4-0000-4000-8000-0123456789ab"},
+		{"upper case", "A1B2C3D4-0000-4000-8000-0123456789AB", "a1b2c3d4-0000-4000-8000-0123456789ab"},
+		{"mixed case", "A1b2C3d4-0000-4000-8000-0123456789aB", "a1b2c3d4-0000-4000-8000-0123456789ab"},
+		{"file volume prefix", "FILE:A1B2C3D4-0000-4000-8000-0123456789AB", "file:a1b2c3d4-0000-4000-8000-0123456789ab"},
+		{"empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CanonicalVolumeID(tt.in); got != tt.want {
+				t.Errorf("CanonicalVolumeID(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

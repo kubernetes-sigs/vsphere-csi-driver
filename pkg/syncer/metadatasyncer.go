@@ -3922,7 +3922,8 @@ func csiPVCUpdated(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 					log.Errorf("PVCUpdated: QueryVolume failed for volume %q with err=%+v", volumeHandle, err.Error())
 					return false, err
 				}
-				if queryResult != nil && len(queryResult.Volumes) == 1 && queryResult.Volumes[0].VolumeId.Id == volumeHandle {
+				if queryResult != nil && len(queryResult.Volumes) == 1 &&
+					strings.EqualFold(queryResult.Volumes[0].VolumeId.Id, volumeHandle) {
 					log.Infof("PVCUpdated: volume %q found", volumeHandle)
 					volumeFound = true
 				}
@@ -4202,7 +4203,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 						staticVolumeProvisioningFailure, errMsg)
 				}
 				return
-			} else if queryResult.Volumes[0].VolumeId.Id == oldPv.Spec.CSI.VolumeHandle {
+			} else if strings.EqualFold(queryResult.Volumes[0].VolumeId.Id, oldPv.Spec.CSI.VolumeHandle) {
 				log.Infof("PVUpdated: Verified volume: %q is already marked as container volume in CNS.",
 					oldPv.Spec.CSI.VolumeHandle)
 				// Volume is already present in the CNS, so continue with the
