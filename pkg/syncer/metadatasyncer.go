@@ -167,7 +167,6 @@ const (
 	VMExtensionServiceName               = "vmware-system-vmop-webhook-service"
 	VMSnapshotExtensionServiceName       = "snapshot-vmware-system-vmop-webhook-service"
 	PodVMQuotaExtensionServiceName       = "podvm.cns.vsphere.vmware.com"
-	scParamStoragePolicyID               = "storagePolicyID"
 	StorageQuotaPeriodicSyncInstanceName = "storage-quota-periodic-sync"
 	FileVolumePrefix                     = "file:"
 )
@@ -2194,7 +2193,7 @@ var fetchStorageClassToStoragePolicyMapping = func(ctx context.Context) (map[str
 	}
 	storageClassToStoragePolicy := make(map[string]string)
 	for _, sc := range storageClassList.Items {
-		storageClassToStoragePolicy[sc.Name] = sc.Parameters["storagePolicyID"]
+		storageClassToStoragePolicy[sc.Name] = common.GetStoragePolicyIDFromParams(sc.Parameters)
 	}
 	return storageClassToStoragePolicy, nil
 }
@@ -3923,7 +3922,8 @@ func csiPVCUpdated(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 					log.Errorf("PVCUpdated: QueryVolume failed for volume %q with err=%+v", volumeHandle, err.Error())
 					return false, err
 				}
-				if queryResult != nil && len(queryResult.Volumes) == 1 && queryResult.Volumes[0].VolumeId.Id == volumeHandle {
+				if queryResult != nil && len(queryResult.Volumes) == 1 &&
+					strings.EqualFold(queryResult.Volumes[0].VolumeId.Id, volumeHandle) {
 					log.Infof("PVCUpdated: volume %q found", volumeHandle)
 					volumeFound = true
 				}
@@ -4203,7 +4203,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 						staticVolumeProvisioningFailure, errMsg)
 				}
 				return
-			} else if queryResult.Volumes[0].VolumeId.Id == oldPv.Spec.CSI.VolumeHandle {
+			} else if strings.EqualFold(queryResult.Volumes[0].VolumeId.Id, oldPv.Spec.CSI.VolumeHandle) {
 				log.Infof("PVUpdated: Verified volume: %q is already marked as container volume in CNS.",
 					oldPv.Spec.CSI.VolumeHandle)
 				// Volume is already present in the CNS, so continue with the
@@ -4790,7 +4790,7 @@ func getOrCreateStoragePolicyUsageCR(ctx context.Context, storagePolicyId string
 	// check if StoragePolicyUsage CR with resource type PVC or Snapshot exists.
 	// If not, create one with all parameters specified.
 	for _, sc := range storageClassList.Items {
-		if sc.Parameters[scParamStoragePolicyID] == storagePolicyId {
+		if common.GetStoragePolicyIDFromParams(sc.Parameters) == storagePolicyId {
 			policyUsageList := &storagepolicyv1alpha3.StoragePolicyUsageList{}
 			err := storageQuotaClient.List(ctx, policyUsageList, &client.ListOptions{
 				Namespace: namespace,
@@ -5147,7 +5147,7 @@ func createStoragePolicyUsageCRS(ctx context.Context, metadataSyncer *metadataSy
 	}
 	scPolicyIdToNameMap := make(map[string][]string)
 	for _, sc := range storageClassList.Items {
-		policyID := sc.Parameters[scParamStoragePolicyID]
+		policyID := common.GetStoragePolicyIDFromParams(sc.Parameters)
 		scPolicyIdToNameMap[policyID] = append(scPolicyIdToNameMap[policyID], sc.Name)
 	}
 

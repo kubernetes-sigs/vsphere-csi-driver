@@ -35,10 +35,10 @@ func (f FQDN) String() string {
 	return f.host
 }
 
-// Equal reports whether f refers to the same host as other, a raw
-// (possibly differently-cased) host string.
+// Equal reports whether f refers to the same host as other, a raw host string
+// that may be differently cased or carry a trailing dot.
 func (f FQDN) Equal(other string) bool {
-	return strings.EqualFold(f.host, other)
+	return f.host == NewFQDN(other).host
 }
 
 // IsEmpty reports whether f is the zero value.
