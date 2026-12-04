@@ -19,6 +19,7 @@ package cnsregistervolume
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
@@ -220,14 +221,17 @@ func (r *ReconcileCnsRegisterVolume) pollCreateVolume(ctx context.Context,
 	taskID := instance.Status.CnsTaskID
 	taskMoRef := vim25types.ManagedObjectReference{Type: "Task", Value: taskID}
 
+	outcome, done := r.taskTracker.outcome(taskID)
 	// A CR resuming after a syncer restart holds a task ID but has no
 	// subscription, because the listview is in-process and starts empty. Its
 	// slot is normally accounted for by restoreTaskAccounting before anything
 	// new is admitted; this covers a CR that reaches here first. The task is
-	// monitored whether or not a slot is free, since it is already running.
-	r.taskTracker.tryAcquireSlot(cr)
-
-	outcome, done := r.taskTracker.outcome(taskID)
+	// monitored whether or not a slot is free, since it may be running. A
+	// Succeeded or Failed outcome needs no slot: its capacity was returned when
+	// it was published, and consuming it must not take that capacity back.
+	if !done || !outcome.terminal() {
+		r.taskTracker.accountRunningTask(cr)
+	}
 	if !done {
 		if r.taskTracker.isRetiring(taskID) {
 			// The previous subscription's result was consumed but its removal
@@ -314,8 +318,8 @@ func (r *ReconcileCnsRegisterVolume) resolveTaskDirectly(ctx context.Context,
 		// also protects deletion in the interval before a replacement task
 		// would otherwise be submitted.
 		filter := cnstypes.CnsQueryFilter{}
-		if instance.Spec.VolumeID != "" {
-			filter.VolumeIds = []cnstypes.CnsVolumeId{{Id: instance.Spec.VolumeID}}
+		if cnsVolumeID(instance) != "" {
+			filter.VolumeIds = []cnstypes.CnsVolumeId{{Id: cnsVolumeID(instance)}}
 		} else {
 			filter.Names = []string{createSpec.Name}
 		}
@@ -343,7 +347,7 @@ func (r *ReconcileCnsRegisterVolume) resolveTaskDirectly(ctx context.Context,
 		volumeID := ""
 		if len(result.Volumes) == 1 {
 			volumeID = result.Volumes[0].VolumeId.Id
-			if volumeID == "" || (instance.Spec.VolumeID != "" && instance.Spec.VolumeID != volumeID) {
+			if volumeID == "" || (cnsVolumeID(instance) != "" && !strings.EqualFold(cnsVolumeID(instance), volumeID)) {
 				return nil, &reconcile.Result{RequeueAfter: timeout}, nil
 			}
 		}
@@ -448,8 +452,8 @@ func (r *ReconcileCnsRegisterVolume) resolveInFlightTaskForDelete(ctx context.Co
 			}
 			// Monitoring/deletion must not depend on a StorageClass that may
 			// have disappeared since submission. Only the stable name is needed.
-			name := staticPvNamePrefix + instance.Spec.VolumeID
-			if instance.Spec.VolumeID == "" {
+			name := staticPvNamePrefix + normalizedVolumeID(instance)
+			if normalizedVolumeID(instance) == "" {
 				name = staticPvNamePrefix + string(instance.UID)
 			}
 			spec := &cnstypes.CnsVolumeCreateSpec{Name: name}

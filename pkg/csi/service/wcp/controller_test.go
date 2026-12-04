@@ -3195,6 +3195,119 @@ func TestControllerModifyVolume(t *testing.T) {
 		}
 	})
 
+	// The superseded-target subtests below use two VACs: "requested-vac" maps
+	// to the policy in makeReq, "newer-vac" to the policy the PVC moved to.
+	for name, policyID := range map[string]string{
+		"requested-vac": "new-policy-id",
+		"newer-vac":     "newer-policy-id",
+	} {
+		vac := &storagev1.VolumeAttributesClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			DriverName: "csi.vsphere.vmware.com",
+			Parameters: map[string]string{common.AttributeStoragePolicyID: policyID},
+		}
+		if _, err := ct.controller.k8sClient.StorageV1().VolumeAttributesClasses().Create(ctx, vac,
+			metav1.CreateOptions{}); err != nil {
+			t.Fatalf("failed to create VAC %q: %v", name, err)
+		}
+		defer func(name string) {
+			_ = ct.controller.k8sClient.StorageV1().VolumeAttributesClasses().Delete(ctx, name,
+				metav1.DeleteOptions{})
+		}(name)
+	}
+	// setPVCModifyState registers the PVC the fake orchestrator maps the test
+	// volume to, with the given spec VAC and InProgress target VAC.
+	fakeCO := commonco.ContainerOrchestratorUtility.(*unittestcommon.FakeK8SOrchestrator)
+	setPVCModifyState := func(t *testing.T, specVAC, targetVAC string) {
+		fakeCO.SetPVCs([]*v1.PersistentVolumeClaim{{
+			ObjectMeta: metav1.ObjectMeta{Name: "mock-pvc", Namespace: "mock-namespace"},
+			Spec:       v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &specVAC},
+			Status: v1.PersistentVolumeClaimStatus{ModifyVolumeStatus: &v1.ModifyVolumeStatus{
+				TargetVolumeAttributesClassName: targetVAC,
+				Status:                          v1.PersistentVolumeClaimModifyVolumeInProgress,
+			}},
+		}})
+		t.Cleanup(func() { fakeCO.SetPVCs(nil) })
+	}
+
+	t.Run("SupersededTargetReturnsFailedPrecondition", func(t *testing.T) {
+		// csi-resizer retries the previous target while the PVC now requests
+		// newer-vac, which the Syncer already recorded as Complete.
+		setPVCModifyState(t, "newer-vac", "requested-vac")
+		fakeVIS := newFakeVIS()
+		fakeVIS.setMigrationConditions([]metav1.Condition{{
+			Type:   cnsvolumeinfov1alpha1.MigrationConditionComplete,
+			Status: metav1.ConditionTrue,
+		}}, "newer-policy-id")
+		volumeInfoService = fakeVIS
+		timeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err := ct.controller.ControllerModifyVolume(timeoutCtx, makeReq())
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("expected codes.FailedPrecondition for superseded target, got %v", err)
+		}
+	})
+
+	t.Run("SupersededTargetDetectedWhilePolling", func(t *testing.T) {
+		// The Syncer switches to the newer policy while the request is polling.
+		setPVCModifyState(t, "newer-vac", "requested-vac")
+		fakeVIS := newFakeVIS()
+		fakeVIS.setMigrationConditions([]metav1.Condition{{
+			Type:   cnsvolumeinfov1alpha1.MigrationConditionInProgress,
+			Status: metav1.ConditionTrue,
+		}}, "new-policy-id")
+		volumeInfoService = fakeVIS
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			fakeVIS.setMigrationConditions([]metav1.Condition{{
+				Type:   cnsvolumeinfov1alpha1.MigrationConditionInProgress,
+				Status: metav1.ConditionTrue,
+			}}, "newer-policy-id")
+		}()
+		timeoutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err := ct.controller.ControllerModifyVolume(timeoutCtx, makeReq())
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("expected codes.FailedPrecondition for superseded target, got %v", err)
+		}
+	})
+
+	t.Run("RequestMatchingSpecVACKeepsWaiting", func(t *testing.T) {
+		// The request matches the PVC spec VAC; only the cached status target
+		// and CNSVolumeInfo lag behind. The request must keep waiting.
+		setPVCModifyState(t, "requested-vac", "newer-vac")
+		fakeVIS := newFakeVIS()
+		fakeVIS.setMigrationConditions([]metav1.Condition{{
+			Type:   cnsvolumeinfov1alpha1.MigrationConditionComplete,
+			Status: metav1.ConditionTrue,
+		}}, "newer-policy-id")
+		volumeInfoService = fakeVIS
+		timeoutCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		_, err := ct.controller.ControllerModifyVolume(timeoutCtx, makeReq())
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("expected codes.DeadlineExceeded when request matches spec VAC, got %v", err)
+		}
+	})
+
+	t.Run("RollbackToEmptyVACKeepsWaiting", func(t *testing.T) {
+		// csi-resizer keeps the previous target on rollback to an empty VAC
+		// whatever the error, so the request is not treated as superseded.
+		setPVCModifyState(t, "", "requested-vac")
+		fakeVIS := newFakeVIS()
+		fakeVIS.setMigrationConditions([]metav1.Condition{{
+			Type:   cnsvolumeinfov1alpha1.MigrationConditionComplete,
+			Status: metav1.ConditionTrue,
+		}}, "newer-policy-id")
+		volumeInfoService = fakeVIS
+		timeoutCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		_, err := ct.controller.ControllerModifyVolume(timeoutCtx, makeReq())
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("expected codes.DeadlineExceeded on rollback to empty VAC, got %v", err)
+		}
+	})
+
 	t.Run("InfeasibleReturnsInvalidArgument", func(t *testing.T) {
 		fakeVIS := newFakeVIS()
 		fakeVIS.setMigrationConditions([]metav1.Condition{{

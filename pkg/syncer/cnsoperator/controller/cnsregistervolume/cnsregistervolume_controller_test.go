@@ -5902,3 +5902,39 @@ func TestClearStaleDeleteOperationRecord(t *testing.T) {
 		assert.Equal(t, 1, deleteCalls)
 	})
 }
+
+// TestConstructCreateSpecForInstanceKeepsUserVolumeIDSpelling verifies that the
+// ID sent to CNS is the one the user wrote. A CNS that predates
+// case-insensitive volume IDs matches them exactly and echoes the stored case.
+func TestConstructCreateSpecForInstanceKeepsUserVolumeIDSpelling(t *testing.T) {
+	const volumeID = "A1B2C3D4-0000-4000-8000-0123456789AB"
+	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "register-vol", Namespace: "test-ns"},
+		Spec: cnsregistervolumev1alpha1.CnsRegisterVolumeSpec{
+			PvcName:    "pvc-1",
+			VolumeID:   volumeID,
+			AccessMode: corev1.ReadWriteOnce,
+		},
+	}
+	cfg := &config.Config{
+		VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{
+			commontypes.NewFQDN("test-host"): {User: "test-user"},
+		},
+	}
+	cfg.Global.ClusterID = "test-cluster"
+	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
+		configInfo: config.NewConfigurationInfo(cfg),
+	}
+	origCapability := isVSphereDPLPModernAppEnabled
+	t.Cleanup(func() { isVSphereDPLPModernAppEnabled = origCapability })
+	isVSphereDPLPModernAppEnabled = false
+
+	spec, err := constructCreateSpecForInstance(context.TODO(), r, instance, commontypes.NewFQDN("test-host"), false)
+	assert.NoError(t, err)
+	backing, ok := spec.BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
+	assert.True(t, ok)
+	assert.Equal(t, volumeID, backing.BackingDiskId, "CNS must be sent the ID as the user wrote it")
+	// The PV name is local and must be valid, i.e. lowercase.
+	assert.Equal(t, staticPvNamePrefix+"a1b2c3d4-0000-4000-8000-0123456789ab", spec.Name)
+}

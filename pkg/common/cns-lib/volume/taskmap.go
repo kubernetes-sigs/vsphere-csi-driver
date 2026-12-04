@@ -19,6 +19,9 @@ type InMemoryMapIf interface {
 	GetAll() []TaskDetails
 	// Count returns the count of all items present in the map
 	Count() int
+	// MarkForRemoval sets MarkedForRemoval on an existing task in one step,
+	// and reports whether the task was present.
+	MarkForRemoval(types.ManagedObjectReference) bool
 }
 
 // TaskMap binds together the task details map and a mutex to guard it
@@ -78,4 +81,18 @@ func (t *TaskMap) Count() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return len(t.m)
+}
+
+// MarkForRemoval sets MarkedForRemoval on an existing task under one write
+// lock, so a concurrent Delete or Upsert cannot be overwritten by a stale copy.
+func (t *TaskMap) MarkForRemoval(task types.ManagedObjectReference) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	taskDetails, ok := t.m[task]
+	if !ok {
+		return false
+	}
+	taskDetails.MarkedForRemoval = true
+	t.m[task] = taskDetails
+	return true
 }

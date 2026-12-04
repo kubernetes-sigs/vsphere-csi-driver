@@ -74,12 +74,22 @@ import (
 const (
 	workerThreadsEnvVar     = "WORKER_THREADS_REGISTER_VOLUME"
 	defaultMaxWorkerThreads = 40
-	// maxInFlightCnsTasksEnvVar caps concurrent CNS CreateVolume tasks. Before
-	// the task wait was moved off the reconciler worker, the worker pool itself
-	// capped this at defaultMaxWorkerThreads; this replaces that ceiling
-	// explicitly so vCenter sees no more concurrency than it does today.
+	// maxInFlightCnsTasksEnvVar caps concurrent CNS CreateVolume tasks from
+	// this controller.
+	//
+	// CNS executes at most 128 tasks at a time per vCenter, shared by every
+	// client: the provisioner, the attacher, this syncer and other
+	// Supervisors. It queues up to 4000 queued or running tasks (10 per disk
+	// path) and rejects the excess with a CnsFault, which the submit path
+	// retries. A cap above 128 therefore adds no throughput; the extra tasks
+	// only wait inside CNS, in front of every other client's work, instead of
+	// here where they cost nothing. 100 stays below CNS's execution capacity
+	// and matches the per-process concurrency external-provisioner already
+	// uses. It started at 40, matching the reconcile worker pool that used to
+	// bound it implicitly, and at 40 it became the bottleneck of a 1000-volume
+	// burst while vCenter idled.
 	maxInFlightCnsTasksEnvVar  = "MAX_INFLIGHT_CNS_TASKS_REGISTER_VOLUME"
-	defaultMaxInFlightCnsTasks = 40
+	defaultMaxInFlightCnsTasks = 100
 	staticPvNamePrefix         = "static-pv-"
 	// Labels added to PVs created by CnsRegisterVolume for identification and direct lookup
 	labelCnsRegisterVolumeCreatedBy      = "cns.vmware.com/created-by"
@@ -402,8 +412,8 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		if err := r.taskTracker.ensureInit(ctx, r.volumeManager, vc); err != nil {
 			return reconcile.Result{RequeueAfter: timeout}, nil
 		}
-		name := staticPvNamePrefix + instance.Spec.VolumeID
-		if instance.Spec.VolumeID == "" {
+		name := staticPvNamePrefix + normalizedVolumeID(instance)
+		if normalizedVolumeID(instance) == "" {
 			name = staticPvNamePrefix + string(instance.UID)
 		}
 		_, retry, err := r.pollCreateVolume(ctx, instance, vc, &cnstypes.CnsVolumeCreateSpec{Name: name}, timeout)
@@ -527,10 +537,10 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	// the PV exists to carry the stamp.
 	if isRestore && restoreStamped {
 		log.Infof("CnsRegisterVolume %s/%s already stamped volume %q; skipping the restore precheck",
-			instance.Namespace, instance.Name, instance.Spec.VolumeID)
+			instance.Namespace, instance.Name, normalizedVolumeID(instance))
 	}
 	if isRestore && !restoreStamped && instance.Status.CnsTaskID == "" && instance.Status.CnsVolumeID == "" {
-		err = r.volumeInfoService.PrecheckRestore(ctx, instance.Spec.VolumeID, instance.Namespace,
+		err = r.volumeInfoService.PrecheckRestore(ctx, normalizedVolumeID(instance), instance.Namespace,
 			string(instance.UID))
 		if err != nil {
 			log.Errorf("Restore precheck failed for CnsRegisterVolume %s/%s, will retry: %v",
@@ -593,8 +603,9 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	setInstanceConditions(ctx, r, instance, trueCondition(cnsregistervolumev1alpha1.ConditionSpecValidated,
 		cnsregistervolumev1alpha1.ReasonValidated, "CnsRegisterVolume spec is valid"))
 
-	log.Infof("Creating CNS volume: %+v for CnsRegisterVolume request with name: %q on namespace: %q",
-		instance, instance.Name, instance.Namespace)
+	log.Infof("Creating CNS volume for CnsRegisterVolume request with name: %q on namespace: %q",
+		instance.Name, instance.Namespace)
+	log.Debugf("CnsRegisterVolume instance: %+v", instance)
 	// Submit the CNS task and return, or pick up the result of a task submitted
 	// by an earlier pass. Either way this does not block on CNS, so the worker
 	// is free to start another CnsRegisterVolume while this one's task runs.
@@ -1642,7 +1653,7 @@ func validateCnsRegisterVolumeSpec(ctx context.Context, instance *cnsregistervol
 	// restore path: CNS locates the VMDK by URL and stamps the provided FCD UUID onto it.
 	// This combination is only permitted when the VSphereDPLPModernApp WCP capability
 	// is active on the Supervisor; on older Supervisors the original rejection is preserved.
-	if instance.Spec.VolumeID != "" && instance.Spec.DiskURLPath != "" {
+	if normalizedVolumeID(instance) != "" && instance.Spec.DiskURLPath != "" {
 		if !isVSphereDPLPModernAppEnabled {
 			return errors.New("VolumeID and DiskURLPath cannot be specified together")
 		}
@@ -1663,16 +1674,16 @@ func validateCnsRegisterVolumeSpec(ctx context.Context, instance *cnsregistervol
 			msg = fmt.Sprintf("DiskURLPath cannot be used with accessMode: %q", instance.Spec.AccessMode)
 		}
 	}
-	if instance.Spec.VolumeID != "" {
+	if normalizedVolumeID(instance) != "" {
 		// Accessmode is required if volumeID is specified by the user.
 		if instance.Spec.AccessMode == "" {
 			msg = "AccessMode cannot be empty when volumeID is specified"
 		} else {
-			pvName, found := commonco.ContainerOrchestratorUtility.GetPVNameFromCSIVolumeID(instance.Spec.VolumeID)
+			pvName, found := commonco.ContainerOrchestratorUtility.GetPVNameFromCSIVolumeID(normalizedVolumeID(instance))
 			if found {
-				if pvName != staticPvNamePrefix+instance.Spec.VolumeID {
+				if pvName != staticPvNamePrefix+normalizedVolumeID(instance) {
 					msg = fmt.Sprintf("PV: %q with the volume ID: %q "+
-						"is already present. Can not create multiple PV with same volume Id.", pvName, instance.Spec.VolumeID)
+						"is already present. Can not create multiple PV with same volume Id.", pvName, normalizedVolumeID(instance))
 				}
 			}
 		}
@@ -2457,7 +2468,7 @@ func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 	var pv *v1.PersistentVolume
 	var err error
 
-	if instance.Spec.VolumeID != "" {
+	if normalizedVolumeID(instance) != "" {
 		pv, err = r.findPVByVolumeID(ctx, instance)
 	} else if instance.Spec.DiskURLPath != "" {
 		pv, err = r.findPVByDiskURLPath(ctx, instance)
@@ -2492,7 +2503,8 @@ func (r *ReconcileCnsRegisterVolume) reconcileDelete(ctx context.Context,
 
 	// Step 4: Cleanup CNS volume registration
 	// Extract volumeID from instance spec or PV spec
-	volumeID := instance.Spec.VolumeID
+	// This ID goes to CNS for the cleanup, so keep the spelling the user supplied.
+	volumeID := cnsVolumeID(instance)
 	if volumeID == "" && pv.Spec.CSI != nil {
 		volumeID = pv.Spec.CSI.VolumeHandle
 	}
@@ -2561,7 +2573,7 @@ func (r *ReconcileCnsRegisterVolume) findPVByVolumeID(
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume,
 ) (*v1.PersistentVolume, error) {
 	log := logger.GetLogger(ctx)
-	pvName := staticPvNamePrefix + instance.Spec.VolumeID
+	pvName := staticPvNamePrefix + normalizedVolumeID(instance)
 
 	pv, err := k8s.GetPersistentVolume(ctx, r.k8sclient, pvName)
 	if err != nil {

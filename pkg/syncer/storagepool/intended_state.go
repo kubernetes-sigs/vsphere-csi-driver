@@ -110,9 +110,9 @@ func newIntendedState(ctx context.Context, clusterID string, ds *cnsvsphere.Data
 	scWatchCntlr *StorageClassWatch) (*intendedState, error) {
 	log := logger.GetLogger(ctx)
 
-	// Shallow copy VC to prevent nil pointer dereference exception caused due
-	// to vc.Disconnect func running in parallel.
-	vc := *scWatchCntlr.vc
+	// Copy VC, under its ClientMutex, to prevent nil pointer dereference
+	// exception caused due to vc.Disconnect func running in parallel.
+	vc := scWatchCntlr.vc.Snapshot()
 	err := vc.Connect(ctx)
 	if err != nil {
 		log.Errorf("failed to connect to vCenter. Err: %+v", err)

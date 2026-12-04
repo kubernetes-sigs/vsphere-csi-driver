@@ -110,21 +110,32 @@ var createVolumeParameters = map[string]struct{}{
 // ValidateCreateVolumeParameters checks the StorageClass parameters of a request that selected
 // this backend by setting "server", before anything is created. Because a stray "server" key on
 // an otherwise ordinary StorageClass is enough to route here, it fails loudly instead of
-// provisioning anything: every key must be one this backend understands, and the server must be
-// a well-formed IP address or DNS name.
+// provisioning anything: every key must be one this backend understands, the server must be
+// a well-formed IP address or DNS name, and share must name the export. An omitted share is
+// not "/", which is what an empty baseDir mounts: that would create the volume on the server
+// root, or fail later with a generic read-only filesystem error.
 func ValidateCreateVolumeParameters(params map[string]string) error {
-	var server string
+	var server, share string
 	for k, v := range params {
 		key := strings.ToLower(k)
 		if _, ok := createVolumeParameters[key]; !ok {
 			return fmt.Errorf("parameter %q is not supported for guest NFS volumes, which a %q parameter selects; "+
 				"supported parameters are: %s", k, paramServer, strings.Join(sortedKeys(createVolumeParameters), ", "))
 		}
-		if key == paramServer {
+		switch key {
+		case paramServer:
 			server = v
+		case paramShare:
+			share = v
 		}
 	}
-	return validateServer(server)
+	if err := validateServer(server); err != nil {
+		return err
+	}
+	if share == "" {
+		return fmt.Errorf("%s is a required parameter", paramShare)
+	}
+	return nil
 }
 
 // validateServer accepts an IPv4/IPv6 address or a DNS name, and nothing that could be read
