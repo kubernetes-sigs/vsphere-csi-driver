@@ -903,10 +903,21 @@ func TestExpandVolumeFailureNamesTheVolume(t *testing.T) {
 	}
 }
 
+// setVCenterVersion makes the connected vCenter report the given version for the rest of the test, so a
+// test does not depend on whether getControllerTest connected to the 7.0.3 simulator or to a vCenter
+// given by the environment. The reported version is restored when the test ends.
+func setVCenterVersion(t *testing.T, vc *cnsvsphere.VirtualCenter, version string) {
+	t.Helper()
+	about := &vc.Client.ServiceContent.About
+	saved := about.Version
+	about.Version = version
+	t.Cleanup(func() { about.Version = saved })
+}
+
 // TestExpandFileVolumeRequiresVCenter90 verifies that expanding a legacy vSAN file share volume is
-// rejected with FailedPrecondition on a vCenter older than 9.0 (the simulator reports 7.0.3), even
-// when the LegacyVsanFileShareExpansion FSS is on, because CNS extend of a file share is confirmed
-// to work only from 9.0.
+// rejected with FailedPrecondition on a vCenter older than 9.0, even when the LegacyVsanFileShareExpansion
+// FSS is on, because CNS extend of a file share is confirmed to work only from 9.0. From 9.0 the request
+// gets past the gate. The volume does not exist, so it then fails inside CNS, not on the version.
 func TestExpandFileVolumeRequiresVCenter90(t *testing.T) {
 	ct := getControllerTest(t)
 	if err := commonco.ContainerOrchestratorUtility.EnableFSS(ctx, common.LegacyVsanFileShareExpansion); err != nil {
@@ -916,35 +927,55 @@ func TestExpandFileVolumeRequiresVCenter90(t *testing.T) {
 		_ = commonco.ContainerOrchestratorUtility.DisableFSS(ctx, common.LegacyVsanFileShareExpansion)
 	}()
 
-	volID := "file:" + uuid.New().String()
-	reqExpand := &csi.ControllerExpandVolumeRequest{
-		VolumeId: volID,
-		CapacityRange: &csi.CapacityRange{
-			RequiredBytes: 2 * common.GbInBytes,
-		},
-		VolumeCapability: &csi.VolumeCapability{
-			AccessMode: &csi.VolumeCapability_AccessMode{
-				Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+	expandFileVolume := func() error {
+		_, err := ct.controller.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId: "file:" + uuid.New().String(),
+			CapacityRange: &csi.CapacityRange{
+				RequiredBytes: 2 * common.GbInBytes,
 			},
-			AccessType: &csi.VolumeCapability_Mount{
-				Mount: &csi.VolumeCapability_MountVolume{FsType: "nfs4"},
+			VolumeCapability: &csi.VolumeCapability{
+				AccessMode: &csi.VolumeCapability_AccessMode{
+					Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+				},
+				AccessType: &csi.VolumeCapability_Mount{
+					Mount: &csi.VolumeCapability_MountVolume{FsType: "nfs4"},
+				},
 			},
-		},
+		})
+		return err
 	}
 
-	_, err := ct.controller.ControllerExpandVolume(ctx, reqExpand)
-	if err == nil {
-		t.Fatal("expected expanding a file volume on vCenter older than 9.0 to fail")
+	for _, version := range []string{"7.0.3", "8.0.3"} {
+		t.Run("vCenter "+version+" is rejected", func(t *testing.T) {
+			setVCenterVersion(t, ct.vcenter, version)
+			err := expandFileVolume()
+			if err == nil {
+				t.Fatal("expected expanding a file volume on vCenter older than 9.0 to fail")
+			}
+			st, ok := status.FromError(err)
+			if !ok {
+				t.Fatalf("expected a grpc status error, got %v", err)
+			}
+			if st.Code() != codes.FailedPrecondition {
+				t.Fatalf("expected code %v, got %v (%v)", codes.FailedPrecondition, st.Code(), st.Message())
+			}
+			if !strings.Contains(st.Message(), "requires vCenter 9.0 or later") {
+				t.Errorf("expected the error to name the vCenter 9.0 requirement, got: %v", st.Message())
+			}
+		})
 	}
-	st, ok := status.FromError(err)
-	if !ok {
-		t.Fatalf("expected a grpc status error, got %v", err)
-	}
-	if st.Code() != codes.FailedPrecondition {
-		t.Fatalf("expected code %v, got %v (%v)", codes.FailedPrecondition, st.Code(), st.Message())
-	}
-	if !strings.Contains(st.Message(), "requires vCenter 9.0 or later") {
-		t.Errorf("expected the error to name the vCenter 9.0 requirement, got: %v", st.Message())
+	for _, version := range []string{"9.0.0.0", "9.1.0"} {
+		t.Run("vCenter "+version+" passes the version gate", func(t *testing.T) {
+			setVCenterVersion(t, ct.vcenter, version)
+			err := expandFileVolume()
+			if err == nil {
+				t.Fatal("expected expanding a volume that does not exist to fail")
+			}
+			if st, _ := status.FromError(err); st.Code() == codes.FailedPrecondition ||
+				strings.Contains(err.Error(), "requires vCenter 9.0 or later") {
+				t.Fatalf("expected the request to get past the version gate, got: %v", err)
+			}
+		})
 	}
 }
 

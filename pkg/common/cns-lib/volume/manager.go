@@ -246,6 +246,18 @@ type ExpandVolumeExtraParams struct {
 	StoragePolicyID                      string
 	Namespace                            string
 	IsPodVMOnStretchSupervisorFSSEnabled bool
+	// AlreadyAtRequestedSize is set when the caller found that CNS already holds the volume at, or above,
+	// the requested size, so no CNS ExtendVolume must be issued. ExpandVolume then only reconciles an
+	// ExtendVolume task left pending in the operation store (for example after a controller restart), so
+	// the stored operation reaches a final state.
+	AlreadyAtRequestedSize bool
+}
+
+// isAlreadyAtRequestedSize returns whether the ExpandVolume extra params ask only to reconcile a volume
+// that is already at the requested size.
+func isAlreadyAtRequestedSize(extraParams interface{}) bool {
+	params, ok := extraParams.(*ExpandVolumeExtraParams)
+	return ok && params != nil && params.AlreadyAtRequestedSize
 }
 
 var (
@@ -1956,6 +1968,12 @@ func (m *defaultManager) ExpandVolume(ctx context.Context, volumeID string, size
 		if m.idempotencyHandlingEnabled {
 			return m.expandVolumeWithImprovedIdempotency(ctx, volumeID, size, extraParams, false)
 		}
+		if isAlreadyAtRequestedSize(extraParams) {
+			// Nothing is persisted without the operation store, so there is nothing to reconcile, and
+			// CNS would reject an extend to a size the volume already has.
+			log.Infof("Volume %q is already at least %d Mb. Skipping ExtendVolume.", volumeID, size)
+			return "", nil
+		}
 		return m.expandVolume(ctx, volumeID, size)
 
 	}
@@ -2054,6 +2072,9 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 		// quotaInfo consists of values required to populate QuotaDetails in CnsVolumeOperationRequest CR.
 		quotaInfo                            *cnsvolumeoperationrequest.QuotaDetails
 		isPodVMOnStretchSupervisorFSSEnabled bool
+		// alreadyAtRequestedSize means CNS already holds the volume at the requested size, so only a
+		// pending task from an earlier attempt is reconciled and no ExtendVolume is issued.
+		alreadyAtRequestedSize = isAlreadyAtRequestedSize(extraParams)
 	)
 
 	if extraParams != nil {
@@ -2144,6 +2165,24 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 			}
 		}
 	}()
+
+	if task == nil && alreadyAtRequestedSize {
+		// CNS already holds the volume at the requested size, and there is no pending task to wait on.
+		// CNS rejects an extend to a size the volume already has, so no ExtendVolume is issued. A record
+		// left InProgress without a task (the controller stopped before the task was created) is
+		// completed so it is not left behind. Any other record is left as it is.
+		if volumeOperationDetails != nil && volumeOperationDetails.OperationDetails != nil &&
+			volumeOperationDetails.OperationDetails.TaskStatus == taskInvocationStatusInProgress {
+			log.Infof("Volume with ID %s is already at least %d Mb. Marking the stale ExpandVolume "+
+				"operation %s as successful.", volumeID, size, instanceName)
+			volumeOperationDetails.OperationDetails.TaskStatus = taskInvocationStatusSuccess
+		} else {
+			// Nothing to update. Skip the persist in the deferred function.
+			volumeOperationDetails = nil
+		}
+		finalErr = nil
+		return "", nil
+	}
 
 	if task == nil {
 		// The task object is nil in two cases:

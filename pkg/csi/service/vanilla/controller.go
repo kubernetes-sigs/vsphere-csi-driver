@@ -2058,7 +2058,8 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			}
 		}
 
-		faultType, err = common.ExpandVolumeUtil(ctx, vCenterManager,
+		var expandedSizeMB int64
+		faultType, expandedSizeMB, err = common.ExpandVolumeUtilWithCapacity(ctx, vCenterManager,
 			vCenterHost, volumeManager, volumeID, volSizeMB, nil)
 		if err != nil {
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
@@ -2075,9 +2076,9 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 		// mount, so it would fail on NFS.
 		nodeExpansionRequired := isNodeExpansionRequired(isFileVolume, req.GetVolumeCapability())
 		log.Debugf("ControllerExpandVolumeInternal: returns %v as capacity and %v as NodeExpansionRequired",
-			int64(units.FileSize(volSizeMB*common.MbInBytes)), nodeExpansionRequired)
+			int64(units.FileSize(expandedSizeMB*common.MbInBytes)), nodeExpansionRequired)
 		resp := &csi.ControllerExpandVolumeResponse{
-			CapacityBytes:         int64(units.FileSize(volSizeMB * common.MbInBytes)),
+			CapacityBytes:         int64(units.FileSize(expandedSizeMB * common.MbInBytes)),
 			NodeExpansionRequired: nodeExpansionRequired,
 		}
 		return resp, "", nil
