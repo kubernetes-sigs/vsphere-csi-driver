@@ -581,6 +581,20 @@ func SyncVolumeCBTState(
 	}
 }
 
+// IsGuestNFSVolumeHandle returns true if the supplied CSI volume or snapshot handle was minted for a
+// guest-local NFS volume (see GuestNFSVolumeIDPrefix). Such volumes have no Supervisor
+// counterpart, so the pvCSI syncer must not push CnsVolumeMetadata or touch Supervisor objects
+// for them.
+func IsGuestNFSVolumeHandle(handle string) bool {
+	return strings.HasPrefix(handle, GuestNFSVolumeIDPrefix)
+}
+
+// IsGuestNFSPersistentVolume returns true if pv is a guest-local NFS volume provisioned by pvCSI.
+func IsGuestNFSPersistentVolume(pv *corev1.PersistentVolume) bool {
+	return pv != nil && pv.Spec.CSI != nil && pv.Spec.CSI.Driver == VSphereCSIDriverName &&
+		IsGuestNFSVolumeHandle(pv.Spec.CSI.VolumeHandle)
+}
+
 // IsFVSVolumeHandle returns true if the supplied CSI volume handle was minted by
 // the vSAN FileVolumeService (FVS) workflow on the supervisor. FVS volume IDs are
 // formatted as "fv:<instance-namespace>:<filevolume-name>" (see FVSVolumeIDPrefix).
@@ -708,4 +722,32 @@ var changeIDPattern = regexp.MustCompile(`^[0-9a-f]{2}(?: [0-9a-f]{2}){7}-[0-9a-
 // change-id in the form <change-epic-uuid>/<epoch-number> expected at the CSI API boundary.
 func IsValidChangeId(changeID string) bool {
 	return changeIDPattern.MatchString(changeID)
+}
+
+// GetStoragePolicyIDFromParams returns the storage policy ID from StorageClass or
+// VolumeAttributesClass parameters. vSphere CSI treats parameter keys as case
+// insensitive, so "storagePolicyID" and "storagepolicyid" name the same parameter.
+// An exact-case key wins if several spellings are present.
+// CanonicalVolumeID returns the canonical spelling of a CNS volume ID. CNS
+// treats volume IDs (UUID text, optionally prefixed with "file:") as case
+// insensitive and always returns them in lower case, so an ID taken from a PV
+// volumeHandle must be canonicalized before it is compared with, or used as a
+// map key against, an ID that CNS returned.
+func CanonicalVolumeID(id string) string {
+	return strings.ToLower(id)
+}
+
+func GetStoragePolicyIDFromParams(params map[string]string) string {
+	if v, ok := params[AttributeStoragePolicyID]; ok {
+		return v
+	}
+	if v, ok := params["storagePolicyID"]; ok {
+		return v
+	}
+	for key, value := range params {
+		if strings.ToLower(key) == AttributeStoragePolicyID {
+			return value
+		}
+	}
+	return ""
 }

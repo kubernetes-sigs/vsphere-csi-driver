@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,12 @@ type mockVolumeManager struct {
 	unregisterVolume func(ctx context.Context, volumeID string,
 		unregisterDisk bool) (string, error)
 	unprotectVolumeFromVMDeletionFunc func(ctx context.Context, volumeID string) error
+	// queryVolumeAsyncFunc, when set, replaces the default QueryVolumeAsync result. Tests that need a
+	// specific volume from common.QueryVolumeByID should set it rather than gomonkey-patch
+	// QueryVolumeByID: that wrapper is inlined into its callers unless tests run with -gcflags=all=-l,
+	// in which case the patch is silently bypassed.
+	queryVolumeAsyncFunc func(ctx context.Context, queryFilter cnstypes.CnsQueryFilter,
+		querySelection *cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error)
 }
 
 func (m *mockVolumeManager) UnregisterVolume(ctx context.Context, volumeID string,
@@ -247,6 +254,9 @@ func (m *mockVolumeManager) BatchAttachVolumes(ctx context.Context,
 
 func (m *mockVolumeManager) QueryVolumeAsync(ctx context.Context, queryFilter cnstypes.CnsQueryFilter,
 	querySelection *cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
+	if m.queryVolumeAsyncFunc != nil {
+		return m.queryVolumeAsyncFunc(ctx, queryFilter, querySelection)
+	}
 	return &cnstypes.CnsQueryResult{
 		Volumes: []cnstypes.CnsVolume{
 			{
@@ -370,13 +380,23 @@ func (m *mockCOCommon) GetNodesForVolumes(ctx context.Context, volumeIds []strin
 	panic("implement me")
 }
 
-func (m *mockCOCommon) GetNodeIDtoNameMap(ctx context.Context) map[string]string {
-	//TODO implement me
-	panic("implement me")
+func (m *mockCOCommon) GetNodeIDtoNameMap(ctx context.Context) (map[string]string, error) {
+	result := make(map[string]string)
+	for node, host := range nodeNameToHostMoIDMapOverride {
+		result[host] = node
+	}
+	return result, nil
 }
 
 // nodeNameToHostMoIDMapOverride lets host-local tests supply a fixed node-name -> host-MoID map.
 var nodeNameToHostMoIDMapOverride map[string]string
+
+func (m *mockCOCommon) IsPodVMV2EnabledAtStartup(ctx context.Context) bool {
+	return podVMV2EnabledOverride
+}
+
+// podVMV2EnabledOverride lets tests turn on the supports_podvm_v2 capability.
+var podVMV2EnabledOverride bool
 
 func (m *mockCOCommon) GetNodeNameToHostMoIDMap(ctx context.Context) map[string]string {
 	return nodeNameToHostMoIDMapOverride
@@ -536,6 +556,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		fakeClient := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithObjects(&instance).
+			WithStatusSubresource(&instance, crv).
 			Build()
 		_ = fakeClient.Create(ctx, crv)
 
@@ -548,6 +569,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			},
 		}
 		r = &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        fakeClient,
 			scheme:        scheme,
@@ -603,7 +625,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			})
 
 		patches.ApplyFunc(setInstanceError, func(ctx context.Context, r *ReconcileCnsRegisterVolume,
-			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 			// no-op
 		})
 
@@ -644,7 +666,8 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			},
 		}
 
-		result, err := r.Reconcile(ctx, req)
+		defer wireAsyncCnsTaskSuccess(r)()
+		result, err := reconcileUntilSettled(ctx, r, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(reconcile.Result{RequeueAfter: 0}))
 	})
@@ -748,6 +771,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		fakeClient := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithObjects(diskURLCR).
+			WithStatusSubresource(diskURLCR).
 			Build()
 
 		var unregCalled bool
@@ -766,6 +790,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			},
 		}
 		diskURLReconciler := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        fakeClient,
 			scheme:        scheme,
@@ -809,7 +834,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			return &cnstypes.CnsVolumeCreateSpec{Name: "fake-volume", VolumeType: "BLOCK"}, nil
 		})
 		patches.ApplyFunc(setInstanceError, func(ctx context.Context, r *ReconcileCnsRegisterVolume,
-			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 		})
 
 		req := reconcile.Request{
@@ -818,7 +843,8 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 				Namespace: "test-ns",
 			},
 		}
-		result, err := diskURLReconciler.Reconcile(ctx, req)
+		defer wireAsyncCnsTaskSuccess(diskURLReconciler)()
+		result, err := reconcileUntilSettled(ctx, diskURLReconciler, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(reconcile.Result{RequeueAfter: 0}))
 		Expect(unregCalled).To(BeTrue(), "UnregisterVolume must be called for DiskURLPath accessibility failure")
@@ -849,8 +875,10 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		fakeClient := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithObjects(registerCR, staleRecord, otherRecord).
+			WithStatusSubresource(registerCR).
 			Build()
 		reconciler := &ReconcileCnsRegisterVolume{
+			recorder:   record.NewFakeRecorder(100),
 			client:     fakeClient,
 			scheme:     scheme,
 			configInfo: testConfigInfo(),
@@ -902,10 +930,11 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 			return &cnstypes.CnsVolumeCreateSpec{Name: "fake-volume", VolumeType: "BLOCK"}, nil
 		})
 		patches.ApplyFunc(setInstanceError, func(ctx context.Context, r *ReconcileCnsRegisterVolume,
-			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 		})
 
-		_, err := reconciler.Reconcile(ctx, reconcile.Request{
+		defer wireAsyncCnsTaskSuccess(reconciler)()
+		_, err := reconcileUntilSettled(ctx, reconciler, reconcile.Request{
 			NamespacedName: types.NamespacedName{Name: registerCR.Name, Namespace: registerCR.Namespace},
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -949,6 +978,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		fakeClient := fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithObjects(diskURLCR, spq).
+			WithStatusSubresource(diskURLCR).
 			Build()
 
 		var unregCalled bool
@@ -981,6 +1011,7 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		k8sclientFake := k8sfake.NewClientset(pvc, sc)
 
 		diskURLReconciler := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        fakeClient,
 			scheme:        scheme,
@@ -1035,17 +1066,19 @@ var _ = Describe("Reconcile Accessibility Logic", func() {
 		patches.ApplyFunc(validatePVCTopologyCompatibility,
 			func(ctx context.Context, k8sclient kubernetes.Interface, pvc *corev1.PersistentVolumeClaim,
 				datastoreURL string, topoMgr commoncotypes.ControllerTopologyService,
-				vc *cnsvsphere.VirtualCenter, datastoreAccessibleTopology []map[string]string, isHostLocal bool) error {
+				vc *cnsvsphere.VirtualCenter, datastoreAccessibleTopology []map[string]string, isHostLocal bool,
+				hostLocalHostMoID string) error {
 				return fmt.Errorf("topology conflict: zone mismatch")
 			})
 		patches.ApplyFunc(setInstanceError, func(ctx context.Context, r *ReconcileCnsRegisterVolume,
-			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+			instance *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 		})
 
 		req := reconcile.Request{
 			NamespacedName: types.NamespacedName{Name: "disk-url-topo-test", Namespace: "test-ns"},
 		}
-		_, err := diskURLReconciler.Reconcile(ctx, req)
+		defer wireAsyncCnsTaskSuccess(diskURLReconciler)()
+		_, err := reconcileUntilSettled(ctx, diskURLReconciler, req)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(unregCalled).To(BeTrue(),
 			"UnregisterVolume must be called for DiskURLPath when topology validation fails")
@@ -1446,7 +1479,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 			Expect(err).To(BeNil())
 
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 		})
 	})
@@ -1464,7 +1497,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 			Expect(err).To(BeNil())
 
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 		})
 	})
@@ -1478,7 +1511,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 		It("should return error for invalid JSON", func() {
 			err := validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).ToNot(BeNil())
 			Expect(err.Error()).To(ContainSubstring("failed to parse topology annotation"))
 		})
@@ -1494,7 +1527,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 		It("should return error from topology manager", func() {
 			err := validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).ToNot(BeNil())
 			Expect(err.Error()).To(ContainSubstring("failed to get topology for volume datastore"))
 		})
@@ -1512,7 +1545,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 		It("should return nil without error", func() {
 			err := validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 		})
 	})
@@ -1529,7 +1562,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 		It("should return error for incompatible zones", func() {
 			err := validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).ToNot(BeNil())
 			Expect(err.Error()).To(ContainSubstring("is not compatible with volume placement"))
 		})
@@ -1567,7 +1600,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 			// Call the function
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 
 			// Verify topology annotation was added
@@ -1601,7 +1634,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 
 			// Call the function
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvcWithNilAnnotations, volumeDatastoreURL,
-				mockTopologyMgr, mockVC, datastoreAccessibleTopology, false)
+				mockTopologyMgr, mockVC, datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 
 			// Verify annotations map was created and topology annotation was added
@@ -1623,7 +1656,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 			Expect(err).To(BeNil())
 
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				complexTopology, false)
+				complexTopology, false, "")
 			Expect(err).To(BeNil())
 
 			// Verify the complex topology was properly serialized
@@ -1666,7 +1699,7 @@ var _ = Describe("validatePVCTopologyCompatibility", func() {
 				})
 
 			err = validatePVCTopologyCompatibility(ctx, mockK8sClient, pvc, volumeDatastoreURL, mockTopologyMgr, mockVC,
-				datastoreAccessibleTopology, false)
+				datastoreAccessibleTopology, false, "")
 			Expect(err).To(BeNil())
 
 			topologyAnnotation, exists := pvc.Annotations["csi.vsphere.volume-accessible-topology"]
@@ -2018,6 +2051,7 @@ func TestConstructCreateSpecForInstanceWithBothVolumeIDAndDiskURLPathCapabilityE
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 	}
 
@@ -2062,6 +2096,7 @@ func TestConstructCreateSpecForInstanceWithBothVolumeIDAndDiskURLPathCapabilityD
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 	}
 
@@ -2099,6 +2134,7 @@ func TestConstructCreateSpecForInstanceWithVolumeIDOnly(t *testing.T) {
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 	}
 
@@ -2131,6 +2167,7 @@ func TestConstructCreateSpecForInstanceWithDiskURLPathOnly(t *testing.T) {
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 	}
 
@@ -2164,6 +2201,7 @@ func TestConstructCreateSpecForInstanceWithoutStorageClassName(t *testing.T) {
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 		k8sclient:  k8sfake.NewClientset(),
 	}
@@ -2202,6 +2240,7 @@ func TestConstructCreateSpecForInstanceWithStorageClassName(t *testing.T) {
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 		k8sclient:  k8sfake.NewClientset(sc),
 	}
@@ -2238,6 +2277,7 @@ func TestConstructCreateSpecForInstanceWithMissingStorageClass(t *testing.T) {
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 		k8sclient:  k8sfake.NewClientset(),
 	}
@@ -2274,6 +2314,7 @@ func TestConstructCreateSpecForInstanceWithStorageClassMissingPolicyIDParam(t *t
 	}
 	cfg.Global.ClusterID = "test-cluster"
 	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
 		configInfo: config.NewConfigurationInfo(cfg),
 		k8sclient:  k8sfake.NewClientset(sc),
 	}
@@ -2392,7 +2433,8 @@ func TestReconcileRejectsUnassignedStorageClassPolicy(t *testing.T) {
 			StorageClassName: "unauthorized-sc",
 		},
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(crv).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(crv).WithStatusSubresource(crv).Build()
 
 	sc := &storagev1.StorageClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "unauthorized-sc"},
@@ -2408,6 +2450,7 @@ func TestReconcileRejectsUnassignedStorageClassPolicy(t *testing.T) {
 	defer func() { syncer.IsPodVMOnStretchSupervisorFSSEnabled = origStretch }()
 
 	r := &ReconcileCnsRegisterVolume{
+		recorder:  record.NewFakeRecorder(100),
 		client:    fakeClient,
 		scheme:    scheme,
 		k8sclient: k8sclientFake,
@@ -2437,7 +2480,7 @@ func TestReconcileRejectsUnassignedStorageClassPolicy(t *testing.T) {
 	setErrCalled := false
 	var capturedMsg string
 	patches.ApplyFunc(setInstanceError, func(_ context.Context, _ *ReconcileCnsRegisterVolume,
-		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 		setErrCalled = true
 		capturedMsg = msg
 	})
@@ -2476,7 +2519,8 @@ func TestReconcileReusesSpecifiedStorageClassNameWithoutLateDiscovery(t *testing
 			StorageClassName: scName,
 		},
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(crv).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(crv).WithStatusSubresource(crv).Build()
 
 	sc := &storagev1.StorageClass{
 		ObjectMeta: metav1.ObjectMeta{Name: scName},
@@ -2500,6 +2544,7 @@ func TestReconcileReusesSpecifiedStorageClassNameWithoutLateDiscovery(t *testing
 	defer func() { syncer.IsPodVMOnStretchSupervisorFSSEnabled = origStretch }()
 
 	r := &ReconcileCnsRegisterVolume{
+		recorder:  record.NewFakeRecorder(100),
 		client:    fakeClient,
 		scheme:    scheme,
 		k8sclient: k8sclientFake,
@@ -2562,13 +2607,14 @@ func TestReconcileReusesSpecifiedStorageClassNameWithoutLateDiscovery(t *testing
 	setErrCalled := false
 	var capturedMsg string
 	patches.ApplyFunc(setInstanceError, func(_ context.Context, _ *ReconcileCnsRegisterVolume,
-		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string) {
+		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, msg string, _ ...*metav1.Condition) {
 		setErrCalled = true
 		capturedMsg = msg
 	})
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
-	_, err := r.Reconcile(context.Background(), req)
+	defer wireAsyncCnsTaskSuccess(r)()
+	_, err := reconcileUntilSettled(context.Background(), r, req)
 
 	assert.NoError(t, err)
 	assert.False(t, lateDiscoveryCalled,
@@ -3155,6 +3201,7 @@ func TestPVRecreationWhenVolumeModeIncorrect(t *testing.T) {
 
 	// Create a minimal reconciler with mocked volumeManager
 	reconciler := &ReconcileCnsRegisterVolume{
+		recorder:      record.NewFakeRecorder(100),
 		configInfo:    testConfigInfo(),
 		volumeManager: nil, // Will be mocked
 	}
@@ -3165,7 +3212,7 @@ func TestPVRecreationWhenVolumeModeIncorrect(t *testing.T) {
 	pvCapacity := *resource.NewQuantity(int64(1024)*common.MbInBytes, resource.BinarySI)
 
 	pvAfter, err := validateAndFixPVVolumeMode(ctx, k8sclient, reconciler, instance,
-		pvBefore, pvName, volumeID, pvCapacity, accessMode, storageClassName, nil, timeout)
+		pvBefore, pvName, volumeID, pvCapacity, accessMode, storageClassName, nil, "", timeout, false)
 
 	// Verify the function succeeded
 	assert.NoError(t, err)
@@ -3283,14 +3330,14 @@ func TestPVNotRecreatedWhenClaimedByPVCInOtherNamespace(t *testing.T) {
 		})
 	var instanceErr string
 	patches.ApplyFunc(setInstanceError, func(ctx context.Context, r *ReconcileCnsRegisterVolume,
-		instance *cnsregistervolumev1alpha1.CnsRegisterVolume, errMsg string) {
+		instance *cnsregistervolumev1alpha1.CnsRegisterVolume, errMsg string, _ ...*metav1.Condition) {
 		instanceErr = errMsg
 	})
 
-	reconciler := &ReconcileCnsRegisterVolume{}
+	reconciler := &ReconcileCnsRegisterVolume{recorder: record.NewFakeRecorder(100)}
 	pvCapacity := *resource.NewQuantity(int64(1024)*common.MbInBytes, resource.BinarySI)
 	pvAfter, err := validateAndFixPVVolumeMode(ctx, k8sclient, reconciler, instance,
-		pvBefore, pvName, volumeID, pvCapacity, corev1.ReadWriteOnce, storageClassName, nil, time.Second)
+		pvBefore, pvName, volumeID, pvCapacity, corev1.ReadWriteOnce, storageClassName, nil, "", time.Second, false)
 
 	assert.Error(t, err)
 	assert.Nil(t, pvAfter)
@@ -3397,6 +3444,7 @@ func TestPVRecreationWithoutSharedDiskEnabled(t *testing.T) {
 
 	// Create a minimal reconciler with mocked volumeManager
 	reconciler := &ReconcileCnsRegisterVolume{
+		recorder:      record.NewFakeRecorder(100),
 		configInfo:    testConfigInfo(),
 		volumeManager: nil, // Will be mocked
 	}
@@ -3407,7 +3455,7 @@ func TestPVRecreationWithoutSharedDiskEnabled(t *testing.T) {
 	pvCapacity := *resource.NewQuantity(int64(1024)*common.MbInBytes, resource.BinarySI)
 
 	pvAfter, err := validateAndFixPVVolumeMode(ctx, k8sclient, reconciler, instance,
-		existingPV, pvName, volumeID, pvCapacity, accessMode, storageClassName, nil, timeout)
+		existingPV, pvName, volumeID, pvCapacity, accessMode, storageClassName, nil, "", timeout, false)
 
 	// Verify the function succeeded
 	assert.NoError(t, err)
@@ -3958,6 +4006,7 @@ func TestReconcileDelete(t *testing.T) {
 
 		mockVolMgr := &mockVolumeManager{}
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4026,6 +4075,7 @@ func TestReconcileDelete(t *testing.T) {
 
 		mockVolMgr := &mockVolumeManager{}
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4116,6 +4166,7 @@ func TestReconcileDelete(t *testing.T) {
 
 		mockVolMgr := &mockVolumeManager{}
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4196,6 +4247,7 @@ func TestReconcileDelete(t *testing.T) {
 
 		mockVolMgr := &mockVolumeManager{}
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4285,6 +4337,7 @@ func TestReconcileDelete(t *testing.T) {
 
 		mockVolMgr := &mockVolumeManager{}
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4389,6 +4442,7 @@ func TestReconcileDelete(t *testing.T) {
 		}
 
 		r := &ReconcileCnsRegisterVolume{
+			recorder:      record.NewFakeRecorder(100),
 			configInfo:    testConfigInfo(),
 			client:        c,
 			volumeManager: mockVolMgr,
@@ -4670,7 +4724,7 @@ func TestClearAndTopologyChain_NoConflict(t *testing.T) {
 	}
 
 	err = validatePVCTopologyCompatibility(ctx, k8sclientFake, updatedPVC, "dummy-datastore-url",
-		mockTopologyMgr, mockVC, datastoreAccessibleTopology, false)
+		mockTopologyMgr, mockVC, datastoreAccessibleTopology, false, "")
 	assert.NoError(t, err, `chained call must not surface "PVC topology validation failed"`)
 	assert.Equal(t, `[{"topology.kubernetes.io/zone":"zone-1"}]`,
 		updatedPVC.Annotations[common.AnnVolumeAccessibleTopology])
@@ -4690,16 +4744,17 @@ func TestCleanupCNSVolume_DiskURLPath(t *testing.T) {
 			return "", nil
 		},
 	}
-	r := &ReconcileCnsRegisterVolume{volumeManager: mock}
+	r := &ReconcileCnsRegisterVolume{volumeManager: mock, recorder: record.NewFakeRecorder(100)}
 	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{
 		Spec: cnsregistervolumev1alpha1.CnsRegisterVolumeSpec{
 			DiskURLPath: "https://vc/disk.vmdk",
 		},
 	}
 
-	err := r.cleanupCNSVolume(ctx, instance, "vol-disk-url")
+	skipped, err := r.cleanupCNSVolume(ctx, instance, "vol-disk-url")
 
 	assert.NoError(t, err)
+	assert.False(t, skipped)
 	assert.Equal(t, "vol-disk-url", calledVolumeID)
 	assert.True(t, calledUnregDisk, "DiskURLPath cleanup must call UnregisterVolume with unregDisk=true")
 }
@@ -4714,7 +4769,7 @@ func TestCleanupCNSVolume_VolumeID(t *testing.T) {
 		},
 	}
 	mock := &mockVolumeManager{}
-	r := &ReconcileCnsRegisterVolume{volumeManager: mock}
+	r := &ReconcileCnsRegisterVolume{volumeManager: mock, recorder: record.NewFakeRecorder(100)}
 
 	var deletedVolumeID string
 	var deleteDisk bool
@@ -4727,9 +4782,10 @@ func TestCleanupCNSVolume_VolumeID(t *testing.T) {
 	)
 	defer patches.Reset()
 
-	err := r.cleanupCNSVolume(ctx, instance, "existing-fcd-id")
+	skipped, err := r.cleanupCNSVolume(ctx, instance, "existing-fcd-id")
 
 	assert.NoError(t, err)
+	assert.False(t, skipped)
 	assert.Equal(t, "existing-fcd-id", deletedVolumeID)
 	assert.False(t, deleteDisk, "VolumeID cleanup must call DeleteVolumeUtil with deleteDisk=false")
 }
@@ -4854,9 +4910,8 @@ func newHostLocalDatastoreInfo(vc *cnsvsphere.VirtualCenter, url string) *cnsvsp
 }
 
 // patchDatastoreAndHostProperties patches object.Common.Properties (promoted onto both Datastore
-// and HostSystem) to return a fixed Datastore.host[0] and host.parent cluster.
-func patchDatastoreAndHostProperties(patches *gomonkey.Patches, hostMoID, clusterMoID string,
-	emptyHostMounts bool) {
+// and HostSystem) to return the given Datastore.host mounts and host.parent cluster.
+func patchDatastoreAndHostProperties(patches *gomonkey.Patches, hostMounts []string, clusterMoID string) {
 	patches.ApplyMethod(reflect.TypeOf(object.Common{}), "Properties",
 		func(_ object.Common, _ context.Context, _ vim25types.ManagedObjectReference,
 			ps []string, dst any) error {
@@ -4864,10 +4919,10 @@ func patchDatastoreAndHostProperties(patches *gomonkey.Patches, hostMoID, cluste
 				switch p {
 				case "host":
 					d := dst.(*mo.Datastore)
-					if !emptyHostMounts {
-						d.Host = []vim25types.DatastoreHostMount{
-							{Key: vim25types.ManagedObjectReference{Type: "HostSystem", Value: hostMoID}},
-						}
+					for _, hostMoID := range hostMounts {
+						d.Host = append(d.Host, vim25types.DatastoreHostMount{
+							Key: vim25types.ManagedObjectReference{Type: "HostSystem", Value: hostMoID},
+						})
 					}
 				case "parent":
 					h := dst.(*mo.HostSystem)
@@ -4882,12 +4937,14 @@ func patchDatastoreAndHostProperties(patches *gomonkey.Patches, hostMoID, cluste
 		})
 }
 
-// TestGetHostLocalAccessibleTopology verifies the reworked derivation: host from Datastore.host[0],
-// hostname from the node-name<->host-MoID map, and zone from the host's cluster.
+// TestGetHostLocalAccessibleTopology verifies the derivation: host from the datastore's only host
+// mount and zone from the host's cluster; without PodVM v2 the hostname comes from the
+// node-name<->host-MoID map, and with PodVM v2 only the zone and the host MoID are returned.
 func TestGetHostLocalAccessibleTopology(t *testing.T) {
 	ctx := context.Background()
 	commonco.ContainerOrchestratorUtility = &mockCOCommon{}
 	vc := newFakeVCWithClient()
+	clusterToZone := map[string]string{"cluster-a": "zone-a"}
 
 	t.Run("resolves zone+hostname from datastore host[0] and cluster", func(t *testing.T) {
 		nodeNameToHostMoIDMapOverride = map[string]string{"esx-node-2": "host-22"}
@@ -4895,28 +4952,77 @@ func TestGetHostLocalAccessibleTopology(t *testing.T) {
 
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
-		patchDatastoreAndHostProperties(patches, "host-22", "cluster-a", false)
+		patchDatastoreAndHostProperties(patches, []string{"host-22"}, "cluster-a")
 
-		dsInfo := newHostLocalDatastoreInfo(vc, "hl-ds-url")
-		topology, err := getHostLocalAccessibleTopology(ctx, vc, dsInfo,
-			map[string]string{"cluster-a": "zone-a"})
+		topology, hostMoID, err := getHostLocalAccessibleTopology(ctx, vc,
+			newHostLocalDatastoreInfo(vc, "hl-ds-url"), clusterToZone)
 		assert.NoError(t, err)
-		assert.Len(t, topology, 1)
-		assert.Equal(t, "esx-node-2", topology[0][corev1.LabelHostname])
-		assert.Equal(t, "zone-a", topology[0][corev1.LabelTopologyZone])
+		assert.Equal(t, []map[string]string{{
+			corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2",
+		}}, topology)
+		assert.Empty(t, hostMoID, "the host MoID is only returned with PodVM v2")
 	})
 
-	t.Run("errors when datastore has no host mounts", func(t *testing.T) {
-		nodeNameToHostMoIDMapOverride = map[string]string{"esx-node-2": "host-22"}
+	t.Run("with PodVM v2 resolves zone and host MoID without a Supervisor Node for the host", func(t *testing.T) {
+		podVMV2EnabledOverride = true
+		defer func() { podVMV2EnabledOverride = false }()
+		// No Node maps to host-22: the host may belong to a VirtualNode, or to no Node yet.
+		nodeNameToHostMoIDMapOverride = map[string]string{"esx-node-1": "host-11"}
 		defer func() { nodeNameToHostMoIDMapOverride = nil }()
 
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
-		patchDatastoreAndHostProperties(patches, "host-22", "cluster-a", true)
+		patchDatastoreAndHostProperties(patches, []string{"host-22"}, "cluster-a")
 
-		dsInfo := newHostLocalDatastoreInfo(vc, "hl-ds-url")
-		_, err := getHostLocalAccessibleTopology(ctx, vc, dsInfo, map[string]string{"cluster-a": "zone-a"})
-		assert.Error(t, err)
+		topology, hostMoID, err := getHostLocalAccessibleTopology(ctx, vc,
+			newHostLocalDatastoreInfo(vc, "hl-ds-url"), clusterToZone)
+		assert.NoError(t, err)
+		assert.Equal(t, []map[string]string{{corev1.LabelTopologyZone: "zone-a"}}, topology,
+			"the topology must hold only the zone, never the hostname")
+		assert.Equal(t, "host-22", hostMoID)
+	})
+
+	t.Run("errors when datastore has no host mounts", func(t *testing.T) {
+		for _, podVMV2 := range []bool{false, true} {
+			podVMV2EnabledOverride = podVMV2
+			patches := gomonkey.NewPatches()
+			patchDatastoreAndHostProperties(patches, nil, "cluster-a")
+
+			_, _, err := getHostLocalAccessibleTopology(ctx, vc, newHostLocalDatastoreInfo(vc, "hl-ds-url"),
+				clusterToZone)
+			assert.ErrorContains(t, err, "has no host mounts", "podVMV2=%v", podVMV2)
+			patches.Reset()
+		}
+		podVMV2EnabledOverride = false
+	})
+
+	t.Run("with PodVM v2 errors when datastore is mounted by more than one host", func(t *testing.T) {
+		podVMV2EnabledOverride = true
+		defer func() { podVMV2EnabledOverride = false }()
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patchDatastoreAndHostProperties(patches, []string{"host-22", "host-23"}, "cluster-a")
+
+		_, _, err := getHostLocalAccessibleTopology(ctx, vc, newHostLocalDatastoreInfo(vc, "hl-ds-url"), clusterToZone)
+		assert.ErrorContains(t, err, "exactly one ESX host")
+	})
+
+	t.Run("without PodVM v2 resolves host[0] when datastore is mounted by more than one host", func(t *testing.T) {
+		nodeNameToHostMoIDMapOverride = map[string]string{"esx-node-2": "host-22", "esx-node-3": "host-23"}
+		defer func() { nodeNameToHostMoIDMapOverride = nil }()
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patchDatastoreAndHostProperties(patches, []string{"host-22", "host-23"}, "cluster-a")
+
+		topology, hostMoID, err := getHostLocalAccessibleTopology(ctx, vc,
+			newHostLocalDatastoreInfo(vc, "hl-ds-url"), clusterToZone)
+		assert.NoError(t, err)
+		assert.Equal(t, []map[string]string{{
+			corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2",
+		}}, topology, "without PodVM v2 the first host mount is used, as before")
+		assert.Empty(t, hostMoID)
 	})
 
 	t.Run("errors when host has no matching node", func(t *testing.T) {
@@ -4925,10 +5031,9 @@ func TestGetHostLocalAccessibleTopology(t *testing.T) {
 
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
-		patchDatastoreAndHostProperties(patches, "host-22", "cluster-a", false)
+		patchDatastoreAndHostProperties(patches, []string{"host-22"}, "cluster-a")
 
-		dsInfo := newHostLocalDatastoreInfo(vc, "hl-ds-url")
-		_, err := getHostLocalAccessibleTopology(ctx, vc, dsInfo, map[string]string{"cluster-a": "zone-a"})
+		_, _, err := getHostLocalAccessibleTopology(ctx, vc, newHostLocalDatastoreInfo(vc, "hl-ds-url"), clusterToZone)
 		assert.Error(t, err)
 	})
 
@@ -4938,12 +5043,162 @@ func TestGetHostLocalAccessibleTopology(t *testing.T) {
 
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
-		patchDatastoreAndHostProperties(patches, "host-22", "cluster-a", false)
+		patchDatastoreAndHostProperties(patches, []string{"host-22"}, "cluster-a")
 
-		dsInfo := newHostLocalDatastoreInfo(vc, "hl-ds-url")
 		// clusterToZone does not contain cluster-a -> registration must fail.
-		_, err := getHostLocalAccessibleTopology(ctx, vc, dsInfo, map[string]string{"cluster-x": "zone-x"})
+		_, _, err := getHostLocalAccessibleTopology(ctx, vc, newHostLocalDatastoreInfo(vc, "hl-ds-url"),
+			map[string]string{"cluster-x": "zone-x"})
 		assert.Error(t, err)
+	})
+}
+
+// TestSetHostLocalPVMetadata verifies that a host-local PV spec gets the scheduler's host pin
+// annotation and the CSI volume attribute, without losing existing annotations or attributes.
+func TestSetHostLocalPVMetadata(t *testing.T) {
+	pv := getPersistentVolumeSpec("pv-1", "vol-1", resource.MustParse("1Gi"), corev1.ReadWriteOnce,
+		corev1.PersistentVolumeFilesystem, "sc-1", nil, "ns", "cr")
+	pv.Spec.CSI.VolumeAttributes = map[string]string{"existing": "attr"}
+
+	setHostLocalPVMetadata(pv, "host-22")
+
+	assert.Equal(t, "host-22", pv.Annotations[common.AnnPodVMHostPinned])
+	assert.Equal(t, cnsoperatortypes.VSphereCSIDriverName, pv.Annotations["pv.kubernetes.io/provisioned-by"])
+	assert.Equal(t, "host-22", pv.Spec.CSI.VolumeAttributes[common.AnnESXiHostMoID])
+	assert.Equal(t, "attr", pv.Spec.CSI.VolumeAttributes["existing"])
+}
+
+// TestEnsureHostLocalPinOnPV verifies that a missing pin on an existing PV is added with a patch, a
+// matching pin is left alone, and a pin naming a different host is rejected rather than moved.
+func TestEnsureHostLocalPinOnPV(t *testing.T) {
+	ctx := context.Background()
+	newPV := func(annotations map[string]string) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-1", Annotations: annotations}}
+	}
+
+	t.Run("adds a missing pin", func(t *testing.T) {
+		pv := newPV(map[string]string{"keep": "me"})
+		client := k8sfake.NewClientset(pv)
+
+		got, err := ensureHostLocalPinOnPV(ctx, client, pv, "host-22")
+		assert.NoError(t, err)
+		assert.Equal(t, "host-22", got.Annotations[common.AnnPodVMHostPinned])
+		stored, err := client.CoreV1().PersistentVolumes().Get(ctx, "pv-1", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.Equal(t, "host-22", stored.Annotations[common.AnnPodVMHostPinned])
+		assert.Equal(t, "me", stored.Annotations["keep"])
+	})
+
+	t.Run("leaves a matching pin untouched", func(t *testing.T) {
+		pv := newPV(map[string]string{common.AnnPodVMHostPinned: "host-22"})
+		client := k8sfake.NewClientset(pv)
+
+		_, err := ensureHostLocalPinOnPV(ctx, client, pv, "host-22")
+		assert.NoError(t, err)
+		for _, action := range client.Actions() {
+			assert.NotEqual(t, "patch", action.GetVerb(), "a matching pin must not be rewritten")
+		}
+	})
+
+	t.Run("rejects a pin naming a different host", func(t *testing.T) {
+		pv := newPV(map[string]string{common.AnnPodVMHostPinned: "host-99"})
+		client := k8sfake.NewClientset(pv)
+
+		_, err := ensureHostLocalPinOnPV(ctx, client, pv, "host-22")
+		assert.Error(t, err)
+		stored, getErr := client.CoreV1().PersistentVolumes().Get(ctx, "pv-1", metav1.GetOptions{})
+		assert.NoError(t, getErr)
+		assert.Equal(t, "host-99", stored.Annotations[common.AnnPodVMHostPinned])
+	})
+}
+
+// TestValidatePVCTopologyCompatibilityHostLocalMirror verifies how a reused PVC gets the host
+// mirror annotation of a host-local volume.
+func TestValidatePVCTopologyCompatibilityHostLocalMirror(t *testing.T) {
+	ctx := context.Background()
+	zoneOnly := []map[string]string{{corev1.LabelTopologyZone: "zone-a"}}
+	newPVC := func(annotations map[string]string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1", Namespace: "ns", Annotations: annotations},
+		}
+	}
+	patchCount := func(client *k8sfake.Clientset) int {
+		n := 0
+		for _, action := range client.Actions() {
+			if action.GetVerb() == "patch" {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("writes topology and host mirror in one patch when both are missing", func(t *testing.T) {
+		pvc := newPVC(nil)
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.NoError(t, err)
+		assert.Equal(t, 1, patchCount(client))
+		stored, err := client.CoreV1().PersistentVolumeClaims("ns").Get(ctx, "pvc-1", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.Equal(t, `[{"topology.kubernetes.io/zone":"zone-a"}]`, stored.Annotations[common.AnnVolumeAccessibleTopology])
+		assert.Equal(t, "host-22", stored.Annotations[common.AnnESXiHostMoID])
+	})
+
+	t.Run("adds only the host mirror when a compatible topology is present", func(t *testing.T) {
+		topology := `[{"topology.kubernetes.io/zone":"zone-a"}]`
+		pvc := newPVC(map[string]string{common.AnnVolumeAccessibleTopology: topology})
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.NoError(t, err)
+		assert.Equal(t, 1, patchCount(client))
+		stored, err := client.CoreV1().PersistentVolumeClaims("ns").Get(ctx, "pvc-1", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.Equal(t, topology, stored.Annotations[common.AnnVolumeAccessibleTopology])
+		assert.Equal(t, "host-22", stored.Annotations[common.AnnESXiHostMoID])
+	})
+
+	t.Run("does not patch when topology and mirror are already set", func(t *testing.T) {
+		pvc := newPVC(map[string]string{
+			common.AnnVolumeAccessibleTopology: `[{"topology.kubernetes.io/zone":"zone-a"}]`,
+			common.AnnESXiHostMoID:             "host-22",
+		})
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.NoError(t, err)
+		assert.Equal(t, 0, patchCount(client))
+	})
+
+	t.Run("accepts a PVC with the earlier zone and hostname topology", func(t *testing.T) {
+		pvc := newPVC(map[string]string{
+			common.AnnVolumeAccessibleTopology: `[{"topology.kubernetes.io/zone":"zone-a",` +
+				`"kubernetes.io/hostname":"esx-node-2"}]`,
+		})
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.NoError(t, err)
+	})
+
+	t.Run("rejects a PVC that records a different host", func(t *testing.T) {
+		pvc := newPVC(map[string]string{common.AnnESXiHostMoID: "host-99"})
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.Error(t, err)
+		assert.Equal(t, 0, patchCount(client))
+	})
+
+	t.Run("rejects a PVC in a different zone without adding the mirror", func(t *testing.T) {
+		pvc := newPVC(map[string]string{
+			common.AnnVolumeAccessibleTopology: `[{"topology.kubernetes.io/zone":"zone-b"}]`,
+		})
+		client := k8sfake.NewClientset(pvc)
+
+		err := validatePVCTopologyCompatibility(ctx, client, pvc, "ds-url", nil, nil, zoneOnly, true, "host-22")
+		assert.Error(t, err)
+		assert.Equal(t, 0, patchCount(client))
 	})
 }
 
@@ -5043,7 +5298,10 @@ func newHostLocalReconcileFixture(patches *gomonkey.Patches, storageLocality str
 			PvcName: "test-pvc", VolumeID: "dummy-volume-id", AccessMode: "ReadWriteOnce",
 		},
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(crv).Build()
+	// WithStatusSubresource mirrors the real CRD, which declares subresources.status;
+	// without it the controller's Status().Patch calls cannot be exercised here.
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(crv).WithStatusSubresource(crv).Build()
 
 	commonco.ContainerOrchestratorUtility = &mockCOCommon{}
 	fssEnabledOverride = func(_ string) bool { return true }
@@ -5051,6 +5309,9 @@ func newHostLocalReconcileFixture(patches *gomonkey.Patches, storageLocality str
 	r := &ReconcileCnsRegisterVolume{
 		client: fakeClient,
 		scheme: scheme,
+		// A real recorder is required: the failure paths record a Warning event
+		// once the status write succeeds.
+		recorder: record.NewFakeRecorder(10),
 		// Empty clientset: a reconcile that gets past the host-local block stops at the storage
 		// class lookup rather than dereferencing a nil client.
 		k8sclient: k8sfake.NewSimpleClientset(),
@@ -5063,6 +5324,21 @@ func newHostLocalReconcileFixture(patches *gomonkey.Patches, storageLocality str
 				_ interface{}) (*cnsvolume.CnsVolumeInfo, string, error) {
 				return &cnsvolume.CnsVolumeInfo{VolumeID: cnstypes.CnsVolumeId{Id: "dummy-volume-id"}}, "", nil
 			},
+			queryVolumeAsyncFunc: func(_ context.Context, queryFilter cnstypes.CnsQueryFilter,
+				_ *cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
+				volumeID := "dummy-volume-id"
+				if len(queryFilter.VolumeIds) > 0 {
+					volumeID = queryFilter.VolumeIds[0].Id
+				}
+				return &cnstypes.CnsQueryResult{Volumes: []cnstypes.CnsVolume{{
+					VolumeId:        cnstypes.CnsVolumeId{Id: volumeID},
+					DatastoreUrl:    "host-local-ds-url",
+					StoragePolicyId: "host-local-policy-id",
+					BackingObjectDetails: &cnstypes.CnsBlockBackingDetails{
+						CnsBackingObjectDetails: cnstypes.CnsBackingObjectDetails{CapacityInMb: 1024},
+					},
+				}}}, nil
+			},
 		},
 	}
 
@@ -5074,17 +5350,6 @@ func newHostLocalReconcileFixture(patches *gomonkey.Patches, storageLocality str
 		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, _ commontypes.FQDN, _ bool) (*cnstypes.CnsVolumeCreateSpec, error) {
 		return &cnstypes.CnsVolumeCreateSpec{Name: "fake-volume", VolumeType: "BLOCK"}, nil
 	})
-	patches.ApplyFunc(common.QueryVolumeByID, func(_ context.Context, _ cnsvolume.Manager,
-		volumeID string, _ *cnstypes.CnsQuerySelection) (*cnstypes.CnsVolume, error) {
-		return &cnstypes.CnsVolume{
-			VolumeId:        cnstypes.CnsVolumeId{Id: volumeID},
-			DatastoreUrl:    "host-local-ds-url",
-			StoragePolicyId: "host-local-policy-id",
-			BackingObjectDetails: &cnstypes.CnsBlockBackingDetails{
-				CnsBackingObjectDetails: cnstypes.CnsBackingObjectDetails{CapacityInMb: 1024},
-			},
-		}, nil
-	})
 	patches.ApplyMethod(reflect.TypeOf(&cnsvsphere.VirtualCenter{}), "PbmRetrieveContentRaw",
 		func(_ *cnsvsphere.VirtualCenter, _ context.Context, _ []string) ([]pbmtypes.BasePbmProfile, error) {
 			return []pbmtypes.BasePbmProfile{newStorageLocalityProfile(storageLocality)}, nil
@@ -5095,9 +5360,15 @@ func newHostLocalReconcileFixture(patches *gomonkey.Patches, storageLocality str
 	})
 
 	setErrCalled := false
-	patches.ApplyFunc(setInstanceError, func(_ context.Context, _ *ReconcileCnsRegisterVolume,
-		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, _ string) {
-		setErrCalled = true
+	// Observe the error via the event it records rather than by replacing
+	// setInstanceError: stubbing that out would also swallow the status write, so
+	// the conditions explaining the failure would never reach the object and a
+	// test could not assert on them.
+	patches.ApplyFunc(recordEvent, func(_ context.Context, _ *ReconcileCnsRegisterVolume,
+		_ *cnsregistervolumev1alpha1.CnsRegisterVolume, eventtype string, _ string) {
+		if eventtype == corev1.EventTypeWarning {
+			setErrCalled = true
+		}
 	})
 	// cleanupCNSVolume (unexported) calls untagCNSVolume -> common.DeleteVolumeUtil for a non-DiskURLPath
 	// registration; patch DeleteVolumeUtil to observe the cleanup and avoid touching a real volume manager.
@@ -5119,6 +5390,7 @@ func TestReconcileHostLocalPBMIncompatible(t *testing.T) {
 	defer patches.Reset()
 
 	r, setErrCalled, cleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	defer wireAsyncCnsTaskSuccess(r)()
 	defer func() { fssEnabledOverride = nil }()
 
 	checkDatastorePolicyCompatibilityFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
@@ -5128,7 +5400,7 @@ func TestReconcileHostLocalPBMIncompatible(t *testing.T) {
 	defer func() { checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility }()
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
-	result, err := r.Reconcile(ctx, req)
+	result, err := reconcileUntilSettled(ctx, r, req)
 
 	assert.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, result)
@@ -5148,6 +5420,7 @@ func TestReconcileHostLocalDetectedFromNewSchemaPolicy(t *testing.T) {
 	defer patches.Reset()
 
 	r, _, cleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	defer wireAsyncCnsTaskSuccess(r)()
 	defer func() { fssEnabledOverride = nil }()
 
 	compatChecked := false
@@ -5158,29 +5431,311 @@ func TestReconcileHostLocalDetectedFromNewSchemaPolicy(t *testing.T) {
 	}
 	defer func() { checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility }()
 
-	var resolvedTopology []map[string]string
+	placementResolved := false
 	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
-		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, error) {
-		resolvedTopology = []map[string]string{{
-			corev1.LabelTopologyZone: "zone-a",
-			corev1.LabelHostname:     "host-1",
-		}}
-		return resolvedTopology, nil
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
+		placementResolved = true
+		return []map[string]string{{corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-1"}}, "", nil
 	}
 	defer func() { getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology }()
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
-	_, err := r.Reconcile(ctx, req)
+	_, err := reconcileUntilSettled(ctx, r, req)
 
 	assert.NoError(t, err)
 	assert.True(t, compatChecked,
 		"host-local branch should PBM-check the datastore against the StorageLocality policy")
-	assert.NotEmpty(t, resolvedTopology,
+	assert.True(t, placementResolved,
 		"host-local branch should derive the PV topology from the datastore's host")
 	// The reconcile continues past the host-local block and stops at the storage class lookup (no
 	// StorageClass exists in the fixture), which requeues without cleanup. So a cleanup here would
 	// mean the host-local block itself rejected the volume.
 	assert.False(t, *cleanupCalled, "host-local block should accept the volume and not clean it up")
+}
+
+// TestReconcileHostLocalCreatesPinnedPVAndPVC verifies the objects a host-local registration
+// creates when the PodVM v2 capability is enabled: a PV with zone-only node affinity,
+// the scheduler's host pin annotation and the host volume attribute, and a PVC whose zone-only
+// topology annotation comes with the host mirror.
+func TestReconcileHostLocalCreatesPinnedPVAndPVC(t *testing.T) {
+	ctx := context.Background()
+	podVMV2EnabledOverride = true
+	defer func() { podVMV2EnabledOverride = false }()
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	r, _, cleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	defer wireAsyncCnsTaskSuccess(r)()
+	defer func() { fssEnabledOverride = nil }()
+
+	checkDatastorePolicyCompatibilityFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ string) (bool, error) {
+		return true, nil
+	}
+	defer func() { checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility }()
+	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
+		return []map[string]string{{corev1.LabelTopologyZone: "zone-a"}}, "host-22", nil
+	}
+	defer func() { getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology }()
+
+	k8sclient := k8sfake.NewClientset(&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "hl-sc"}})
+	r.k8sclient = k8sclient
+	patches.ApplyFunc(resolveStorageClassNameForRegistration, func(_ context.Context, _ kubernetes.Interface,
+		_ ctrlclient.Client, _ *cnsregistervolumev1alpha1.CnsRegisterVolume, _ *corev1.PersistentVolumeClaim,
+		_, _ string, _ bool) (string, error) {
+		return "hl-sc", nil
+	})
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
+	_, err := reconcileUntilSettled(ctx, r, req)
+	assert.NoError(t, err)
+	assert.False(t, *cleanupCalled, "a valid host-local registration must not be cleaned up")
+
+	pvs, err := k8sclient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	assert.NoError(t, err)
+	if !assert.Len(t, pvs.Items, 1) {
+		return
+	}
+	pv := pvs.Items[0]
+	assert.Equal(t, "host-22", pv.Annotations[common.AnnPodVMHostPinned])
+	assert.Equal(t, "host-22", pv.Spec.CSI.VolumeAttributes[common.AnnESXiHostMoID])
+	if assert.NotNil(t, pv.Spec.NodeAffinity) && assert.NotNil(t, pv.Spec.NodeAffinity.Required) {
+		assert.Equal(t, []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"},
+		}}}}, pv.Spec.NodeAffinity.Required.NodeSelectorTerms, "PV affinity must hold only the zone")
+	}
+
+	pvc, err := k8sclient.CoreV1().PersistentVolumeClaims("test-ns").Get(ctx, "test-pvc", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, `[{"topology.kubernetes.io/zone":"zone-a"}]`, pvc.Annotations[common.AnnVolumeAccessibleTopology])
+	assert.Equal(t, "host-22", pvc.Annotations[common.AnnESXiHostMoID])
+}
+
+// TestReconcileHostLocalWithoutPodVMV2KeepsHostnameAffinity verifies that with the PodVM v2
+// capability disabled a host-local registration keeps the existing contract: zone + hostname PV
+// affinity and PVC topology, and no host pin or host mirror.
+func TestReconcileHostLocalWithoutPodVMV2KeepsHostnameAffinity(t *testing.T) {
+	ctx := context.Background()
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	r, _, cleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	defer wireAsyncCnsTaskSuccess(r)()
+	defer func() { fssEnabledOverride = nil }()
+
+	checkDatastorePolicyCompatibilityFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ string) (bool, error) {
+		return true, nil
+	}
+	defer func() { checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility }()
+	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
+		return []map[string]string{{corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2"}}, "", nil
+	}
+	defer func() { getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology }()
+
+	k8sclient := k8sfake.NewClientset(&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "hl-sc"}})
+	r.k8sclient = k8sclient
+	patches.ApplyFunc(resolveStorageClassNameForRegistration, func(_ context.Context, _ kubernetes.Interface,
+		_ ctrlclient.Client, _ *cnsregistervolumev1alpha1.CnsRegisterVolume, _ *corev1.PersistentVolumeClaim,
+		_, _ string, _ bool) (string, error) {
+		return "hl-sc", nil
+	})
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
+	_, err := reconcileUntilSettled(ctx, r, req)
+	assert.NoError(t, err)
+	assert.False(t, *cleanupCalled, "a valid host-local registration must not be cleaned up")
+
+	pvs, err := k8sclient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	assert.NoError(t, err)
+	if !assert.Len(t, pvs.Items, 1) {
+		return
+	}
+	pv := pvs.Items[0]
+	assert.NotContains(t, pv.Annotations, common.AnnPodVMHostPinned)
+	assert.NotContains(t, pv.Spec.CSI.VolumeAttributes, common.AnnESXiHostMoID)
+	if assert.NotNil(t, pv.Spec.NodeAffinity) && assert.NotNil(t, pv.Spec.NodeAffinity.Required) &&
+		assert.Len(t, pv.Spec.NodeAffinity.Required.NodeSelectorTerms, 1) {
+		got := map[string]string{}
+		for _, expr := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions {
+			got[expr.Key] = expr.Values[0]
+		}
+		assert.Equal(t, map[string]string{corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2"}, got)
+	}
+
+	pvc, err := k8sclient.CoreV1().PersistentVolumeClaims("test-ns").Get(ctx, "test-pvc", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.JSONEq(t, `[{"topology.kubernetes.io/zone":"zone-a","kubernetes.io/hostname":"esx-node-2"}]`,
+		pvc.Annotations[common.AnnVolumeAccessibleTopology])
+	assert.NotContains(t, pvc.Annotations, common.AnnESXiHostMoID)
+}
+
+// newHostLocalReusedPVFixture builds a host-local reconcile fixture with the PodVM v2 capability
+// enabled, resolving the volume to host-22 in zone-a, whose clientset already holds existingPV.
+// It also returns whether the CNS volume was cleaned up. Callers must defer the returned cleanup.
+func newHostLocalReusedPVFixture(patches *gomonkey.Patches, existingPV *corev1.PersistentVolume) (
+	*ReconcileCnsRegisterVolume, *k8sfake.Clientset, *bool, func()) {
+	podVMV2EnabledOverride = true
+	r, _, cnsCleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	restoreTask := wireAsyncCnsTaskSuccess(r)
+	checkDatastorePolicyCompatibilityFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ string) (bool, error) {
+		return true, nil
+	}
+	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
+		return []map[string]string{{corev1.LabelTopologyZone: "zone-a"}}, "host-22", nil
+	}
+	k8sclient := k8sfake.NewClientset(&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "hl-sc"}},
+		existingPV)
+	r.k8sclient = k8sclient
+	patches.ApplyFunc(resolveStorageClassNameForRegistration, func(_ context.Context, _ kubernetes.Interface,
+		_ ctrlclient.Client, _ *cnsregistervolumev1alpha1.CnsRegisterVolume, _ *corev1.PersistentVolumeClaim,
+		_, _ string, _ bool) (string, error) {
+		return "hl-sc", nil
+	})
+	return r, k8sclient, cnsCleanupCalled, func() {
+		restoreTask()
+		podVMV2EnabledOverride = false
+		fssEnabledOverride = nil
+		checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility
+		getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology
+	}
+}
+
+// newPrePodVMV2HostLocalPV returns the PV that a host-local registration created before the PodVM
+// v2 capability was enabled: {zone, hostname} node affinity, no host pin and no host attribute.
+func newPrePodVMV2HostLocalPV(claimNamespace string, phase corev1.PersistentVolumePhase) *corev1.PersistentVolume {
+	pv := getPersistentVolumeSpec(staticPvNamePrefix+"dummy-volume-id", "dummy-volume-id",
+		resource.MustParse("1Gi"), corev1.ReadWriteOnce, "", "hl-sc",
+		&corev1.ObjectReference{Kind: "PersistentVolumeClaim", APIVersion: "v1",
+			Namespace: claimNamespace, Name: "test-pvc"},
+		claimNamespace, "test-volume")
+	pv.Spec.NodeAffinity = buildNodeAffinityFromSegments([]map[string]string{{
+		corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2",
+	}})
+	pv.Status.Phase = phase
+	return pv
+}
+
+// drainEvents returns the events recorded so far by a FakeRecorder.
+func drainEvents(recorder record.EventRecorder) []string {
+	var events []string
+	for {
+		select {
+		case e := <-recorder.(*record.FakeRecorder).Events:
+			events = append(events, e)
+		default:
+			return events
+		}
+	}
+}
+
+// TestReconcileHostLocalReusedPVWithHostnameAffinityWarns verifies what registering a volume again
+// does to a host-local PV created before PodVM v2 was enabled: it adds the host pin, cannot change
+// the immutable {zone, hostname} affinity or volume attributes, and records a Warning event on the
+// CR so that a pod left Pending by the hostname term has a visible reason.
+func TestReconcileHostLocalReusedPVWithHostnameAffinityWarns(t *testing.T) {
+	ctx := context.Background()
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	r, k8sclient, _, cleanup := newHostLocalReusedPVFixture(patches,
+		newPrePodVMV2HostLocalPV("test-ns", corev1.VolumeAvailable))
+	defer cleanup()
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
+	_, err := reconcileUntilSettled(ctx, r, req)
+	assert.NoError(t, err)
+
+	pv, err := k8sclient.CoreV1().PersistentVolumes().Get(ctx, staticPvNamePrefix+"dummy-volume-id",
+		metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "host-22", pv.Annotations[common.AnnPodVMHostPinned], "the missing pin must be added")
+	assert.Equal(t, []string{"esx-node-2"}, pvHostnameAffinity(pv), "the affinity cannot be rewritten")
+	assert.NotContains(t, pv.Spec.CSI.VolumeAttributes, common.AnnESXiHostMoID,
+		"the volume attributes cannot be rewritten")
+
+	var warnings []string
+	for _, e := range drainEvents(r.recorder) {
+		if strings.HasPrefix(e, corev1.EventTypeWarning+" HostLocalPVHostnameAffinity ") {
+			warnings = append(warnings, e)
+		}
+	}
+	if assert.NotEmpty(t, warnings, "a Warning event must explain the leftover hostname affinity") {
+		assert.Contains(t, warnings[0], "esx-node-2")
+	}
+}
+
+// TestReconcileHostLocalDuplicateRequestDoesNotPinPV verifies that a registration whose PV is
+// already bound to a PVC in another namespace fails with "Duplicate Request" before the host pin
+// repair runs, so that PV is neither patched nor warned about.
+func TestReconcileHostLocalDuplicateRequestDoesNotPinPV(t *testing.T) {
+	ctx := context.Background()
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	r, k8sclient, _, cleanup := newHostLocalReusedPVFixture(patches,
+		newPrePodVMV2HostLocalPV("other-ns", corev1.VolumeBound))
+	defer cleanup()
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
+	_, err := reconcileUntilSettled(ctx, r, req)
+	assert.NoError(t, err)
+
+	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{}
+	assert.NoError(t, r.client.Get(ctx, req.NamespacedName, instance))
+	assert.Equal(t, "Duplicate Request", instance.Status.Error)
+
+	pv, err := k8sclient.CoreV1().PersistentVolumes().Get(ctx, staticPvNamePrefix+"dummy-volume-id",
+		metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.NotContains(t, pv.Annotations, common.AnnPodVMHostPinned,
+		"a PV bound to another PVC must not be patched")
+	for _, e := range drainEvents(r.recorder) {
+		assert.NotContains(t, e, "HostLocalPVHostnameAffinity")
+	}
+}
+
+// TestReconcileHostLocalReusedPVPinMismatchKeepsCNSVolume verifies that an existing PV pinned to a
+// different host fails the registration without cleaning up the CNS volume, unlike a host mismatch
+// on the PVC: the PV references the volume and may be in use, so it must stay registered in CNS.
+func TestReconcileHostLocalReusedPVPinMismatchKeepsCNSVolume(t *testing.T) {
+	ctx := context.Background()
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	existingPV := newPrePodVMV2HostLocalPV("test-ns", corev1.VolumeAvailable)
+	existingPV.Annotations[common.AnnPodVMHostPinned] = "host-99"
+	r, k8sclient, cnsCleanupCalled, cleanup := newHostLocalReusedPVFixture(patches, existingPV)
+	defer cleanup()
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
+	_, err := reconcileUntilSettled(ctx, r, req)
+	assert.NoError(t, err)
+
+	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{}
+	assert.NoError(t, r.client.Get(ctx, req.NamespacedName, instance))
+	assert.Contains(t, instance.Status.Error, "host-99")
+	assert.False(t, instance.Status.Registered)
+	assert.False(t, *cnsCleanupCalled, "the CNS volume of an existing PV must not be cleaned up")
+
+	pv, err := k8sclient.CoreV1().PersistentVolumes().Get(ctx, staticPvNamePrefix+"dummy-volume-id",
+		metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "host-99", pv.Annotations[common.AnnPodVMHostPinned], "the existing pin must not be moved")
+}
+
+// TestPVHostnameAffinity verifies that only kubernetes.io/hostname terms of the required node
+// affinity are reported.
+func TestPVHostnameAffinity(t *testing.T) {
+	assert.Nil(t, pvHostnameAffinity(&corev1.PersistentVolume{}))
+	pv := &corev1.PersistentVolume{}
+	pv.Spec.NodeAffinity = buildNodeAffinityFromSegments([]map[string]string{{corev1.LabelTopologyZone: "zone-a"}})
+	assert.Nil(t, pvHostnameAffinity(pv), "zone-only affinity has no hostname term")
+	pv.Spec.NodeAffinity = buildNodeAffinityFromSegments([]map[string]string{{
+		corev1.LabelTopologyZone: "zone-a", corev1.LabelHostname: "esx-node-2",
+	}})
+	assert.Equal(t, []string{"esx-node-2"}, pvHostnameAffinity(pv))
 }
 
 // TestReconcileHostLocalNotDetectedForStorageLocalityNone verifies that StorageLocality = None (the
@@ -5193,6 +5748,7 @@ func TestReconcileHostLocalNotDetectedForStorageLocalityNone(t *testing.T) {
 	defer patches.Reset()
 
 	r, _, _ := newHostLocalReconcileFixture(patches, "None")
+	defer wireAsyncCnsTaskSuccess(r)()
 	defer func() { fssEnabledOverride = nil }()
 
 	// Pin the non-host-local route to the shared-datastore accessibility gate and observe it.
@@ -5217,14 +5773,14 @@ func TestReconcileHostLocalNotDetectedForStorageLocalityNone(t *testing.T) {
 
 	topologyResolved := false
 	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
-		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, error) {
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
 		topologyResolved = true
-		return nil, nil
+		return nil, "", nil
 	}
 	defer func() { getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology }()
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
-	_, err := r.Reconcile(ctx, req)
+	_, err := reconcileUntilSettled(ctx, r, req)
 
 	assert.NoError(t, err)
 	assert.False(t, compatChecked, "StorageLocality None must not enter the host-local branch")
@@ -5241,6 +5797,7 @@ func TestReconcileHostLocalTopologyError(t *testing.T) {
 	defer patches.Reset()
 
 	r, setErrCalled, cleanupCalled := newHostLocalReconcileFixture(patches, "HostLocalStorage")
+	defer wireAsyncCnsTaskSuccess(r)()
 	defer func() { fssEnabledOverride = nil }()
 
 	checkDatastorePolicyCompatibilityFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
@@ -5250,13 +5807,13 @@ func TestReconcileHostLocalTopologyError(t *testing.T) {
 	defer func() { checkDatastorePolicyCompatibilityFn = checkDatastorePolicyCompatibility }()
 
 	getHostLocalAccessibleTopologyFn = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
-		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, error) {
-		return nil, fmt.Errorf("no zone mapping found for the host's cluster")
+		_ *cnsvsphere.DatastoreInfo, _ map[string]string) ([]map[string]string, string, error) {
+		return nil, "", fmt.Errorf("no zone mapping found for the host's cluster")
 	}
 	defer func() { getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology }()
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-volume", Namespace: "test-ns"}}
-	result, err := r.Reconcile(ctx, req)
+	result, err := reconcileUntilSettled(ctx, r, req)
 
 	assert.NoError(t, err)
 	assert.Equal(t, reconcile.Result{}, result)
@@ -5294,7 +5851,7 @@ func TestClearStaleDeleteOperationRecord(t *testing.T) {
 		ns := cnsvolumeoperationrequest.GetCSINamespace()
 		c := fake.NewClientBuilder().WithScheme(scheme).
 			WithObjects(newRecord("delete-vol-1", ns), newRecord("delete-vol-2", ns)).Build()
-		r := &ReconcileCnsRegisterVolume{client: c}
+		r := &ReconcileCnsRegisterVolume{client: c, recorder: record.NewFakeRecorder(100)}
 
 		r.clearStaleDeleteOperationRecord(ctx, "vol-1")
 
@@ -5306,7 +5863,7 @@ func TestClearStaleDeleteOperationRecord(t *testing.T) {
 		t.Setenv(cnsvolumeoperationrequest.EnvCSINamespace, "custom-csi-ns")
 		c := fake.NewClientBuilder().WithScheme(scheme).
 			WithObjects(newRecord("delete-vol-1", "custom-csi-ns"), newRecord("delete-vol-1", "other-ns")).Build()
-		r := &ReconcileCnsRegisterVolume{client: c}
+		r := &ReconcileCnsRegisterVolume{client: c, recorder: record.NewFakeRecorder(100)}
 
 		r.clearStaleDeleteOperationRecord(ctx, "vol-1")
 
@@ -5316,7 +5873,7 @@ func TestClearStaleDeleteOperationRecord(t *testing.T) {
 
 	t.Run("a missing record is not an error", func(t *testing.T) {
 		c := fake.NewClientBuilder().WithScheme(scheme).Build()
-		r := &ReconcileCnsRegisterVolume{client: c}
+		r := &ReconcileCnsRegisterVolume{client: c, recorder: record.NewFakeRecorder(100)}
 		assert.NotPanics(t, func() { r.clearStaleDeleteOperationRecord(ctx, "vol-absent") })
 	})
 
@@ -5339,9 +5896,45 @@ func TestClearStaleDeleteOperationRecord(t *testing.T) {
 				return nil
 			},
 		}).Build()
-		r := &ReconcileCnsRegisterVolume{client: c}
+		r := &ReconcileCnsRegisterVolume{client: c, recorder: record.NewFakeRecorder(100)}
 
 		assert.NotPanics(t, func() { r.clearStaleDeleteOperationRecord(ctx, "vol-1") })
 		assert.Equal(t, 1, deleteCalls)
 	})
+}
+
+// TestConstructCreateSpecForInstanceKeepsUserVolumeIDSpelling verifies that the
+// ID sent to CNS is the one the user wrote. A CNS that predates
+// case-insensitive volume IDs matches them exactly and echoes the stored case.
+func TestConstructCreateSpecForInstanceKeepsUserVolumeIDSpelling(t *testing.T) {
+	const volumeID = "A1B2C3D4-0000-4000-8000-0123456789AB"
+	instance := &cnsregistervolumev1alpha1.CnsRegisterVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "register-vol", Namespace: "test-ns"},
+		Spec: cnsregistervolumev1alpha1.CnsRegisterVolumeSpec{
+			PvcName:    "pvc-1",
+			VolumeID:   volumeID,
+			AccessMode: corev1.ReadWriteOnce,
+		},
+	}
+	cfg := &config.Config{
+		VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{
+			commontypes.NewFQDN("test-host"): {User: "test-user"},
+		},
+	}
+	cfg.Global.ClusterID = "test-cluster"
+	r := &ReconcileCnsRegisterVolume{
+		recorder:   record.NewFakeRecorder(100),
+		configInfo: config.NewConfigurationInfo(cfg),
+	}
+	origCapability := isVSphereDPLPModernAppEnabled
+	t.Cleanup(func() { isVSphereDPLPModernAppEnabled = origCapability })
+	isVSphereDPLPModernAppEnabled = false
+
+	spec, err := constructCreateSpecForInstance(context.TODO(), r, instance, commontypes.NewFQDN("test-host"), false)
+	assert.NoError(t, err)
+	backing, ok := spec.BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
+	assert.True(t, ok)
+	assert.Equal(t, volumeID, backing.BackingDiskId, "CNS must be sent the ID as the user wrote it")
+	// The PV name is local and must be valid, i.e. lowercase.
+	assert.Equal(t, staticPvNamePrefix+"a1b2c3d4-0000-4000-8000-0123456789ab", spec.Name)
 }

@@ -55,6 +55,9 @@ rules:
     resources: ["clusterstoragepolicyinfos", "infrastoragepolicyinfos", "storagepolicyinfos"]
     verbs: ["create"]
   - apiGroups: ["cns.vmware.com"]
+    resources: ["infrastoragepolicyinfos", "storagepolicyinfos"]
+    verbs: ["delete"]
+  - apiGroups: ["cns.vmware.com"]
     resources: ["cnsnodevmattachments", "cnsnodevmbatchattachments", "cnsnodevmbatchattachments/status", "cnsnodevmattachments/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["cns.vmware.com"]
@@ -342,7 +345,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.5
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.7
           args:
             - "--v=4"
             - "--timeout=300s"

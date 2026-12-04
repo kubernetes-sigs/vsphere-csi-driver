@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
 
@@ -62,6 +63,7 @@ func validateCreateBlockReqParam(paramName, value string) bool {
 		paramName == common.AttributePvcNamespace ||
 		paramName == common.AttributeStorageClassName ||
 		paramName == common.AttributeIsLinkedCloneKey ||
+		paramName == common.AttributeHostLocalTopology ||
 		(paramName == common.AttributeHostLocal && strings.EqualFold(value, "true")) ||
 		(paramName == common.AttributeHostLocalPolicy && strings.EqualFold(value, "true"))
 }
@@ -600,8 +602,8 @@ func narrowToSnapshotSourceHost(ctx context.Context, candidates []vimtypes.Manag
 // resolveHostLocalAccessibleTopologySegments returns the topology segments (zone + hostname) to
 // publish as PV node affinity for a host-local volume.
 //
-// For ordinary host-local volumes, CNS is supplied a candidate host set via `hosts` and reports the
-// host it selected in the placement result (selectedHost); the segments are looked up from that host.
+// For ordinary host-local volumes, the segments come from the selected host, obtained from the CNS
+// placement result or recovered from the backing datastore.
 //
 // For linked-clone host-local volumes, CNS is instead supplied `datastores` (CNS rejects `hosts` when
 // creating a linked clone), so the placement result never reports a selected host. The target host is
@@ -727,7 +729,14 @@ func getVolumeIDToVMMap(ctx context.Context, volumeIDs []string, vmMoidToHostMoi
 		response.Entries = append(response.Entries, entry)
 	}
 
-	hostNames := commonco.ContainerOrchestratorUtility.GetNodeIDtoNameMap(ctx)
+	// Fail rather than answer from a partial ownership view. A host missing from the map
+	// drops every volume attached on it from the response, and a consumer reading
+	// published_node_ids cannot tell that apart from those volumes having been detached.
+	hostNames, err := commonco.ContainerOrchestratorUtility.GetNodeIDtoNameMap(ctx)
+	if err != nil {
+		log.Errorf("failed to resolve host ownership for ListVolumes: %v", err)
+		return nil, fmt.Errorf("failed to resolve host ownership for ListVolumes: %w", err)
+	}
 	if len(hostNames) == 0 {
 		log.Errorf("no hostnames found in the NodeIDtoName map")
 		return nil, fmt.Errorf("no hostnames found in the NodeIDtoName map")
@@ -1062,6 +1071,51 @@ func GetZonesFromAccessibilityRequirements(ctx context.Context,
 		return nil, logger.LogNewErrorCodef(log, codes.Internal, "failed to retrieve zones for e nil")
 	}
 	return zones, nil
+}
+
+// getPVCVolumeAttributesClassName returns spec.volumeAttributesClassName of the given PVC, or "" if unset.
+func getPVCVolumeAttributesClassName(ctx context.Context, k8sClient kubernetes.Interface,
+	namespace, name string) (string, error) {
+	if k8sClient == nil {
+		return "", fmt.Errorf("kubernetes client is not initialized")
+	}
+	if namespace == "" || name == "" {
+		return "", fmt.Errorf("PVC name and namespace must be provided, got %q/%q", namespace, name)
+	}
+	pvc, err := k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	if pvc.Spec.VolumeAttributesClassName == nil {
+		return "", nil
+	}
+	return *pvc.Spec.VolumeAttributesClassName, nil
+}
+
+// getPersistedQuotaOwner returns the storage policy ID and VolumeAttributesClass name recorded in the quota
+// details of the named CnsVolumeOperationRequest, i.e. the owner the operation was reserved and charged
+// against. If they are not available, it returns the given defaults.
+func getPersistedQuotaOwner(ctx context.Context, store cnsvolumeoperationrequest.VolumeOperationRequest,
+	name, defaultPolicyID, defaultVACName string) (string, string) {
+	log := logger.GetLogger(ctx)
+	if store == nil {
+		return defaultPolicyID, defaultVACName
+	}
+	details, err := store.GetRequestDetails(ctx, name)
+	if err != nil {
+		log.Warnf("getPersistedQuotaOwner: failed to get CnsVolumeOperationRequest %q, using policy %q VAC %q. "+
+			"Error: %v", name, defaultPolicyID, defaultVACName, err)
+		return defaultPolicyID, defaultVACName
+	}
+	if details == nil || details.QuotaDetails == nil || details.QuotaDetails.StoragePolicyId == "" {
+		return defaultPolicyID, defaultVACName
+	}
+	policyID, vacName := details.QuotaDetails.StoragePolicyId, details.QuotaDetails.VolumeAttributesClassName
+	if policyID != defaultPolicyID || vacName != defaultVACName {
+		log.Infof("getPersistedQuotaOwner: CnsVolumeOperationRequest %q was charged to policy %q VAC %q, not "+
+			"policy %q VAC %q of this request", name, policyID, vacName, defaultPolicyID, defaultVACName)
+	}
+	return policyID, vacName
 }
 
 // getSnapshotLimitForNamespace reads the snapshot limit from ConfigMap in the namespace.

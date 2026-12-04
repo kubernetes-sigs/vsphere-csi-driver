@@ -35,7 +35,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -156,83 +155,179 @@ func checkDatastorePolicyCompatibility(ctx context.Context, vc *vsphere.VirtualC
 var getHostLocalAccessibleTopologyFn = getHostLocalAccessibleTopology
 
 // getHostLocalAccessibleTopology returns the PV node-affinity topology segments for a
-// host-local volume, pinned to the single ESX host that mounts the datastore:
-// {topology.kubernetes.io/zone, kubernetes.io/hostname}.
+// host-local volume, pinned to the single ESX host that mounts the datastore, and the MoID of
+// that host:
+//   - PodVM v2 capability disabled: {topology.kubernetes.io/zone, kubernetes.io/hostname}, and an
+//     empty host MoID.
+//   - PodVM v2 capability enabled: {topology.kubernetes.io/zone} only, and the host MoID. An ESX
+//     host may then be represented by a VirtualNode, so the PV must not name a Supervisor Node; the
+//     caller records the host in the PV pin annotation, the PV volume attribute and the PVC mirror.
 //
 // Derivation (per feature requirements):
-//   - host: Datastore.host[0] — the first host mount of the datastore.
-//   - hostname: the kubernetes.io/hostname value for that host, obtained by reversing
-//     the node-name -> ESX-host-MoID map (on a supervisor the node name equals the
-//     kubernetes.io/hostname label value).
+//   - host: Datastore.host[0] — the first host mount of the datastore. With PodVM v2 it must also
+//     be the only one: the host is pinned by MoID, so a datastore mounted by more than one host is
+//     ambiguous and is rejected.
+//   - hostname (PodVM v2 disabled): the kubernetes.io/hostname value for that host.
 //   - zone: derived from the cluster the host belongs to (host.parent) via clusterToZone,
 //     which is the inverted AvailabilityZone -> clusters map.
 //
 // Registration cannot proceed if any segment cannot be derived, so this returns an error
-// (not an empty result) when the datastore has no host mount, the host has no matching
-// supervisor node, or the host's cluster has no zone mapping.
+// (not an empty result) when the datastore has no host mount, has more than one host mount
+// (PodVM v2 enabled), the host has no matching supervisor node (PodVM v2 disabled), or the host's
+// cluster has no zone mapping.
 func getHostLocalAccessibleTopology(ctx context.Context, vc *vsphere.VirtualCenter,
-	dsInfo *vsphere.DatastoreInfo, clusterToZone map[string]string) ([]map[string]string, error) {
+	dsInfo *vsphere.DatastoreInfo, clusterToZone map[string]string) ([]map[string]string, string, error) {
 	log := logger.GetLogger(ctx)
 
 	// Datastore.host[0]: the ESX host that mounts the host-local datastore.
 	var dsMo mo.Datastore
 	if err := dsInfo.Properties(ctx, dsInfo.Reference(), []string{"host"}, &dsMo); err != nil {
-		return nil, logger.LogNewErrorf(log,
+		return nil, "", logger.LogNewErrorf(log,
 			"failed to retrieve host mounts for datastore %q: %v", dsInfo.Info.Url, err)
 	}
 	if len(dsMo.Host) == 0 {
-		return nil, logger.LogNewErrorf(log,
+		return nil, "", logger.LogNewErrorf(log,
 			"host-local datastore %q has no host mounts", dsInfo.Info.Url)
+	}
+	podVMV2 := commonco.ContainerOrchestratorUtility.IsPodVMV2EnabledAtStartup(ctx)
+	if podVMV2 && len(dsMo.Host) != 1 {
+		return nil, "", logger.LogNewErrorf(log,
+			"host-local datastore %q must be mounted by exactly one ESX host, found %d",
+			dsInfo.Info.Url, len(dsMo.Host))
 	}
 	hostRef := dsMo.Host[0].Key
 
 	// hostname: reverse the node-name -> host-MoID map to resolve the host to its node name,
-	// which is the kubernetes.io/hostname value on a supervisor.
-	nodeNameToHostMoID := commonco.ContainerOrchestratorUtility.GetNodeNameToHostMoIDMap(ctx)
+	// which is the kubernetes.io/hostname value on a supervisor. Not used with PodVM v2.
 	hostname := ""
-	for nodeName, hostMoID := range nodeNameToHostMoID {
-		if hostMoID == hostRef.Value {
-			hostname = nodeName
-			break
+	if !podVMV2 {
+		nodeNameToHostMoID := commonco.ContainerOrchestratorUtility.GetNodeNameToHostMoIDMap(ctx)
+		for nodeName, hostMoID := range nodeNameToHostMoID {
+			if hostMoID == hostRef.Value {
+				hostname = nodeName
+				break
+			}
 		}
-	}
-	if hostname == "" {
-		return nil, logger.LogNewErrorf(log,
-			"failed to resolve kubernetes.io/hostname for ESX host %q backing host-local datastore %q",
-			hostRef.Value, dsInfo.Info.Url)
+		if hostname == "" {
+			return nil, "", logger.LogNewErrorf(log,
+				"failed to resolve kubernetes.io/hostname for ESX host %q backing host-local datastore %q",
+				hostRef.Value, dsInfo.Info.Url)
+		}
 	}
 
 	// zone: derive from the cluster the host belongs to (host.parent).
 	hostObj := object.NewHostSystem(vc.Client.Client, hostRef)
 	var hostMo mo.HostSystem
 	if err := hostObj.Properties(ctx, hostRef, []string{"parent"}, &hostMo); err != nil {
-		return nil, logger.LogNewErrorf(log,
+		return nil, "", logger.LogNewErrorf(log,
 			"failed to retrieve parent cluster for ESX host %q: %v", hostRef.Value, err)
 	}
 	if hostMo.Parent == nil {
-		return nil, logger.LogNewErrorf(log,
+		return nil, "", logger.LogNewErrorf(log,
 			"ESX host %q backing host-local datastore %q has no parent cluster", hostRef.Value, dsInfo.Info.Url)
 	}
 	zone, ok := clusterToZone[hostMo.Parent.Value]
 	if !ok || zone == "" {
-		return nil, logger.LogNewErrorf(log,
+		return nil, "", logger.LogNewErrorf(log,
 			"no zone mapping found for cluster %q (host %q); host-local registration requires a "+
 				"zone derived from the host's cluster", hostMo.Parent.Value, hostRef.Value)
 	}
 
 	segment := map[string]string{
 		v1.LabelTopologyZone: zone,
-		v1.LabelHostname:     hostname,
 	}
-	log.Infof("host-local datastore %q resolved to host %q (node %q) in cluster %q, topology: %+v",
-		dsInfo.Info.Url, hostRef.Value, hostname, hostMo.Parent.Value, segment)
-	return []map[string]string{segment}, nil
+	hostMoID := ""
+	if podVMV2 {
+		hostMoID = hostRef.Value
+		log.Infof("host-local datastore %q resolved to host %q in cluster %q, topology: %+v",
+			dsInfo.Info.Url, hostRef.Value, hostMo.Parent.Value, segment)
+	} else {
+		segment[v1.LabelHostname] = hostname
+		log.Infof("host-local datastore %q resolved to host %q (node %q) in cluster %q, topology: %+v",
+			dsInfo.Info.Url, hostRef.Value, hostname, hostMo.Parent.Value, segment)
+	}
+	return []map[string]string{segment}, hostMoID, nil
+}
+
+// setHostLocalPVMetadata records the backing host of a host-local volume on a PV.
+func setHostLocalPVMetadata(pv *v1.PersistentVolume, hostMoID string) {
+	if pv.Annotations == nil {
+		pv.Annotations = make(map[string]string)
+	}
+	pv.Annotations[common.AnnPodVMHostPinned] = hostMoID
+	if pv.Spec.CSI.VolumeAttributes == nil {
+		pv.Spec.CSI.VolumeAttributes = make(map[string]string)
+	}
+	pv.Spec.CSI.VolumeAttributes[common.AnnESXiHostMoID] = hostMoID
+}
+
+// pvHostnameAffinity returns the kubernetes.io/hostname values that a PV's required node affinity
+// selects, or nil when it has no hostname term.
+func pvHostnameAffinity(pv *v1.PersistentVolume) []string {
+	if pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
+		return nil
+	}
+	var hostnames []string
+	for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
+		for _, expr := range term.MatchExpressions {
+			if expr.Key == v1.LabelHostname {
+				hostnames = append(hostnames, expr.Values...)
+			}
+		}
+	}
+	return hostnames
+}
+
+// needsAnnotation reports whether obj still needs annotation key=value: it returns add=true when
+// the annotation is missing, so the caller must add it, and false when it is already set to value.
+// It fails when the annotation is set to a different value: the object then records a different
+// host than the one the volume lives on, and overwriting it would silently move the pin.
+func needsAnnotation(obj metav1.Object, key, value string) (add bool, err error) {
+	current, ok := obj.GetAnnotations()[key]
+	if !ok || current == "" {
+		return true, nil
+	}
+	if current != value {
+		return false, fmt.Errorf("%q has annotation %s=%q, but the volume lives on host %q",
+			obj.GetName(), key, current, value)
+	}
+	return false, nil
+}
+
+// annotationPatch returns a merge patch that sets a single annotation.
+func annotationPatch(key, value string) ([]byte, error) {
+	return json.Marshal(map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"annotations": map[string]string{key: value},
+		},
+	})
+}
+
+// ensureHostLocalPinOnPV adds the host pin annotation to a host-local PV that already exists, for
+// example one created before the pin was introduced.
+func ensureHostLocalPinOnPV(ctx context.Context, k8sclient clientset.Interface, pv *v1.PersistentVolume,
+	hostMoID string) (*v1.PersistentVolume, error) {
+	log := logger.GetLogger(ctx)
+	add, err := needsAnnotation(pv, common.AnnPodVMHostPinned, hostMoID)
+	if err != nil || !add {
+		return pv, err
+	}
+	patchBytes, err := annotationPatch(common.AnnPodVMHostPinned, hostMoID)
+	if err != nil {
+		return pv, err
+	}
+	patched, err := k8sclient.CoreV1().PersistentVolumes().Patch(ctx, pv.Name, types.MergePatchType,
+		patchBytes, metav1.PatchOptions{})
+	if err != nil {
+		return pv, fmt.Errorf("failed to add annotation %s to PV %s: %w", common.AnnPodVMHostPinned, pv.Name, err)
+	}
+	log.Infof("Added annotation %s=%s to existing PV %s", common.AnnPodVMHostPinned, hostMoID, pv.Name)
+	return patched, nil
 }
 
 // buildNodeAffinityFromSegments builds a PV VolumeNodeAffinity from topology segments.
 // Each segment contributes one NodeSelectorTerm whose match expressions require every
-// segment key to equal its value (In operator), so both the zone and hostname keys of a
-// host-local segment become required node-selector terms on the PV.
+// segment key to equal its value (In operator).
 func buildNodeAffinityFromSegments(segments []map[string]string) *v1.VolumeNodeAffinity {
 	if len(segments) == 0 {
 		return nil
@@ -260,9 +355,12 @@ func buildNodeAffinityFromSegments(segments []map[string]string) *v1.VolumeNodeA
 // on the just-registered FCD when the PVC was created by VM Operator with a
 // VirtualMachine DataSourceRef and the matching volume entry on the VM has
 // removable=false. CNS automatically sets keepAfterDeleteVm on every newly
-// registered FCD; for non-removable VM-imported PVCs we want the FCD lifecycle
-// to be governed by the PVC, not by the consuming VM, so we clear the flag
-// after registration.
+// registered FCD, which makes the disk survive deletion of the VM it is attached
+// to. A non-removable disk of a VM-imported PVC should instead be deleted with
+// its VM, the same as a native VM disk, so we clear the flag after registration.
+// The PVC is removed at the same time, because VM Operator owns it through the
+// VirtualMachine. While the flag is still set, deleting the VM preserves the FCD
+// and leaves the VM home directory behind on the datastore.
 //
 // The clear is performed via the VSLM endpoint (UnprotectVolumeFromVMDeletion),
 // which is broadly available on older vSphere as well; no FSS gate is required.
@@ -291,6 +389,12 @@ func clearKeepAfterDeleteVmIfNonRemovable(ctx context.Context, c ctrlruntimeclie
 		return pvc, nil
 	}
 
+	// This marker is written only after VSLM successfully clears the flag.
+	// Reuse it after retries/restarts; conditions are informational, not checkpoints.
+	if pvc.Annotations[common.AnnVMDeleteProtectionCleared] == "true" {
+		return pvc, nil
+	}
+
 	vm := &vmoperatortypes.VirtualMachine{}
 	if err := c.Get(ctx, ctrlruntimeclient.ObjectKey{
 		Namespace: namespace,
@@ -316,8 +420,12 @@ func clearKeepAfterDeleteVmIfNonRemovable(ctx context.Context, c ctrlruntimeclie
 
 	log.Infof("Clearing keepAfterDeleteVm for volumeID %s (PVC %s/%s mounted as non-removable on VM %s)",
 		volumeID, pvc.Namespace, pvc.Name, vm.Name)
-	if err := volumeManager.UnprotectVolumeFromVMDeletion(ctx, volumeID); err != nil {
-		return pvc, fmt.Errorf("failed to clear keepAfterDeleteVm for volumeID %s: %v", volumeID, err)
+	started := time.Now()
+	err := volumeManager.UnprotectVolumeFromVMDeletion(ctx, volumeID)
+	log.Infof("keepAfterDeleteVm clear attempt for volumeID %s took %s (success=%t)",
+		volumeID, time.Since(started), err == nil)
+	if err != nil {
+		return pvc, fmt.Errorf("failed to clear keepAfterDeleteVm for volumeID %s: %w", volumeID, err)
 	}
 
 	// Set annotation to indicate keepAfterDeleteVm has been cleared.
@@ -331,12 +439,30 @@ func clearKeepAfterDeleteVmIfNonRemovable(ctx context.Context, c ctrlruntimeclie
 	}
 	pvcCopy.Annotations[common.AnnVMDeleteProtectionCleared] = "true"
 	if err := c.Patch(ctx, pvcCopy, ctrlruntimeclient.MergeFrom(original)); err != nil {
-		return pvc, fmt.Errorf("failed to set %s annotation on PVC %s/%s: %v",
-			common.AnnVMDeleteProtectionCleared, pvc.Namespace, pvc.Name, err)
+		return pvc, fmt.Errorf("%w: failed to set %s annotation on PVC %s/%s: %w",
+			errPersistVMDeleteProtection, common.AnnVMDeleteProtectionCleared, pvc.Namespace, pvc.Name, err)
 	}
 	log.Infof("Set %s annotation on PVC %s/%s",
 		common.AnnVMDeleteProtectionCleared, pvc.Namespace, pvc.Name)
 	return pvcCopy, nil
+}
+
+// normalizedVolumeID returns CnsRegisterVolume.Spec.VolumeID in the canonical
+// form CNS uses: a lowercase, trimmed UUID. The CRD accepts upper-case hex, but
+// CNS returns lowercase IDs and the PV name derived from the ID must be a valid
+// lowercase Kubernetes name, so every use of the typed ID goes through here.
+func normalizedVolumeID(instance *cnsregistervolumev1alpha1.CnsRegisterVolume) string {
+	return strings.ToLower(strings.TrimSpace(instance.Spec.VolumeID))
+}
+
+// cnsVolumeID returns CnsRegisterVolume.Spec.VolumeID, trimmed but otherwise as
+// the user wrote it, for requests sent to CNS. A CNS that predates
+// case-insensitive volume IDs matches IDs exactly, so the spelling it is sent
+// must stay the one the user supplied; a current CNS accepts any spelling and
+// answers in lower case. Use normalizedVolumeID for everything local: the PV
+// name, CR names, labels, locks and comparisons.
+func cnsVolumeID(instance *cnsregistervolumev1alpha1.CnsRegisterVolume) string {
+	return strings.TrimSpace(instance.Spec.VolumeID)
 }
 
 // scParamStoragePolicyID is the StorageClass parameter key under which Supervisor
@@ -366,7 +492,7 @@ func getStoragePolicyIDForStorageClass(ctx context.Context, k8sClient clientset.
 		return "", fmt.Errorf("StorageClass %q uses WaitForFirstConsumer binding, which is not valid "+
 			"for CnsRegisterVolume; use the corresponding Immediate-binding StorageClass instead", scName)
 	}
-	policyID := sc.Parameters[scParamStoragePolicyID]
+	policyID := common.GetStoragePolicyIDFromParams(sc.Parameters)
 	if policyID == "" {
 		return "", fmt.Errorf("StorageClass %q has no %s parameter", scName, scParamStoragePolicyID)
 	}
@@ -378,11 +504,28 @@ func constructCreateSpecForInstance(ctx context.Context, r *ReconcileCnsRegister
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume,
 	host commontypes.FQDN, useSupervisorId bool) (*cnstypes.CnsVolumeCreateSpec, error) {
 	var volumeName string
-	if instance.Spec.VolumeID != "" {
-		volumeName = staticPvNamePrefix + instance.Spec.VolumeID
+	if normalizedVolumeID(instance) != "" {
+		volumeName = staticPvNamePrefix + normalizedVolumeID(instance)
 	} else {
-		id, _ := uuid.NewUUID()
-		volumeName = staticPvNamePrefix + id.String()
+		// Derive the name from the CR UID rather than a fresh random one.
+		//
+		// The name is the only handle on a volume whose CreateVolume task has
+		// been lost -- a crash between submitting the task and recording its
+		// ID, or a task that aged out of vCenter. With a random name per
+		// attempt, two attempts for the same CR are unrelatable, so a volume
+		// created by the first attempt can never be found by the second and
+		// would leak. Keying on the CR UID makes every attempt for one CR use
+		// the same name, so the volume can be looked up and reused or cleaned
+		// up. The UID also keeps the name unique across a delete and recreate
+		// of the same CR name.
+		if instance.UID != "" {
+			volumeName = staticPvNamePrefix + string(instance.UID)
+		} else {
+			// No UID should not happen for a CR read from the API server, but
+			// fall back rather than emit a name that collides across CRs.
+			id, _ := uuid.NewUUID()
+			volumeName = staticPvNamePrefix + id.String()
+		}
 	}
 	var clusterIDForVolumeMetadata string
 	if useSupervisorId {
@@ -401,20 +544,20 @@ func constructCreateSpecForInstance(ctx context.Context, r *ReconcileCnsRegister
 			ContainerCluster: containerCluster,
 		},
 	}
-	if instance.Spec.VolumeID != "" && instance.Spec.DiskURLPath != "" &&
+	if normalizedVolumeID(instance) != "" && instance.Spec.DiskURLPath != "" &&
 		isVSphereDPLPModernAppEnabled {
 		// Both fields supplied and VSphereDPLPModernApp WCP capability is active:
 		// CNS locates the VMDK by URL and stamps the provided UUID onto it
 		// (VKSRegisterVolume restore path — ss-metadata-manager supplies both fields).
 		// Guard is required: older vCenters do not support this combination and would
 		// return an error.
-		createSpec.VolumeId = &cnstypes.CnsVolumeId{Id: instance.Spec.VolumeID}
+		createSpec.VolumeId = &cnstypes.CnsVolumeId{Id: cnsVolumeID(instance)}
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
 			BackingDiskUrlPath: instance.Spec.DiskURLPath,
 		}
-	} else if instance.Spec.VolumeID != "" {
+	} else if normalizedVolumeID(instance) != "" {
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
-			BackingDiskId: instance.Spec.VolumeID,
+			BackingDiskId: cnsVolumeID(instance),
 		}
 	} else if instance.Spec.DiskURLPath != "" {
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
@@ -740,47 +883,6 @@ func getPersistentVolumeClaimSpec(ctx context.Context, name string, namespace st
 		annotations[common.AnnKeyBackingDiskType] = instance.Spec.BackingType
 	}
 	return claim, nil
-}
-
-// isPVCBound return true if the PVC is bound before timeout.
-// Otherwise, return false.
-func isPVCBound(ctx context.Context, client clientset.Interface, claim *v1.PersistentVolumeClaim,
-	timeout time.Duration) (bool, error) {
-	log := logger.GetLogger(ctx)
-	pvcName := claim.Name
-	ns := claim.Namespace
-	timeoutSeconds := int64(timeout.Seconds())
-
-	log.Infof("Waiting up to %d seconds for PersistentVolumeClaim %v in namespace %s to have phase %s",
-		timeoutSeconds, pvcName, ns, v1.ClaimBound)
-	watchClaim, err := client.CoreV1().PersistentVolumeClaims(ns).Watch(
-		ctx,
-		metav1.ListOptions{
-			FieldSelector:  fields.OneTermEqualSelector("metadata.name", pvcName).String(),
-			TimeoutSeconds: &timeoutSeconds,
-			Watch:          true,
-		})
-	if err != nil {
-		errMsg := fmt.Errorf("failed to watch PersistentVolumeClaim %s with Error: %v", pvcName, err)
-		log.Error(errMsg)
-		return false, errMsg
-	}
-	defer watchClaim.Stop()
-
-	for event := range watchClaim.ResultChan() {
-		pvc, ok := event.Object.(*v1.PersistentVolumeClaim)
-		if !ok {
-			continue
-		}
-		log.Debugf("PersistentVolumeClaim %s in namespace %s is in state %s. Received event %v",
-			pvcName, ns, pvc.Status.Phase, event)
-		if pvc.Status.Phase == v1.ClaimBound && pvc.Name == pvcName {
-			log.Infof("PersistentVolumeClaim %s in namespace %s is in state %s", pvcName, ns, pvc.Status.Phase)
-			return true, nil
-		}
-	}
-	return false, fmt.Errorf("persistentVolumeClaim %s in namespace %s not in phase %s within %d seconds",
-		pvcName, ns, v1.ClaimBound, timeoutSeconds)
 }
 
 // setBackingDiskAnnotation checks if the backing disk annotation on the PVC matches

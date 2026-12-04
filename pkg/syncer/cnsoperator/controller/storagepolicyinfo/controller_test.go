@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	clusterspiv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/clusterstoragepolicyinfo/v1alpha1"
@@ -66,12 +67,14 @@ func TestReconcile_ClusterSPIIdentityGate(t *testing.T) {
 		volumeClassName string
 		deleted         bool
 		requeue         bool
+		existing        bool
 		create          bool
 	}{
 		{name: "missing ClusterSPI retries", missing: true, requeue: true},
+		{name: "missing ClusterSPI removes existing SPI and retries", missing: true, existing: true, requeue: true},
 		{name: "unresolved identity retries", requeue: true},
 		{name: "deleted policy skips", deleted: true},
-		{name: "deleted policy with stale volumeClassName skips", deleted: true, volumeClassName: "gold"},
+		{name: "deleted policy removes existing SPI", deleted: true, volumeClassName: "gold", existing: true},
 		{name: "upgraded alias skips", volumeClassName: "silver"},
 		{name: "canonical identity creates SPI", volumeClassName: "gold", create: true},
 	} {
@@ -87,6 +90,11 @@ func TestReconcile_ClusterSPIIdentityGate(t *testing.T) {
 				cspi.Status.VolumeClassName = tc.volumeClassName
 				cspi.Status.StoragePolicyDeleted = tc.deleted
 				objects = append(objects, cspi)
+			}
+			if tc.existing {
+				objects = append(objects, &spiv1alpha1.StoragePolicyInfo{
+					ObjectMeta: metav1.ObjectMeta{Name: "gold", Namespace: "ns1"},
+				})
 			}
 			cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
 				WithStatusSubresource(&clusterspiv1alpha1.ClusterStoragePolicyInfo{}).Build()
@@ -110,9 +118,9 @@ func TestReconcile_ClusterSPIIdentityGate(t *testing.T) {
 				assert.Empty(t, list.Items)
 			}
 
-			// The queued request must succeed once identity is published, without
-			// needing a ClusterSPI watch or waiting for periodic full sync.
-			if tc.requeue {
+			// A retried request must succeed once the ClusterSPI exists with its identity
+			// published, without needing a ClusterSPI watch.
+			if tc.requeue || tc.missing {
 				if tc.missing {
 					cspi := testCanonicalClusterSPI("gold")
 					require.NoError(t, cli.Create(ctx, cspi))
@@ -131,6 +139,40 @@ func TestReconcile_ClusterSPIIdentityGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestClusterSPIPredicates verifies that only a transition to StoragePolicyDeleted, or a
+// ClusterSPI deletion, enqueues namespace-scoped SPI reconciles.
+func TestClusterSPIPredicates(t *testing.T) {
+	newCSPI := func(deleted bool) *clusterspiv1alpha1.ClusterStoragePolicyInfo {
+		cspi := testCanonicalClusterSPI("gold")
+		cspi.Status.StoragePolicyDeleted = deleted
+		return cspi
+	}
+	p := clusterSPIPredicates()
+
+	assert.False(t, p.Create(event.CreateEvent{Object: newCSPI(false)}), "create must be ignored")
+	assert.False(t, p.Create(event.CreateEvent{Object: newCSPI(true)}), "create must be ignored")
+
+	for _, tc := range []struct {
+		name     string
+		old, new client.Object
+		want     bool
+	}{
+		{name: "transition to deleted", old: newCSPI(false), new: newCSPI(true), want: true},
+		{name: "already deleted", old: newCSPI(true), new: newCSPI(true)},
+		{name: "not deleted", old: newCSPI(false), new: newCSPI(false)},
+		{name: "deleted flag cleared", old: newCSPI(true), new: newCSPI(false)},
+		{name: "wrong old type", old: &spiv1alpha1.StoragePolicyInfo{}, new: newCSPI(true)},
+		{name: "wrong new type", old: newCSPI(false), new: &spiv1alpha1.StoragePolicyInfo{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, p.Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new}))
+		})
+	}
+
+	assert.True(t, p.Delete(event.DeleteEvent{Object: newCSPI(false)}), "delete must be admitted")
+	assert.False(t, p.Delete(event.DeleteEvent{}), "delete without object must be ignored")
 }
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -324,6 +366,35 @@ func TestMapInfraSPItoSPI_NoMatchingStoragePolicyInfos(t *testing.T) {
 	}
 	reqs := r.mapInfraSPItoSPI(ctx, infraSPI)
 	assert.Empty(t, reqs)
+}
+
+func TestMapClusterSPItoSPIs_EnqueuesMatchingNamespaces(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	scheme := testScheme(t)
+	spi1 := &spiv1alpha1.StoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "gold", Namespace: "ns1"},
+	}
+	spi2 := &spiv1alpha1.StoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "gold", Namespace: "ns2"},
+	}
+	spiOther := &spiv1alpha1.StoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "silver", Namespace: "ns1"},
+	}
+	r := &ReconcileStoragePolicyInfo{
+		client: spiNameIndexer(t, scheme, spi1, spi2, spiOther),
+		scheme: scheme,
+	}
+	clusterSPI := &clusterspiv1alpha1.ClusterStoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "gold"},
+		Status: clusterspiv1alpha1.ClusterStoragePolicyInfoStatus{
+			StoragePolicyDeleted: true,
+		},
+	}
+
+	reqs := r.mapClusterSPItoSPIs(ctx, clusterSPI)
+	require.Len(t, reqs, 2)
+	names := []string{reqs[0].Namespace + "/" + reqs[0].Name, reqs[1].Namespace + "/" + reqs[1].Name}
+	assert.ElementsMatch(t, []string{"ns1/gold", "ns2/gold"}, names)
 }
 
 // newZone builds an unstructured Zone CR in the given namespace, matching the
@@ -1756,4 +1827,64 @@ func TestSyncTopologyFromInfraSPI_MarkerPolicy_FSSDisabled(t *testing.T) {
 	assert.Equal(t, "zonal", instance.Status.Topology.TopologyType)
 	assert.Equal(t, []string{"zone-a"}, instance.Status.Topology.AccessibleZones,
 		"with marker FSS off, the marker SPI must use the regular namespace-filtered zones")
+}
+
+func TestInfraSPIUpdateRelevant(t *testing.T) {
+	base := func() *infraspiv1alpha1.InfraStoragePolicyInfo {
+		return &infraspiv1alpha1.InfraStoragePolicyInfo{
+			ObjectMeta: metav1.ObjectMeta{Name: "p", ResourceVersion: "1"},
+			Status: infraspiv1alpha1.InfraStoragePolicyInfoStatus{
+				Topology: &infraspiv1alpha1.Topology{TopologyType: "zonal", AccessibleZones: []string{"zone-a"}},
+			},
+		}
+	}
+	observed := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	t.Run("capacity-only change is not relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		newObj.ResourceVersion = "2"
+		newObj.Status.ZoneCapacity = []infraspiv1alpha1.ZoneCapacity{{Zone: "zone-a"}}
+		newObj.Status.CapacityObservedTime = &observed
+		assert.False(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("capacity refresh over existing capacity is not relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		oldObj.Status.ZoneCapacity = []infraspiv1alpha1.ZoneCapacity{{Zone: "zone-a"}}
+		oldObj.Status.CapacityObservedTime = &observed
+		later := metav1.NewTime(observed.Add(time.Hour))
+		newObj.ResourceVersion = "2"
+		newObj.Status.CapacityObservedTime = &later
+		assert.False(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("topology change is relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		newObj.ResourceVersion = "2"
+		newObj.Status.Topology.AccessibleZones = []string{"zone-a", "zone-b"}
+		assert.True(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("topology change alongside capacity is relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		newObj.ResourceVersion = "2"
+		newObj.Status.Topology.AccessibleZones = nil
+		newObj.Status.CapacityObservedTime = &observed
+		assert.True(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("error change is relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		newObj.ResourceVersion = "2"
+		newObj.Status.Error = "boom"
+		assert.True(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("spec change is relevant", func(t *testing.T) {
+		oldObj, newObj := base(), base()
+		newObj.ResourceVersion = "2"
+		newObj.Spec.ClusterStoragePolicyInfoRef.Name = "other"
+		assert.True(t, infraSPIUpdateRelevant(oldObj, newObj))
+	})
+	t.Run("identical objects are not relevant", func(t *testing.T) {
+		assert.False(t, infraSPIUpdateRelevant(base(), base()))
+	})
+	t.Run("non-InfraStoragePolicyInfo objects are treated as relevant", func(t *testing.T) {
+		assert.True(t, infraSPIUpdateRelevant(&spiv1alpha1.StoragePolicyInfo{}, &spiv1alpha1.StoragePolicyInfo{}))
+	})
 }

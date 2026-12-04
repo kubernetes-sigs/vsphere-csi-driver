@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,7 +37,6 @@ import (
 	"github.com/fsnotify/fsnotify"
 	snapshotmetadataapi "github.com/kubernetes-csi/external-snapshot-metadata/pkg/api"
 	snapshotterClientSet "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"google.golang.org/grpc"
@@ -305,6 +303,13 @@ func (c *controller) Init(config *commonconfig.Config, version string) error {
 			common.VsanFileVolumeService, config.GC.Port, config.GC.Endpoint)
 	}
 	IsVsanFileVolumeServiceEnabled = vsanFileVolumeServicePVCSIFSS && vsanFileServiceEnabled
+	// The HostLocalStorage + PodVM v2 check reads cached Supervisor capabilities. Restart when a
+	// capability it still needs is enabled, so a guest upgraded before its Supervisor picks it up.
+	for _, capability := range commonco.HostLocalStorageAndPodVMV2CapabilitiesToWatchInGuest(ctx,
+		commonco.ContainerOrchestratorUtility) {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorGuest,
+			capability, config.GC.Port, config.GC.Endpoint)
+	}
 	if isWorkloadDomainIsolationSupported {
 		err := commonco.ContainerOrchestratorUtility.StartZonesInformer(ctx, c.restClientConfig, c.supervisorNamespace)
 		if err != nil {
@@ -364,15 +369,7 @@ func (c *controller) Init(config *commonconfig.Config, version string) error {
 	// Go module to keep the metrics http server running all the time.
 	go func() {
 		prometheus.CsiInfo.WithLabelValues(version).Set(1)
-		for {
-			log.Info("Starting the http server to expose Prometheus metrics..")
-			http.Handle("/metrics", promhttp.Handler())
-			err = http.ListenAndServe(":2112", nil)
-			if err != nil {
-				log.Warnf("Http server that exposes the Prometheus exited with err: %+v", err)
-			}
-			log.Info("Restarting http server to expose Prometheus metrics..")
-		}
+		prometheus.RunMetricsServer(ctx, ":2112")
 	}()
 	return nil
 }
@@ -449,11 +446,31 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// If thr reqeust failed due to object not found, "csi.fault.NotFound" will be return.
 		// For all other cases, the faultType will be set to "csi.fault.Internal" for now.
 		// Later we may need to define different csi faults.
+		// A "server" StorageClass parameter selects the vendored nfsdriver backend
+		// (pkg/csi/service/wcpguest/nfsdriver): the volume is created entirely within this
+		// guest cluster, with no Supervisor PVC and no Supervisor interaction at all. This
+		// check must run before validateGuestClusterCreateVolumeRequest, which whitelists
+		// StorageClass parameters for the normal Supervisor-proxy path and would otherwise
+		// reject "server"/"share" as unrecognized. The vendored nfsdriver validates its own
+		// parameters internally.
+		if hasNFSServerParam(req.GetParameters()) {
+			volumeType = prometheus.PrometheusFileVolumeType
+			return c.createGuestNFSVolume(ctx, req)
+		}
 		err := validateGuestClusterCreateVolumeRequest(ctx, req)
 		if err != nil {
 			log.Errorf("validation for CreateVolume Request: %+v has failed. Error: %+v",
 				logger.RedactCSIRequest(req), err)
 			return nil, csifault.CSIInvalidArgumentFault, err
+		}
+		// A guest NFS snapshot or volume exists only in this guest cluster, so it cannot seed a
+		// Supervisor-backed volume: the Supervisor PVC created below would reference a
+		// VolumeSnapshot that can never exist and stay Pending. Only an NFS StorageClass, handled
+		// above, can restore or clone it.
+		if srcID := guestNFSContentSourceID(req.GetVolumeContentSource()); srcID != "" {
+			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+				"volume content source %q is a guest NFS snapshot or volume; it can only be restored or "+
+					"cloned with a StorageClass that sets the \"server\" parameter", srcID)
 		}
 		isFileVolumeRequest := common.IsFileVolumeRequest(ctx, req.GetVolumeCapabilities())
 		if isFileVolumeRequest {
@@ -468,6 +485,13 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// PVC is bound.
 		isHostLocalStorageSupportFSSEnabled := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(ctx,
 			common.HostLocalStorageSupportFSS)
+		// isHostLocalStorageAndPodVMV2Enabled selects the HostLocalStorage + PodVM v2 request
+		// behavior. It is true only when all four switches are enabled: the host-local-storage-support
+		// and podvm-v2-support PVCSI FSSs and the supports_host_local_storage and supports_podvm_v2
+		// Supervisor capabilities. When false, host-local requests keep the HostLocalStorage
+		// behavior gated by isHostLocalStorageSupportFSSEnabled.
+		isHostLocalStorageAndPodVMV2Enabled := commonco.IsHostLocalStorageAndPodVMV2EnabledInGuest(ctx,
+			commonco.ContainerOrchestratorUtility)
 
 		// Get PVC name and disk size for the supervisor cluster
 		// We use default prefix 'pvc-' for pvc created in the guest cluster, it is mandatory.
@@ -657,6 +681,14 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 								logger.RedactCSIRequest(req))
 							return nil, csifault.CSIUnimplementedFault, status.Error(codes.Unimplemented, msg)
 						}
+						if isHostLocalStorageAndPodVMV2Enabled {
+							// HostLocalStorage + PodVM v2: the host key carries the ESXi host MoID,
+							// which the Supervisor resolves directly. Forward it unchanged.
+							translatedPreferred = append(translatedPreferred, t)
+							continue
+						}
+						// HostLocalStorage: the host key carries the Supervisor Node name, which the
+						// Supervisor expects as kubernetes.io/hostname.
 						translatedPreferred = append(translatedPreferred, &csi.Topology{
 							Segments: translateTopologyHostKey(t.Segments, common.GuestClusterTopologyLabelHost,
 								corev1.LabelHostname, true),
@@ -681,10 +713,10 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 					}
 				}
 
-				// Add CnsVolumeFinalizer to Supervisor PVC if SVPVCSnapshotProtectionFinalizer FSS is enabled
+				// Add CnsVolumeFinalizer to Supervisor PVC only if the supervisor also removes it on
+				// guest cluster deletion (see IsSVPVCSnapshotFinalizerAddEnabled).
 				finalizers := []string{}
-				if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-					common.SVPVCSnapshotProtectionFinalizer) {
+				if commonco.IsSVPVCSnapshotFinalizerAddEnabled(ctx, commonco.ContainerOrchestratorUtility) {
 					finalizers = append(finalizers, cnsoperatortypes.CNSVolumeFinalizer)
 				}
 
@@ -841,6 +873,9 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			// (e.g. on an idempotent retry against an already-bound PVC, or if the
 			// FSS/capability was toggled off after the volume was created) would misrepresent
 			// it and could let Kubernetes schedule the pod where the volume can't attach.
+			// A HostLocalStorage + PodVM v2 volume already carries the host MoID under the VKS
+			// host key (see generateVolumeAccessibleTopologyFromPVCAnnotation), so the
+			// translation leaves it unchanged.
 			for _, topoSegments := range accessibleTopologies {
 				volumeTopology := &csi.Topology{
 					Segments: translateTopologyHostKey(topoSegments, corev1.LabelHostname,
@@ -899,6 +934,10 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 			log.Error(msg)
 			return nil, csifault.CSIInvalidArgumentFault, err
 		}
+		if IsGuestNFSVolumeID(req.VolumeId) {
+			volumeType = prometheus.PrometheusFileVolumeType
+			return c.deleteGuestNFSVolume(ctx, req)
+		}
 		// Retrieve Supervisor PVC
 		svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
 			ctx, req.VolumeId, metav1.GetOptions{})
@@ -917,33 +956,33 @@ func (c *controller) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequ
 		if isFileVolumeAccessMode(svPVC.Spec.AccessModes) {
 			volumeType = prometheus.PrometheusFileVolumeType
 		}
-		// Remove the finalizer before deleting the Supervisor PVC if SVPVCSnapshotProtectionFinalizer FSS is enabled
-		if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) {
-			for i, finalizer := range svPVC.ObjectMeta.Finalizers {
-				if finalizer == cnsoperatortypes.CNSVolumeFinalizer {
-					log.Infof("Removing %q finalizer from PersistentVolumeClaim with name: %q on namespace: %q",
-						cnsoperatortypes.CNSVolumeFinalizer, svPVC.Name, svPVC.Namespace)
-					original := svPVC.DeepCopy()
-					svPVC.ObjectMeta.Finalizers = slices.Delete(svPVC.ObjectMeta.Finalizers, i, i+1)
+		// Always remove the CNS finalizer before deleting the Supervisor PVC, if present.
+		// This is not gated by FSS: the finalizer may have been added earlier (older TKR, or before
+		// an FSS change), and leaving it would block the delete.
+		for i, finalizer := range svPVC.ObjectMeta.Finalizers {
+			if finalizer == cnsoperatortypes.CNSVolumeFinalizer {
+				log.Infof("Removing %q finalizer from PersistentVolumeClaim with name: %q on namespace: %q",
+					cnsoperatortypes.CNSVolumeFinalizer, svPVC.Name, svPVC.Namespace)
+				original := svPVC.DeepCopy()
+				svPVC.ObjectMeta.Finalizers = slices.Delete(svPVC.ObjectMeta.Finalizers, i, i+1)
 
-					// Create controller-runtime client for patching
-					supervisorRuntimeClient, err := client.New(c.restClientConfig, client.Options{})
-					if err != nil {
-						msg := fmt.Sprintf("failed to create controller-runtime client for supervisor cluster. Error: %+v", err)
-						log.Error(msg)
-						return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
-					}
-
-					// Patch the instance after removing finalizer
-					err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
-					if err != nil {
-						msg := fmt.Sprintf("failed to patch supervisor PVC %q in %q namespace. Error: %+v",
-							req.VolumeId, c.supervisorNamespace, err)
-						log.Error(msg)
-						return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
-					}
-					break
+				// Create controller-runtime client for patching
+				supervisorRuntimeClient, err := client.New(c.restClientConfig, client.Options{})
+				if err != nil {
+					msg := fmt.Sprintf("failed to create controller-runtime client for supervisor cluster. Error: %+v", err)
+					log.Error(msg)
+					return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 				}
+
+				// Patch the instance after removing finalizer
+				err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
+				if err != nil {
+					msg := fmt.Sprintf("failed to patch supervisor PVC %q in %q namespace. Error: %+v",
+						req.VolumeId, c.supervisorNamespace, err)
+					log.Error(msg)
+					return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
+				}
+				break
 			}
 		}
 
@@ -1021,6 +1060,13 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 				logger.RedactCSIRequest(req), err)
 			log.Error(msg)
 			return nil, csifault.CSIInvalidArgumentFault, status.Error(codes.Internal, msg)
+		}
+
+		// A guest NFS volume (see createGuestNFSVolume) is not a Supervisor PVC: the node mounts
+		// it directly, so nothing is attached and the Supervisor must not be consulted.
+		if IsGuestNFSVolumeID(req.GetVolumeId()) {
+			volumeType = prometheus.PrometheusFileVolumeType
+			return publishGuestNFSVolume(ctx, req)
 		}
 
 		// File volumes support
@@ -1565,6 +1611,11 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 			return nil, csifault.CSIInvalidArgumentFault, err
 		}
 
+		if IsGuestNFSVolumeID(req.GetVolumeId()) {
+			volumeType = prometheus.PrometheusFileVolumeType
+			return unpublishGuestNFSVolume(ctx, req)
+		}
+
 		// Retrieve Supervisor PVC
 		svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
 			ctx, req.VolumeId, metav1.GetOptions{})
@@ -1890,6 +1941,11 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			return nil, csifault.CSIInvalidArgumentFault, err
 		}
 
+		if IsGuestNFSVolumeID(req.GetVolumeId()) {
+			volumeType = prometheus.PrometheusFileVolumeType
+			return expandGuestNFSVolume(ctx, req)
+		}
+
 		volumeID := req.GetVolumeId()
 		volSizeBytes := int64(req.GetCapacityRange().GetRequiredBytes())
 
@@ -2054,6 +2110,9 @@ func (c *controller) ValidateVolumeCapabilities(ctx context.Context, req *csi.Va
 
 	log := logger.GetLogger(ctx)
 	log.Infof("ValidateVolumeCapabilities: called with args %+v", logger.RedactCSIRequest(req))
+	if IsGuestNFSVolumeID(req.GetVolumeId()) {
+		return validateGuestNFSVolumeCapabilities(ctx, req)
+	}
 	volCaps := req.GetVolumeCapabilities()
 	var confirmed *csi.ValidateVolumeCapabilitiesResponse_Confirmed
 	if err := common.IsValidVolumeCapabilities(ctx, volCaps); err == nil {
@@ -2150,6 +2209,11 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 	start := time.Now()
 	volumeType := prometheus.PrometheusBlockVolumeType
 	log.Infof("CreateSnapshot: called with args %+v", logger.RedactCSIRequest(req))
+	// Snapshots of a guest NFS volume are taken by the vendored driver on the NFS server, not on
+	// the Supervisor, so they do not depend on the Supervisor's block volume snapshot feature.
+	if IsGuestNFSVolumeID(req.GetSourceVolumeId()) {
+		return createGuestNFSSnapshot(ctx, req)
+	}
 	isBlockVolumeSnapshotWCPEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 		common.BlockVolumeSnapshot)
 	if !isBlockVolumeSnapshotWCPEnabled {
@@ -2211,13 +2275,16 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 				}
 				labels := make(map[string]string)
 				finalizers := []string{}
-				// Add CnsSnapshotFinalizer and TKC label to Supervisor snapshot
-				// if SVPVCSnapshotProtectionFinalizer FSS is enabled
+				// Add TKC label to Supervisor snapshot if SVPVCSnapshotProtectionFinalizer FSS is enabled.
+				// Add CnsSnapshotFinalizer only if the supervisor also removes it on guest cluster
+				// deletion (see IsSVPVCSnapshotFinalizerAddEnabled).
 				if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 					common.SVPVCSnapshotProtectionFinalizer) {
 					key := fmt.Sprintf("%s/%s", c.tanzukubernetesClusterName, c.guestClusterDist)
 					labels[key] = c.tanzukubernetesClusterUID
-					finalizers = append(finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+					if commonco.IsSVPVCSnapshotFinalizerAddEnabled(ctx, commonco.ContainerOrchestratorUtility) {
+						finalizers = append(finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
+					}
 				}
 				supVolumeSnapshot := constructVolumeSnapshotWithVolumeSnapshotClass(supervisorVolumeSnapshotName,
 					c.supervisorNamespace, supervisorVolumeSnapshotClass, supervisorPVCName, annotation,
@@ -2322,6 +2389,9 @@ func (c *controller) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshot
 	start := time.Now()
 	volumeType := prometheus.PrometheusBlockVolumeType
 	log.Infof("DeleteSnapshot: called with args %+v", logger.RedactCSIRequest(req))
+	if IsGuestNFSVolumeID(req.GetSnapshotId()) {
+		return deleteGuestNFSSnapshot(ctx, req)
+	}
 	isBlockVolumeSnapshotWCPEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot)
 	if !isBlockVolumeSnapshotWCPEnabled {
 		return nil, logger.LogNewErrorCode(log, codes.Unimplemented, "deleteSnapshot")
@@ -2343,26 +2413,25 @@ func (c *controller) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshot
 				return nil, status.Error(codes.Internal, msg)
 			}
 		}
-		// Remove the finalizer before deleting the Supervisor VolumeSnapshot,
-		// if SVPVCSnapshotProtectionFinalizer FSS is enabled
-		if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) {
-			for i, finalizer := range supervisorVolumeSnapshot.ObjectMeta.Finalizers {
-				if finalizer == cnsoperatortypes.CNSSnapshotFinalizer {
-					log.Infof("Removing %q finalizer from VolumeSnapshot with name: %q on namespace: %q",
-						cnsoperatortypes.CNSSnapshotFinalizer, supervisorVolumeSnapshotName, c.supervisorNamespace)
-					supervisorVolumeSnapshot.ObjectMeta.Finalizers =
-						slices.Delete(supervisorVolumeSnapshot.ObjectMeta.Finalizers, i, i+1)
-					// Update the instance after removing finalizer
-					_, err = c.supervisorSnapshotterClient.SnapshotV1().VolumeSnapshots(c.supervisorNamespace).
-						Update(ctx, supervisorVolumeSnapshot, metav1.UpdateOptions{})
-					if err != nil {
-						msg := fmt.Sprintf("failed to update supervisor VolumeSnapshot %q in %q namespace. Error: %+v",
-							supervisorVolumeSnapshotName, c.supervisorNamespace, err)
-						log.Error(msg)
-						return nil, status.Error(codes.Internal, msg)
-					}
-					break
+		// Always remove the CNS finalizer before deleting the Supervisor VolumeSnapshot, if present.
+		// This is not gated by FSS: the finalizer may have been added earlier (older TKR, or before
+		// an FSS change), and leaving it would block the delete.
+		for i, finalizer := range supervisorVolumeSnapshot.ObjectMeta.Finalizers {
+			if finalizer == cnsoperatortypes.CNSSnapshotFinalizer {
+				log.Infof("Removing %q finalizer from VolumeSnapshot with name: %q on namespace: %q",
+					cnsoperatortypes.CNSSnapshotFinalizer, supervisorVolumeSnapshotName, c.supervisorNamespace)
+				supervisorVolumeSnapshot.ObjectMeta.Finalizers =
+					slices.Delete(supervisorVolumeSnapshot.ObjectMeta.Finalizers, i, i+1)
+				// Update the instance after removing finalizer
+				_, err = c.supervisorSnapshotterClient.SnapshotV1().VolumeSnapshots(c.supervisorNamespace).
+					Update(ctx, supervisorVolumeSnapshot, metav1.UpdateOptions{})
+				if err != nil {
+					msg := fmt.Sprintf("failed to update supervisor VolumeSnapshot %q in %q namespace. Error: %+v",
+						supervisorVolumeSnapshotName, c.supervisorNamespace, err)
+					log.Error(msg)
+					return nil, status.Error(codes.Internal, msg)
 				}
+				break
 			}
 		}
 		log.Infof("Found the supervisor volumesnapshot %s/%s on the supervisor cluster",
@@ -2415,6 +2484,9 @@ func (c *controller) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRe
 	start := time.Now()
 	volumeType := prometheus.PrometheusBlockVolumeType
 	log.Infof("ListSnapshots: called with args %+v", logger.RedactCSIRequest(req))
+	if IsGuestNFSVolumeID(req.GetSnapshotId()) || IsGuestNFSVolumeID(req.GetSourceVolumeId()) {
+		return listGuestNFSSnapshots(ctx, req)
+	}
 	isBlockVolumeSnapshotEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot)
 	if !isBlockVolumeSnapshotEnabled {
 		return nil, logger.LogNewErrorCode(log, codes.Unimplemented, "listSnapshot")
@@ -2512,18 +2584,27 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 	if volumeID == "" {
 		return nil, logger.LogNewErrorCode(log, codes.InvalidArgument, "Volume ID must be provided")
 	}
-
-	// Resolve target VAC from the guest PVC
-	targetVAC, err := c.getTargetVACForVolume(ctx, volumeID)
-	if err != nil {
-		return nil, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to resolve target VAC for volume %s: %v", volumeID, err)
+	// A guest NFS volume has no Supervisor PVC whose VolumeAttributesClass could be changed.
+	// InvalidArgument lets external-resizer mark the modification infeasible instead of retrying.
+	if IsGuestNFSVolumeID(volumeID) {
+		return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"ControllerModifyVolume is not supported for guest NFS volume %q", volumeID)
 	}
 
+	// Resolve the target supervisor VAC from mutable_parameters, which csi-resizer sources from the
+	// parameters of the target guest VolumeAttributesClass. This matches how CreateVolume resolves it.
+	var targetVAC string
+	for param := range req.GetMutableParameters() {
+		if strings.ToLower(param) == common.AttributeSupervisorVolumeAttributesClass {
+			targetVAC = req.GetMutableParameters()[param]
+		}
+	}
 	if targetVAC == "" {
-		return nil, logger.LogNewErrorCode(log, codes.InvalidArgument,
-			"no VolumeAttributesClass specified in guest PVC")
+		return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"no VolumeAttributesClass specified: mutable_parameters must contain %q",
+			common.AttributeSupervisorVolumeAttributesClass)
 	}
+	log.Infof("Resolved target VAC %q for volume %q from mutable_parameters", targetVAC, volumeID)
 
 	// Get the supervisor PVC
 	svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
@@ -2597,34 +2678,6 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	log.Infof("Volume %s successfully modified to VAC %q", volumeID, targetVAC)
 	return &csi.ControllerModifyVolumeResponse{}, nil
-}
-
-// getTargetVACForVolume resolves the target VolumeAttributesClass name from the guest PVC.
-// It uses the in-memory volumeID→PVC cache (maintained by the PV informer) to avoid an
-// expensive List call, then fetches the guest PVC to read spec.volumeAttributesClassName.
-func (c *controller) getTargetVACForVolume(ctx context.Context, volumeID string) (string, error) {
-	log := logger.GetLogger(ctx)
-
-	// Look up the guest PVC name/namespace from the cache. The cache is populated by the
-	// PV informer and maps CSI volumeHandle → guest PVC, matching how the supervisor does it.
-	pvcName, pvcNamespace, exists := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(volumeID)
-	if !exists {
-		return "", fmt.Errorf("no guest PVC found for volume %q", volumeID)
-	}
-
-	pvc, err := c.guestClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(
-		ctx, pvcName, metav1.GetOptions{})
-	if err != nil {
-		return "", fmt.Errorf("failed to get guest PVC %s/%s: %v", pvcNamespace, pvcName, err)
-	}
-
-	if pvc.Spec.VolumeAttributesClassName == nil {
-		return "", nil // No VAC specified
-	}
-
-	log.Infof("Resolved target VAC %q for volume %q from guest PVC %s/%s",
-		*pvc.Spec.VolumeAttributesClassName, volumeID, pvcNamespace, pvcName)
-	return *pvc.Spec.VolumeAttributesClassName, nil
 }
 
 // waitForSupervisorPVCModifyVolume watches the supervisor PVC until modify volume completion or failure.
@@ -2824,13 +2877,18 @@ const (
 	// volumeKindFVSFile: no per-VM ACL/record exists; echoes the guest VolumeAttachment's
 	// node instead - not real detection.
 	volumeKindFVSFile
+	// volumeKindGuestNFS: a guest-local NFS volume (see nfsvolume.go). It has no Supervisor
+	// object of any kind and ControllerPublishVolume is a no-op for it, so, as for FVS, its
+	// published nodes are echoed from the guest VolumeAttachment - not real detection.
+	volumeKindGuestNFS
 )
 
 // ownedVolume represents a single entry in the ownership set, built by scanning guest
 // PersistentVolumes. Only volume handles that make it into this set are eligible to appear in
-// the response. kind starts out as volumeKindBlock or volumeKindLegacyFile from the ownership
-// pass (VolumeMode/access mode alone distinguishes block from file), and is refined to
-// volumeKindFVSFile by the classification pass, which needs the supervisor PVC's storage class.
+// the response. kind starts out as volumeKindGuestNFS (from the volume handle), volumeKindBlock
+// or volumeKindLegacyFile from the ownership pass (VolumeMode/access mode alone distinguishes
+// block from file), and a legacy file volume is refined to volumeKindFVSFile by the
+// classification pass, which needs the supervisor PVC's storage class.
 type ownedVolume struct {
 	kind          volumeKind
 	capacityBytes int64
@@ -2867,10 +2925,11 @@ type listVolumesCache struct {
 }
 
 // ListVolumes implements the CSI ListVolumes RPC for the guest (pvCSI) flavor, covering block
-// volumes, legacy file volumes and vSAN File Service (FVS) file volumes. It queries neither CNS
-// nor vCenter for this RPC, reading instead the same Kubernetes objects the attach path already
-// trusts. FVS file volumes get no genuine detection value: no per-node backend record exists
-// for them, so their published nodes are echoed straight from the guest VolumeAttachment.
+// volumes, legacy file volumes, vSAN File Service (FVS) file volumes and guest NFS volumes. It
+// queries neither CNS nor vCenter for this RPC, reading instead the same Kubernetes objects the
+// attach path already trusts. FVS file volumes and guest NFS volumes get no genuine detection
+// value: no per-node backend record exists for them, so their published nodes are echoed
+// straight from the guest VolumeAttachment.
 func (c *controller) ListVolumes(ctx context.Context, req *csi.ListVolumesRequest) (
 	*csi.ListVolumesResponse, error) {
 
@@ -3023,6 +3082,7 @@ func (c *controller) buildListVolumesCache(ctx context.Context) (*listVolumesCac
 	}
 	blockCount := countVolumesOfKind(owned, volumeKindBlock)
 	legacyFileCount := countVolumesOfKind(owned, volumeKindLegacyFile)
+	guestNFSCount := countVolumesOfKind(owned, volumeKindGuestNFS)
 
 	vmCount, faultType, err := c.addPublishedNodesFromVMs(ctx, owned)
 	if err != nil {
@@ -3048,9 +3108,12 @@ func (c *controller) buildListVolumesCache(ctx context.Context) (*listVolumesCac
 	}
 
 	// fvsCount is always 0 when the FSS is off, since classifyFileVolumes never reclassifies
-	// anything to volumeKindFVSFile in that case, so this also covers the FSS gate.
-	if fvsCount > 0 {
-		if err := c.addPublishedNodesForFVSFileVolumes(ctx, owned); err != nil {
+	// anything to volumeKindFVSFile in that case, so this also covers the FSS gate. Guest NFS
+	// volumes are listed whether or not the guest-nfs-volume FSS is on: like the rest of the
+	// serving path, ListVolumes must keep reporting volumes that already exist, or
+	// external-attacher would mark their VolumeAttachments detached.
+	if fvsCount > 0 || guestNFSCount > 0 {
+		if err := c.addPublishedNodesFromVolumeAttachments(ctx, owned); err != nil {
 			return nil, csifault.CSIInternalFault, err
 		}
 	}
@@ -3064,9 +3127,9 @@ func (c *controller) buildListVolumesCache(ctx context.Context) (*listVolumesCac
 	// real drop (e.g. a scale-down) and never recover.
 
 	c.listVolumesGeneration++
-	log.Infof("ListVolumes: rebuilt cache generation %d: owned=%d (block=%d fvsFile=%d) vms=%d entries=%d "+
-		"publishedPairs=%d", c.listVolumesGeneration, len(owned), blockCount, fvsCount, vmCount, len(entries),
-		pairCount)
+	log.Infof("ListVolumes: rebuilt cache generation %d: owned=%d (block=%d fvsFile=%d guestNFS=%d) vms=%d "+
+		"entries=%d publishedPairs=%d", c.listVolumesGeneration, len(owned), blockCount, fvsCount, guestNFSCount,
+		vmCount, len(entries), pairCount)
 
 	return &listVolumesCache{
 		generation: c.listVolumesGeneration,
@@ -3120,11 +3183,16 @@ func (c *controller) listOwnedVolumes(ctx context.Context) (
 			// (IsValidVolumeCapabilities), but a statically provisioned PV could still carry
 			// that combination; treat any Block-mode PV as a block volume.
 			isBlockVolumeMode := pv.Spec.VolumeMode != nil && *pv.Spec.VolumeMode == corev1.PersistentVolumeBlock
+			handle := pv.Spec.CSI.VolumeHandle
 			kind := volumeKindBlock
-			if !isBlockVolumeMode && isFileVolumeAccessMode(pv.Spec.AccessModes) {
+			switch {
+			case IsGuestNFSVolumeID(handle):
+				// Never in VirtualMachine.Status.Volumes nor backed by a CnsFileAccessConfig,
+				// whatever its access mode.
+				kind = volumeKindGuestNFS
+			case !isBlockVolumeMode && isFileVolumeAccessMode(pv.Spec.AccessModes):
 				kind = volumeKindLegacyFile
 			}
-			handle := pv.Spec.CSI.VolumeHandle
 			if existing, exists := owned[handle]; exists {
 				if existing.bound || pv.Status.Phase != corev1.VolumeBound {
 					log.Warnf("ListVolumes: volume handle %q owned by more than one guest "+
@@ -3191,11 +3259,11 @@ func (c *controller) addPublishedNodesFromVMs(ctx context.Context, owned map[str
 				continue
 			}
 			if ov.kind != volumeKindBlock {
-				// File volumes are never represented in VirtualMachine.Status.Volumes; a
-				// handle collision here would mean a file volume's supervisor PVC name
-				// coincides with an unrelated block disk entry.
+				// File and guest NFS volumes are never represented in
+				// VirtualMachine.Status.Volumes; a handle collision here would mean such a
+				// volume's handle coincides with an unrelated block disk entry.
 				log.Warnf("ListVolumes: volume handle %q appears in VirtualMachine.Status.Volumes "+
-					"but is classified as a file volume; ignoring this entry", name)
+					"but is not classified as a block volume; ignoring this entry", name)
 				continue
 			}
 			ov.nodes = appendUniqueNode(ov.nodes, vm.Name)
@@ -3241,7 +3309,7 @@ func (c *controller) classifyFileVolumes(ctx context.Context, owned map[string]*
 		for i := range pvcList.Items {
 			pvc := &pvcList.Items[i]
 			ov, ok := owned[pvc.Name]
-			if !ok || ov.kind == volumeKindBlock {
+			if !ok || ov.kind != volumeKindLegacyFile {
 				continue
 			}
 			if common.IsFVSPersistentVolumeClaim(pvc) {
@@ -3294,11 +3362,12 @@ func (c *controller) addPublishedNodesForLegacyFileVolumes(ctx context.Context, 
 	return nil
 }
 
-// addPublishedNodesForFVSFileVolumes lists guest VolumeAttachment objects and, for each owned
-// FVS file volume, copies the node name straight from the matching VolumeAttachment. FVS
-// volumes have no per-node backend record - the export is reachable VPC-wide without a
-// per-VM ACL - so this is a deliberate echo, not an independent check, logged distinctly so
-// it isn't mistaken for real detection coverage.
+// addPublishedNodesFromVolumeAttachments lists guest VolumeAttachment objects and, for each owned
+// FVS file volume or guest NFS volume, copies the node name straight from the matching
+// VolumeAttachment. Neither kind has a per-node backend record - an FVS export is reachable
+// VPC-wide without a per-VM ACL, and a guest NFS volume is mounted straight from its server with
+// a no-op ControllerPublishVolume - so this is a deliberate echo, not an independent check,
+// logged distinctly so it isn't mistaken for real detection coverage.
 //
 // VolumeAttachment.Spec.Source.PersistentVolumeName is the guest PersistentVolume's Name, not
 // the CNS volume handle owned is keyed by, so matching requires a PV-name index over the owned
@@ -3310,26 +3379,27 @@ func (c *controller) addPublishedNodesForLegacyFileVolumes(ctx context.Context, 
 //
 // Uses the guest's own VolumeAttachments directly rather than GetNodesForVolumes, which isn't
 // wired up for the guest flavor today.
-func (c *controller) addPublishedNodesForFVSFileVolumes(ctx context.Context, owned map[string]*ownedVolume) error {
+func (c *controller) addPublishedNodesFromVolumeAttachments(ctx context.Context,
+	owned map[string]*ownedVolume) error {
 	log := logger.GetLogger(ctx)
 	listCtx, cancel := context.WithTimeout(ctx, listVolumesListTimeout)
 	defer cancel()
 
 	vaList, err := c.guestClient.StorageV1().VolumeAttachments().List(listCtx, metav1.ListOptions{})
 	if err != nil {
-		msg := fmt.Sprintf("failed to list guest VolumeAttachments for the FVS file volume echo path: %v", err)
+		msg := fmt.Sprintf("failed to list guest VolumeAttachments for the FVS/guest NFS echo path: %v", err)
 		log.Error(msg)
 		return status.Error(codes.Internal, msg)
 	}
 
-	fvsByPVName := make(map[string]*ownedVolume, len(owned))
+	echoedByPVName := make(map[string]*ownedVolume, len(owned))
 	for _, ov := range owned {
-		if ov.kind == volumeKindFVSFile && ov.pvName != "" {
-			fvsByPVName[ov.pvName] = ov
+		if (ov.kind == volumeKindFVSFile || ov.kind == volumeKindGuestNFS) && ov.pvName != "" {
+			echoedByPVName[ov.pvName] = ov
 		}
 	}
 
-	fvsPublished := 0
+	echoed := 0
 	for i := range vaList.Items {
 		va := &vaList.Items[i]
 		if va.Spec.Attacher != csitypes.Name || va.Spec.Source.PersistentVolumeName == nil {
@@ -3343,16 +3413,16 @@ func (c *controller) addPublishedNodesForFVSFileVolumes(ctx context.Context, own
 		if !va.Status.Attached {
 			continue
 		}
-		ov, ok := fvsByPVName[*va.Spec.Source.PersistentVolumeName]
+		ov, ok := echoedByPVName[*va.Spec.Source.PersistentVolumeName]
 		if !ok {
 			continue
 		}
 		ov.nodes = appendUniqueNode(ov.nodes, va.Spec.NodeName)
-		fvsPublished++
+		echoed++
 	}
-	if fvsPublished > 0 {
-		log.Infof("ListVolumes: reported %d FVS file volume(s) published by echoing their guest "+
-			"VolumeAttachment; this provides no detection value for that subset", fvsPublished)
+	if echoed > 0 {
+		log.Infof("ListVolumes: reported %d FVS file or guest NFS volume attachment(s) as published by "+
+			"echoing their guest VolumeAttachment; this provides no detection value for that subset", echoed)
 	}
 	return nil
 }

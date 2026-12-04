@@ -2,6 +2,7 @@ package wcp
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -19,6 +20,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
 )
 
 func TestIsSharedRawBlockRequest(t *testing.T) {
@@ -631,5 +633,184 @@ func TestResolveHostLocalAccessibleTopologySegments(t *testing.T) {
 		_, err := resolveHostLocalAccessibleTopologySegments(ctx, true,
 			[]vimtypes.ManagedObjectReference{hostRef1, hostRef2}, hostTopo, nil, "vol-1")
 		assert.Error(t, err)
+	})
+}
+
+// listVolumesInventoryCO keeps the RPC test independent of CNS and Kubernetes.
+type listVolumesInventoryCO struct {
+	commonco.COCommonInterface
+	owners map[string]string
+	err    error
+}
+
+func (f *listVolumesInventoryCO) GetNodeIDtoNameMap(context.Context) (map[string]string, error) {
+	return f.owners, f.err
+}
+func (f *listVolumesInventoryCO) GetFakeAttachedVolumes(_ context.Context, ids []string) map[string]bool {
+	result := make(map[string]bool)
+	for _, id := range ids {
+		result[id] = false
+	}
+	return result
+}
+func (f *listVolumesInventoryCO) GetNodesForVolumes(context.Context, []string) map[string][]string {
+	return nil
+}
+
+func TestListVolumesVirtualNodeOwnership(t *testing.T) {
+	original := commonco.ContainerOrchestratorUtility
+	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = original })
+	for _, mode := range []string{"all legacy", "mixed", "all virtual"} {
+		t.Run(mode, func(t *testing.T) {
+			owners := map[string]string{"host-1": "esx-node-1", "host-2": "esx-node-2", "host-3": "esx-node-3"}
+			if mode != "all legacy" {
+				owners["host-1"], owners["host-2"] = "virtual-node-domain-c1", "virtual-node-domain-c1"
+			}
+			if mode == "all virtual" {
+				owners["host-3"] = "virtual-node-domain-c1"
+			}
+			commonco.ContainerOrchestratorUtility = &listVolumesInventoryCO{owners: owners}
+			response, err := getVolumeIDToVMMap(context.Background(), []string{"vol-1", "vol-2", "vol-3"},
+				map[string]string{"vm-1": "host-1", "vm-2": "host-2", "vm-3": "host-3"},
+				map[string]string{"vol-1": "vm-1", "vol-2": "vm-2", "vol-3": "vm-3"})
+			assert.NoError(t, err)
+			assert.Len(t, response.GetEntries(), 3)
+			for _, entry := range response.GetEntries() {
+				host := map[string]string{"vol-1": "host-1", "vol-2": "host-2", "vol-3": "host-3"}[entry.Volume.VolumeId]
+				assert.Equal(t, []string{owners[host]}, entry.Status.PublishedNodeIds)
+			}
+		})
+	}
+}
+
+// A failure to resolve host ownership must fail ListVolumes. Answering from the dedicated
+// Nodes alone would publish a mixed cluster in which every VirtualNode volume looks detached,
+// which a consumer of published_node_ids can act on.
+func TestListVolumesInventoryFailure(t *testing.T) {
+	original := commonco.ContainerOrchestratorUtility
+	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = original })
+	commonco.ContainerOrchestratorUtility = &listVolumesInventoryCO{
+		// A mixed cluster whose dedicated Nodes resolved before the NodeMapping read failed.
+		owners: map[string]string{"host-3": "esx-node-3"},
+		err:    fmt.Errorf("cannot list NodeMapping resources: connection refused"),
+	}
+	response, err := getVolumeIDToVMMap(context.Background(), []string{"vol-1", "vol-3"},
+		map[string]string{"vm-1": "host-1", "vm-3": "host-3"},
+		map[string]string{"vol-1": "vm-1", "vol-3": "vm-3"})
+	assert.Error(t, err)
+	assert.Nil(t, response)
+}
+
+// Attachment resolves the Pod VM by the scheduled Kubernetes Node identity;
+// it must not reinterpret a VirtualNode as an ESXi host or require host-local storage.
+func TestGetPodVMUUIDStorageFeatureMatrix(t *testing.T) {
+	original, originalClient := commonco.ContainerOrchestratorUtility, newK8sClient
+	t.Cleanup(func() { commonco.ContainerOrchestratorUtility, newK8sClient = original, originalClient })
+	for _, hostLocal := range []bool{false, true} {
+		for _, podVMV2 := range []bool{false, true} {
+			nodes := []string{"esx-node-1"}
+			if podVMV2 {
+				nodes = append(nodes, "virtual-node-domain-c1")
+			}
+			for _, node := range nodes {
+				t.Run(fmt.Sprintf("hostLocal=%t/podVMV2=%t/node=%s", hostLocal, podVMV2, node), func(t *testing.T) {
+					co, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					commonco.ContainerOrchestratorUtility = co
+					features := map[string]bool{common.HostLocalStorageSupport: hostLocal, common.PodVMV2Support: podVMV2}
+					for feature, enabled := range features {
+						if enabled {
+							assert.NoError(t, co.EnableFSS(context.Background(), feature))
+						}
+					}
+					client := fake.NewClientset()
+					client.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+						list := action.(k8stesting.ListAction)
+						assert.Equal(t, "mock-namespace", action.GetNamespace())
+						assert.Equal(t, "spec.nodeName="+node+",status.phase=Pending", list.GetListRestrictions().Fields.String())
+						pod := newMockPod("consumer", "mock-namespace", node, []string{"mock-pvc"},
+							map[string]string{vmwareSystemVMUUIDAnn: "pod-vm-uuid"}, v1.PodPending)
+						return true, &v1.PodList{Items: []v1.Pod{*pod}}, nil
+					})
+					newK8sClient = func(context.Context) (kubernetes.Interface, error) { return client, nil }
+					uuid, err := getPodVMUUID(context.Background(), "mock-volume-id", node)
+					assert.NoError(t, err)
+					assert.Equal(t, "pod-vm-uuid", uuid)
+				})
+			}
+		}
+	}
+}
+
+func TestGetPVCVolumeAttributesClassName(t *testing.T) {
+	ctx := context.Background()
+	vacName := "vac1"
+	withVAC := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-vac", Namespace: "ns"},
+		Spec:       v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &vacName},
+	}
+	withoutVAC := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pvc-no-vac", Namespace: "ns"}}
+	k8sClient := fake.NewClientset(withVAC, withoutVAC)
+
+	t.Run("PVC with VAC", func(t *testing.T) {
+		got, err := getPVCVolumeAttributesClassName(ctx, k8sClient, "ns", "pvc-vac")
+		assert.NoError(t, err)
+		assert.Equal(t, vacName, got)
+	})
+	t.Run("PVC without VAC", func(t *testing.T) {
+		got, err := getPVCVolumeAttributesClassName(ctx, k8sClient, "ns", "pvc-no-vac")
+		assert.NoError(t, err)
+		assert.Equal(t, "", got)
+	})
+	t.Run("PVC not found", func(t *testing.T) {
+		_, err := getPVCVolumeAttributesClassName(ctx, k8sClient, "ns", "missing")
+		assert.Error(t, err)
+	})
+	t.Run("missing PVC name", func(t *testing.T) {
+		_, err := getPVCVolumeAttributesClassName(ctx, k8sClient, "ns", "")
+		assert.Error(t, err)
+	})
+	t.Run("nil client", func(t *testing.T) {
+		_, err := getPVCVolumeAttributesClassName(ctx, nil, "ns", "pvc-vac")
+		assert.Error(t, err)
+	})
+}
+
+func TestGetPersistedQuotaOwner(t *testing.T) {
+	ctx := context.Background()
+	store, err := unittestcommon.InitFakeVolumeOperationRequestInterface()
+	assert.NoError(t, err)
+	assert.NoError(t, store.StoreRequestDetails(ctx, &cnsvolumeoperationrequest.VolumeOperationRequestDetails{
+		Name: "pvc-vac-a",
+		QuotaDetails: &cnsvolumeoperationrequest.QuotaDetails{
+			StoragePolicyId:           "policy-a",
+			VolumeAttributesClassName: "vac-a",
+		},
+	}))
+	assert.NoError(t, store.StoreRequestDetails(ctx, &cnsvolumeoperationrequest.VolumeOperationRequestDetails{
+		Name: "pvc-no-quota",
+	}))
+
+	t.Run("persisted owner differing from this request wins", func(t *testing.T) {
+		policyID, vacName := getPersistedQuotaOwner(ctx, store, "pvc-vac-a", "policy-b", "vac-b")
+		assert.Equal(t, "policy-a", policyID)
+		assert.Equal(t, "vac-a", vacName)
+	})
+	t.Run("no quota details falls back to this request", func(t *testing.T) {
+		policyID, vacName := getPersistedQuotaOwner(ctx, store, "pvc-no-quota", "policy-b", "vac-b")
+		assert.Equal(t, "policy-b", policyID)
+		assert.Equal(t, "vac-b", vacName)
+	})
+	t.Run("missing operation request falls back to this request", func(t *testing.T) {
+		policyID, vacName := getPersistedQuotaOwner(ctx, store, "pvc-missing", "policy-b", "vac-b")
+		assert.Equal(t, "policy-b", policyID)
+		assert.Equal(t, "vac-b", vacName)
+	})
+	t.Run("nil store falls back to this request", func(t *testing.T) {
+		policyID, vacName := getPersistedQuotaOwner(ctx, nil, "pvc-vac-a", "policy-b", "vac-b")
+		assert.Equal(t, "policy-b", policyID)
+		assert.Equal(t, "vac-b", vacName)
 	})
 }

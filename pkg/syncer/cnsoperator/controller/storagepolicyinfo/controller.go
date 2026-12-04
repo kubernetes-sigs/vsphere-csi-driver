@@ -269,12 +269,17 @@ func registerController(mgr manager.Manager, r *ReconcileStoragePolicyInfo) erro
 
 	// Only re-reconcile when InfraStoragePolicyInfo status actually changes.
 	// Generation-based predicates don't work for status-only updates, so we
-	// gate updates on resource-version changes.
+	// gate updates on a content comparison. The periodic zoneCapacity /
+	// capacityObservedTime refresh is excluded from it: capacity is infra-only
+	// and never copied into StoragePolicyInfo, so it must not fan out into a
+	// reconcile of every namespace's StoragePolicyInfo each time it is refreshed.
 	infraSPIPredicates := predicate.Funcs{
 		CreateFunc: func(_ event.CreateEvent) bool {
 			return false
 		},
-		UpdateFunc: predicate.ResourceVersionChangedPredicate{}.Update,
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return infraSPIUpdateRelevant(e.ObjectOld, e.ObjectNew)
+		},
 		DeleteFunc: func(_ event.DeleteEvent) bool {
 			return false
 		},
@@ -352,6 +357,11 @@ func registerController(mgr manager.Manager, r *ReconcileStoragePolicyInfo) erro
 			builder.WithPredicates(infraSPIPredicates),
 		).
 		Watches(
+			&clusterspiv1alpha1.ClusterStoragePolicyInfo{},
+			handler.EnqueueRequestsFromMapFunc(r.mapClusterSPItoSPIs),
+			builder.WithPredicates(clusterSPIPredicates()),
+		).
+		Watches(
 			zoneObj,
 			handler.EnqueueRequestsFromMapFunc(r.mapZoneToSPIs),
 			builder.WithPredicates(zonePredicate),
@@ -417,6 +427,39 @@ func (r *ReconcileStoragePolicyInfo) mapSPQtoSPI(ctx context.Context,
 // InfraStoragePolicyInfo status changes (e.g., zones added or removed).
 func (r *ReconcileStoragePolicyInfo) mapInfraSPItoSPI(ctx context.Context,
 	obj client.Object) []reconcile.Request {
+	return r.mapPolicyObjectToSPIs(ctx, obj, "InfraStoragePolicyInfo")
+}
+
+// clusterSPIPredicates admits only the ClusterSPI events that must trigger SPI
+// cleanup. A ClusterSPI status transition to StoragePolicyDeleted or its deletion is an
+// authoritative signal for each namespace-scoped SPI controller reconcile to
+// delete its SPI.
+func clusterSPIPredicates() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(_ event.CreateEvent) bool {
+			return false
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldClusterSPI, oldOK := e.ObjectOld.(*clusterspiv1alpha1.ClusterStoragePolicyInfo)
+			newClusterSPI, newOK := e.ObjectNew.(*clusterspiv1alpha1.ClusterStoragePolicyInfo)
+			return oldOK && newOK && !oldClusterSPI.Status.StoragePolicyDeleted &&
+				newClusterSPI.Status.StoragePolicyDeleted
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil
+		},
+	}
+}
+
+// mapClusterSPItoSPIs maps a deleted-policy ClusterStoragePolicyInfo status update
+// to every existing namespace-scoped StoragePolicyInfo with the same name.
+func (r *ReconcileStoragePolicyInfo) mapClusterSPItoSPIs(ctx context.Context,
+	obj client.Object) []reconcile.Request {
+	return r.mapPolicyObjectToSPIs(ctx, obj, "ClusterStoragePolicyInfo")
+}
+
+func (r *ReconcileStoragePolicyInfo) mapPolicyObjectToSPIs(ctx context.Context,
+	obj client.Object, sourceKind string) []reconcile.Request {
 	if obj == nil {
 		return nil
 	}
@@ -427,8 +470,8 @@ func (r *ReconcileStoragePolicyInfo) mapInfraSPItoSPI(ctx context.Context,
 	spiList := &spiv1alpha1.StoragePolicyInfoList{}
 	if err := r.client.List(ctx, spiList,
 		client.MatchingFields{spiNameIndexField: obj.GetName()}); err != nil {
-		log.Errorf("Failed to list StoragePolicyInfo for InfraStoragePolicyInfo %q: %v",
-			obj.GetName(), err)
+		log.Errorf("Failed to list StoragePolicyInfo for %s %q: %v",
+			sourceKind, obj.GetName(), err)
 		return nil
 	}
 
@@ -572,9 +615,26 @@ func (r *ReconcileStoragePolicyInfo) Reconcile(ctx context.Context,
 	// Validate whether the clusterSPI for the given SC name points to the valid K8sCompliantName.
 	// If policy is deleted from the VC or if the given SC is from an upgraded alias, then skip creation
 	// of SPI in that namespace.
-	skip, err := r.checkClusterSPIPolicyIdentity(ctx, request.Name)
+	skip, policyDeleted, err := r.checkClusterSPIPolicyIdentity(ctx, request.Name)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// The ClusterSPI was not found, so delete any existing SPI to ensure it does not
+			// outlive its ClusterSPI. The request is then requeued with backoff. Two cases apply:
+			//  1. The ClusterSPI has not been created yet: the reconcile succeeds once it appears.
+			//  2. The ClusterSPI was deleted but the SPQ still exists: the SC/VAC was deleted from
+			//     the cluster and the user must delete the SPQ manually. Until then, it is safe to
+			//     keep retrying the SPI reconcile.
+			if deleteErr := r.deleteStoragePolicyInfo(ctx, request.NamespacedName); deleteErr != nil {
+				return r.completeReconciliationWithError(ctx, request.NamespacedName, timeout, deleteErr)
+			}
+		}
 		return r.completeReconciliationWithError(ctx, request.NamespacedName, timeout, err)
+	}
+	if policyDeleted {
+		if err := r.deleteStoragePolicyInfo(ctx, request.NamespacedName); err != nil {
+			return r.completeReconciliationWithError(ctx, request.NamespacedName, timeout, err)
+		}
+		return r.completeReconciliationWithSuccess(ctx, request.NamespacedName)
 	}
 	if skip {
 		return r.completeReconciliationWithSuccess(ctx, request.NamespacedName)
@@ -663,35 +723,55 @@ func (r *ReconcileStoragePolicyInfo) Reconcile(ctx context.Context,
 }
 
 // checkClusterSPIPolicyIdentity returns skip=true for deleted policies and upgraded
-// aliases, or an error when the ClusterSPI cannot be fetched or its identity is unresolved.
-// The caller owns reconciliation completion and retry handling.
-func (r *ReconcileStoragePolicyInfo) checkClusterSPIPolicyIdentity(ctx context.Context, name string) (bool, error) {
+// aliases.
+func (r *ReconcileStoragePolicyInfo) checkClusterSPIPolicyIdentity(
+	ctx context.Context, name string) (skip bool, policyDeleted bool, err error) {
 	log := logger.GetLogger(ctx)
 	clusterSPI := &clusterspiv1alpha1.ClusterStoragePolicyInfo{}
 	if err := r.client.Get(ctx, apitypes.NamespacedName{Name: name}, clusterSPI); err != nil {
 		if apierrors.IsNotFound(err) {
-			log.Infof("ClusterStoragePolicyInfo %q not yet available; will retry", name)
+			log.Infof("ClusterStoragePolicyInfo %q not found", name)
 		} else {
 			log.Errorf("Failed to get ClusterStoragePolicyInfo %q: %v", name, err)
 		}
-		return false, err
+		return false, false, err
 	}
 	if clusterSPI.Status.StoragePolicyDeleted {
 		log.Infof("Storage policy for ClusterStoragePolicyInfo %q is deleted; skipping StoragePolicyInfo creation", name)
-		return true, nil
+		return true, true, nil
 	}
 	resolvedName := clusterSPI.Status.VolumeClassName
 	if resolvedName == "" {
 		err := fmt.Errorf("ClusterStoragePolicyInfo %q policy identity is not resolved yet", name)
 		log.Info(err.Error())
-		return false, err
+		return false, false, err
 	}
 	if resolvedName != clusterSPI.Name {
 		log.Infof("ClusterStoragePolicyInfo %q resolves to authoritative K8s compliant name %q; "+
 			"skipping StoragePolicyInfo creation for upgraded alias", clusterSPI.Name, resolvedName)
-		return true, nil
+		return true, false, nil
 	}
-	return false, nil
+	return false, false, nil
+}
+
+// deleteStoragePolicyInfo removes the specific namespace-scoped SPI being
+// reconciled. It is idempotent because ClusterSPI events and periodic SPQ resync
+// may enqueue the same request more than once.
+func (r *ReconcileStoragePolicyInfo) deleteStoragePolicyInfo(
+	ctx context.Context, key apitypes.NamespacedName) error {
+	spi := &spiv1alpha1.StoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+	}
+	if err := r.client.Delete(ctx, spi); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		logger.GetLogger(ctx).Errorf("Failed to delete StoragePolicyInfo %q for unavailable storage policy: %v",
+			key, err)
+		return err
+	}
+	logger.GetLogger(ctx).Infof("Deleted StoragePolicyInfo %q for unavailable storage policy", key)
+	return nil
 }
 
 // ensureSPIExists returns the existing StoragePolicyInfo for the given
@@ -1286,4 +1366,24 @@ func (r *ReconcileStoragePolicyInfo) completeReconciliationWithError(ctx context
 
 	log.Errorf("Failed to reconcile StoragePolicyInfo %q. Err: %v", namespacedName, err)
 	return reconcile.Result{RequeueAfter: timeout}, nil
+}
+
+// infraSPIUpdateRelevant reports whether an InfraStoragePolicyInfo update changes anything
+// besides resourceVersion/managedFields and the infra-only capacity fields (status.zoneCapacity,
+// status.capacityObservedTime), which are never copied into StoragePolicyInfo. Anything else is relevant.
+func infraSPIUpdateRelevant(oldObj, newObj client.Object) bool {
+	oldSPI, oldOK := oldObj.(*infraspiv1alpha1.InfraStoragePolicyInfo)
+	newSPI, newOK := newObj.(*infraspiv1alpha1.InfraStoragePolicyInfo)
+	if !oldOK || !newOK {
+		return true
+	}
+	strip := func(in *infraspiv1alpha1.InfraStoragePolicyInfo) *infraspiv1alpha1.InfraStoragePolicyInfo {
+		out := in.DeepCopy()
+		out.ResourceVersion = ""
+		out.ManagedFields = nil
+		out.Status.ZoneCapacity = nil
+		out.Status.CapacityObservedTime = nil
+		return out
+	}
+	return !equality.Semantic.DeepEqual(strip(oldSPI), strip(newSPI))
 }

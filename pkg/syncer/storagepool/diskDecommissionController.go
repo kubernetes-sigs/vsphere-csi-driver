@@ -83,9 +83,9 @@ func (w *DiskDecommController) detachVolumes(ctx context.Context, storagePoolNam
 		return err
 	}
 
-	// Shallow copy VC to prevent nil pointer dereference exception caused due to
-	// vc.Disconnect func running in parallel.
-	vc := *w.migrationCntlr.vc
+	// Copy VC, under its ClientMutex, to prevent nil pointer dereference
+	// exception caused due to vc.Disconnect func running in parallel.
+	vc := w.migrationCntlr.vc.Snapshot()
 	err = vc.Connect(ctx)
 	if err != nil {
 		log.Errorf("failed to connect to vCenter. Err: %+v", err)

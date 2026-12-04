@@ -68,10 +68,15 @@ type COCommonInterface interface {
 	InitTopologyServiceInNode(ctx context.Context) (types.NodeTopologyService, error)
 	// GetNodesForVolumes returns a map of volumeID to list of node names
 	GetNodesForVolumes(ctx context.Context, volumeIds []string) map[string][]string
-	// GetNodeIDtoNameMap returns a map of node ID  to node names
-	GetNodeIDtoNameMap(ctx context.Context) map[string]string
+	// GetNodeIDtoNameMap returns a map of ESXi host MoID to the name of the Kubernetes Node
+	// that owns it. An error means ownership could not be resolved; callers must not treat
+	// the returned map as a complete view of the cluster.
+	GetNodeIDtoNameMap(ctx context.Context) (map[string]string, error)
 	// GetNodeNameToHostMoIDMap returns a map of node name to ESXi host MoID.
 	GetNodeNameToHostMoIDMap(ctx context.Context) map[string]string
+	// IsPodVMV2EnabledAtStartup returns the supports_podvm_v2 capability value latched when
+	// the orchestrator initialized, for decisions that must be taken once per process.
+	IsPodVMV2EnabledAtStartup(ctx context.Context) bool
 	// GetFakeAttachedVolumes returns a map of volumeIDs to a bool, which is set
 	// to true if volumeID key is fake attached else false
 	GetFakeAttachedVolumes(ctx context.Context, volumeIDs []string) map[string]bool
@@ -139,6 +144,18 @@ type COCommonInterface interface {
 	// If the PVC is not found in the cache, it returns an empty string and false.
 	GetPVCNamespacedNameByUID(uid string) (k8stypes.NamespacedName, bool)
 	ListPVCs(ctx context.Context, namespace string) []*v1.PersistentVolumeClaim
+}
+
+// IsSVPVCSnapshotFinalizerAddEnabled reports whether pvCSI may add the CNS finalizers
+// (cns.vmware.com/pvc-protection, cns.vmware.com/volumesnapshot-protection) to supervisor
+// PVCs/VolumeSnapshots. Besides SVPVCSnapshotProtectionFinalizer, the supervisor must enable
+// SVPVCSnapshotFinalizerClusterDeletionCleanup, which only supervisors that remove those
+// finalizers on guest cluster deletion set. Older supervisors leave it unset, so no finalizer is
+// added there that would block deletion of the cluster's PVCs/VolumeSnapshots.
+// Removal of the finalizers must not be gated by this check.
+func IsSVPVCSnapshotFinalizerAddEnabled(ctx context.Context, co COCommonInterface) bool {
+	return co.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) &&
+		co.IsCNSCSIFSSEnabled(ctx, common.SVPVCSnapshotFinalizerClusterDeletionCleanup)
 }
 
 // GetContainerOrchestratorInterface returns orchestrator object for a given

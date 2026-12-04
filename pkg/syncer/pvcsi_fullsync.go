@@ -41,6 +41,7 @@ import (
 	ccV1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
@@ -179,8 +180,10 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	}
 	// Set csi.vsphere-volume label and CNS finalizer (SVPVCSnapshotProtectionFinalizer FSS) on the
 	// Supervisor VolumeSnapshot which is requested from the TKC Cluster.
+	// The finalizer is added only if the supervisor removes it on guest cluster deletion.
 	if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) {
-		err = setGuestClusterDetailsOnSupervisorSnapshot(ctx, metadataSyncer, supervisorNamespace)
+		err = setGuestClusterDetailsOnSupervisorSnapshot(ctx, metadataSyncer, supervisorNamespace,
+			commonco.IsSVPVCSnapshotFinalizerAddEnabled(ctx, metadataSyncer.coCommonInterface))
 		if err != nil {
 			log.Warnf("FullSync: Failed to set Guest Cluster label/finalizer on SupervisorSnapshot. Err: %v", err)
 		}
@@ -311,6 +314,12 @@ func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSy
 
 	// Create cnsvolumemetadata objects for PV and PVC entity types.
 	for _, pv := range pvList {
+		// Guest-local NFS volumes exist only in the guest cluster: no CnsVolumeMetadata is
+		// created for them (nor for the pods that use them, which are derived from pvcToVolumeName).
+		if common.IsGuestNFSPersistentVolume(pv) {
+			log.Debugf("FullSync: skipping guest NFS PV %q for CnsVolumeMetadata sync", pv.Name)
+			continue
+		}
 		// Skip PVs that are backed by the new vSAN FileVolumeService on the supervisor.
 		// For these PVs, the supervisor does not push CnsVolumeMetadata to CNS, so there
 		// is no need to reconcile guest CnsVolumeMetadata for them either. Detection is
@@ -404,6 +413,9 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 		log.Errorf("FullSync: Failed to get PVs from guest cluster. Err: %v", err)
 		return
 	}
+	// Guest-local NFS volumes have no Supervisor PVC.
+	pvList = excludeGuestNFSPVs(pvList)
+
 	// Get the supervisor namespace in which the guest cluster is deployed.
 	supervisorNamespace, err := cnsconfigGetSupervisorNamespace(ctx)
 	if err != nil {
@@ -454,6 +466,8 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 				// potentially after the host-local-storage-support FSS/capability was
 				// toggled off, but the volume's host pinning in CNS is still real and
 				// must still be reflected in the Guest PV's node affinity.
+				// A HostLocalStorage + PodVM v2 volume already carries the host MoID under the
+				// VKS host key, so the translation leaves it unchanged.
 				volumeTopology := &csi.Topology{
 					Segments: translateTopologyHostKey(topoSegments, v1.LabelHostname,
 						common.GuestClusterTopologyLabelHost, true),
@@ -564,6 +578,9 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 		return err
 	}
 
+	// Guest-local NFS volumes have no Supervisor PVC.
+	pvList = excludeGuestNFSPVs(pvList)
+
 	// Create controller-runtime client for supervisor cluster once, outside the loop
 	supervisorRestConfig := k8s.GetRestClientConfigForSupervisor(ctx,
 		metadataSyncer.configInfo.GetCfg().GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
@@ -627,10 +644,11 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 					continue
 				}
 			}
-			// If SVPVCSnapshotProtectionFinalizer FSS is enabled, add finalizer "cns.vmware.com/pvc-protection"
-			// to Supervisor PVC, if not present already, to prevent accidental deletion from supervisor cluster.
+			// If SVPVCSnapshotProtectionFinalizer FSS is enabled and the supervisor removes CNS finalizers on
+			// guest cluster deletion, add finalizer "cns.vmware.com/pvc-protection" to Supervisor PVC, if not
+			// present already, to prevent accidental deletion from supervisor cluster.
 			// This is to handle upgrade case, where finalizer gets applied to existing PVCs from earlier TKR release.
-			if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) {
+			if commonco.IsSVPVCSnapshotFinalizerAddEnabled(ctx, metadataSyncer.coCommonInterface) {
 				cnsFinalizerPresent := slices.Contains(svPVC.ObjectMeta.Finalizers, cnsoperatortypes.CNSVolumeFinalizer)
 				if !cnsFinalizerPresent {
 					original := svPVC.DeepCopy()
@@ -778,6 +796,10 @@ func processVolumeSnapshotContents(ctx context.Context, vscItems []snapv1.Volume
 	log := logger.GetLogger(ctx)
 	for _, vsc := range vscItems {
 		if !isReadyVolumeSnapshotContent(&vsc) {
+			continue
+		}
+		// Guest-local NFS snapshots have no Supervisor VolumeSnapshot.
+		if common.IsGuestNFSVolumeHandle(*vsc.Status.SnapshotHandle) {
 			continue
 		}
 		supervisorVS, err := supervisorSnapshotterClient.SnapshotV1().VolumeSnapshots(supervisorNamespace).
@@ -932,13 +954,15 @@ func clearSupervisorSnapshotAnnotation(ctx context.Context, svVS *snapv1.VolumeS
 // setGuestClusterDetailsOnSupervisorSnapshot adds the guest-cluster ownership label and the
 // CNSSnapshotFinalizer to supervisor VolumeSnapshots created by this guest cluster. It walks the
 // guest cluster's VolumeSnapshotContents and patches the corresponding supervisor VolumeSnapshot.
-// It is gated by the SVPVCSnapshotProtectionFinalizer FSS by its caller.
+// It is gated by the SVPVCSnapshotProtectionFinalizer FSS by its caller. The finalizer is added only
+// when addFinalizer is true, i.e. the supervisor removes it on guest cluster deletion
+// (see commonco.IsSVPVCSnapshotFinalizerAddEnabled); the label is always added.
 //
 // NOTE: the guest-cluster-snapshot annotation (ImprovedVolumeVisibility FSS) is intentionally NOT
 // handled here; that lives in reconcileSupervisorSnapshotAnnotations so the annotation add/remove
 // logic stays self-contained and decoupled from the label/finalizer protection workflow.
 func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string) error {
+	supervisorNamespace string, addFinalizer bool) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("Fullsync: Querying guest cluster API server for all VSC objects.")
 	snapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient, err :=
@@ -966,7 +990,7 @@ func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, metadataSyn
 		}
 		// Add finalizer "cns.vmware.com/volumesnapshot-protection" to Supervisor snapshot, if not present
 		// already, to prevent accidental deletion from supervisor cluster.
-		if !slices.Contains(svVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer) {
+		if addFinalizer && !slices.Contains(svVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer) {
 			svVS.ObjectMeta.Finalizers = append(svVS.ObjectMeta.Finalizers, cnsoperatortypes.CNSSnapshotFinalizer)
 			patchNeeded = true
 		}

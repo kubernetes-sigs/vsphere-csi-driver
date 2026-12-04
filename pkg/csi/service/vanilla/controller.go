@@ -20,16 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/fsnotify/fsnotify"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/units"
@@ -148,6 +147,76 @@ type controller struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedSnapshotMetadataServer
 	topologyCalc TopologyCalculatorInterface
+	// snapshotLockMgr serializes snapshot operations per source volume.
+	snapshotLockMgr snapshotLockManager
+}
+
+// volumeLock represents a lock for a specific volume with reference counting.
+// The lock is held while a token is in the buffered channel, which lets waiters
+// give up when their context is done.
+type volumeLock struct {
+	held     chan struct{}
+	refCount int
+}
+
+// snapshotLockManager manages per-volume locks for snapshot operations.
+// The zero value is ready to use.
+type snapshotLockManager struct {
+	locks    map[string]*volumeLock
+	mapMutex sync.Mutex
+}
+
+// acquireSnapshotLock acquires the lock for the given volume ID, creating it if needed.
+// It returns ctx.Err() without acquiring the lock if ctx is done first.
+// On success, the caller must call releaseSnapshotLock when done.
+func (c *controller) acquireSnapshotLock(ctx context.Context, volumeID string) error {
+	log := logger.GetLogger(ctx)
+	c.snapshotLockMgr.mapMutex.Lock()
+	if c.snapshotLockMgr.locks == nil {
+		c.snapshotLockMgr.locks = make(map[string]*volumeLock)
+	}
+	vLock, exists := c.snapshotLockMgr.locks[volumeID]
+	if !exists {
+		vLock = &volumeLock{held: make(chan struct{}, 1)}
+		c.snapshotLockMgr.locks[volumeID] = vLock
+	}
+	vLock.refCount++
+	c.snapshotLockMgr.mapMutex.Unlock()
+
+	// Acquire the volume lock without holding the map mutex to avoid blocking other volumes.
+	select {
+	case vLock.held <- struct{}{}:
+		log.Debugf("Acquired snapshot lock for volume %q", volumeID)
+		return nil
+	case <-ctx.Done():
+		c.snapshotLockMgr.mapMutex.Lock()
+		vLock.refCount--
+		if vLock.refCount == 0 {
+			delete(c.snapshotLockMgr.locks, volumeID)
+		}
+		c.snapshotLockMgr.mapMutex.Unlock()
+		return ctx.Err()
+	}
+}
+
+// releaseSnapshotLock releases the lock for the given volume ID and removes it
+// once no other caller holds or is waiting on it.
+func (c *controller) releaseSnapshotLock(ctx context.Context, volumeID string) {
+	log := logger.GetLogger(ctx)
+	c.snapshotLockMgr.mapMutex.Lock()
+	defer c.snapshotLockMgr.mapMutex.Unlock()
+
+	vLock, exists := c.snapshotLockMgr.locks[volumeID]
+	if !exists {
+		log.Warnf("Attempted to release non-existent snapshot lock for volume %q", volumeID)
+		return
+	}
+	<-vLock.held
+	vLock.refCount--
+	if vLock.refCount == 0 {
+		delete(c.snapshotLockMgr.locks, volumeID)
+	}
+	log.Debugf("Released snapshot lock for volume %q", volumeID)
 }
 
 var (
@@ -379,15 +448,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 	// Go module to keep the metrics http server running all the time.
 	go func() {
 		prometheus.CsiInfo.WithLabelValues(version).Set(1)
-		for {
-			log.Info("Starting the http server to expose Prometheus metrics..")
-			http.Handle("/metrics", promhttp.Handler())
-			err = http.ListenAndServe(":2112", nil)
-			if err != nil {
-				log.Warnf("Http server that exposes the Prometheus exited with err: %+v", err)
-			}
-			log.Info("Restarting http server to expose Prometheus metrics..")
-		}
+		prometheus.RunMetricsServer(ctx, ":2112")
 	}()
 	return nil
 }
@@ -895,6 +956,16 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 							})
 					}
 					if err != nil {
+						if errors.Is(err, cnsvolume.ErrTaskMonitoring) {
+							// The create may still be running on this vCenter and its
+							// CnsVolumeOperationRequest still names it. Moving on would
+							// hand that record to the next vCenter's manager, which would
+							// monitor this vCenter's task ID with its own client. Fail the
+							// request instead; the provisioner retries and comes back here.
+							return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
+								"CreateVolume outcome on vCenter %q is unknown, not falling back to another "+
+									"vCenter. Error: %+v", vcHost, err)
+						}
 						log.Error(err)
 						combinedErrMssgs = append(combinedErrMssgs, err.Error())
 						continue
@@ -1384,6 +1455,14 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 					vcenter, c.managers.VolumeManagers[vcHost], c.managers.CnsConfig, &createVolumeSpec,
 					fsEnabledCandidateDatastores, []string{}, filterSuspendedDatastores, false, nil)
 				if err != nil {
+					if errors.Is(err, cnsvolume.ErrTaskMonitoring) {
+						// Same reasoning as the block volume loop above: an unknown
+						// outcome leaves a pending record naming this vCenter, and
+						// the next vCenter's manager must not pick it up.
+						return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
+							"CreateVolume outcome on vCenter %q is unknown, not falling back to another "+
+								"vCenter. Error: %+v", vcHost, err)
+					}
 					log.Error(err)
 					combinedErrMssgs = append(combinedErrMssgs, err.Error())
 					continue
@@ -2514,6 +2593,14 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 					"overridden by the granular maximum (%v).", datastoreUrl, maxSnapshotsPerBlockVolume)
 			}
 		}
+
+		// Serialize snapshot operations on this volume so that the limit check below and
+		// the snapshot creation are atomic with respect to concurrent CreateSnapshot calls.
+		if err := c.acquireSnapshotLock(ctx, volumeID); err != nil {
+			return nil, logger.LogNewErrorCodef(log, status.FromContextError(err).Code(),
+				"failed to acquire snapshot lock for volume %q. Error: %v", volumeID, err)
+		}
+		defer c.releaseSnapshotLock(ctx, volumeID)
 
 		// Check if snapshots number of this volume reaches the limit
 		snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, volumeManager, volumeID,

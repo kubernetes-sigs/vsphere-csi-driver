@@ -15,6 +15,13 @@ apiVersion: rbac.authorization.k8s.io/v1
 metadata:
   name: vsphere-csi-controller-role
 rules:
+  # PodVM v2: NodeMapping (one per VirtualNode) lists the ESXi hosts it represents.
+  - apiGroups: ["virtualnode.vmware.com"]
+    resources: ["nodemappings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["private.iaas.vmware.com"]
+    resources: ["podvmplacements"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["nodes", "pods", "resourcequotas", "namespaces", "services", "secrets"]
     verbs: ["get", "list", "watch"]
@@ -54,6 +61,9 @@ rules:
   - apiGroups: ["cns.vmware.com"]
     resources: ["clusterstoragepolicyinfos", "infrastoragepolicyinfos", "storagepolicyinfos"]
     verbs: ["create"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["infrastoragepolicyinfos", "storagepolicyinfos"]
+    verbs: ["delete"]
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsnodevmattachments", "cnsnodevmbatchattachments", "cnsnodevmbatchattachments/status", "cnsnodevmattachments/status"]
     verbs: ["get", "list", "watch", "update", "patch"]
@@ -129,8 +139,8 @@ rules:
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsvolumeinfoes"]
     verbs: ["create", "get", "list", "watch", "delete", "patch"]
-  - apiGroups: ["protectionandrecovery.vmware.com"]
-    resources: ["deletedvolumeinfos"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsdeletedvolumeinfoes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsvolumeinfoes/status"]
@@ -357,7 +367,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.5
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.7
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -673,9 +683,11 @@ data:
   "storage-quota-m2": "true"
   "workload-domain-isolation": "false"
   "sv-pvc-snapshot-protection-finalizer": "true"
+  "sv-pvc-snapshot-finalizer-cluster-deletion-cleanup": "true" # Supervisor removes CNS finalizers on VKS cluster deletion; pvCSI adds them only when this is enabled
   "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "improved-volume-visibility": "true"
   "vks-register-volume": "false"
+  "vsphere-csi-runtime-config": "false"
 kind: ConfigMap
 metadata:
   name: csi-feature-states

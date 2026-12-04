@@ -496,7 +496,7 @@ func (f *fakeVolumeInfoServiceImpl) CreateVolumeInfo(
 }
 
 func (f *fakeVolumeInfoServiceImpl) CreateVolumeInfoWithPolicyInfo(
-	_ context.Context, _, _, _, _, _ string, _ *resource.Quantity, _ bool) error {
+	_ context.Context, _, _, _, _, _, _ string, _ *resource.Quantity, _ bool) error {
 	return nil
 }
 
@@ -507,6 +507,23 @@ func (f *fakeVolumeInfoServiceImpl) DeleteVolumeInfo(_ context.Context, _ string
 func (f *fakeVolumeInfoServiceImpl) ListAllVolumeInfos() []interface{} { return nil }
 
 func (f *fakeVolumeInfoServiceImpl) Informer() cache.SharedIndexInformer { return nil }
+
+func (f *fakeVolumeInfoServiceImpl) PrecheckRestore(_ context.Context, _, _, _ string) error {
+	return nil
+}
+
+func (f *fakeVolumeInfoServiceImpl) GetRestoredBy(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
+
+func (f *fakeVolumeInfoServiceImpl) CreateOrUpdateRestoredVolumeInfo(_ context.Context,
+	_ cnsvolumeinfo.RestoredVolumeInfo) (cnsvolumeinfo.RestoreResult, error) {
+	return cnsvolumeinfo.RestoreResult{}, nil
+}
+
+func (f *fakeVolumeInfoServiceImpl) MarkRestoredSnapshotSizeMeasured(_ context.Context, _ string) error {
+	return nil
+}
 
 func (f *fakeVolumeInfoServiceImpl) VolumeInfoCrExistsForVolume(
 	_ context.Context, _ string) (bool, error) {
@@ -750,6 +767,99 @@ func TestHandlePvcDeletedForMigration(t *testing.T) {
 	}
 }
 
+func TestPvcUpdatedForMigration(t *testing.T) {
+	annotated := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc", Annotations: map[string]string{
+			common.AnnMigrationCRKind: common.MigrationCRKindVolume,
+			common.AnnMigrationCRName: "cr",
+		}},
+	}
+
+	t.Run("annotated PVC starts a watcher", func(t *testing.T) {
+		resetMigrationStateForTest(t)
+		enableMigrationFSS(t)
+		called := false
+		migrationStartMigrationWatcher = func(
+			_ context.Context, ns, name, kind, crName string, _ *metadataSyncInformer) {
+			called = true
+			if ns != "ns" || name != "pvc" || kind != common.MigrationCRKindVolume || crName != "cr" {
+				t.Errorf("unexpected watcher args: %s/%s %s/%s", ns, name, kind, crName)
+			}
+		}
+		pvcUpdatedForMigration(&v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc"},
+		}, annotated, nil)
+		if !called {
+			t.Fatal("expected watcher to start for annotated PVC")
+		}
+	})
+
+	t.Run("unrecognized objects are ignored", func(t *testing.T) {
+		resetMigrationStateForTest(t)
+		enableMigrationFSS(t)
+		migrationStartMigrationWatcher = func(
+			_ context.Context, _, _, _, _ string, _ *metadataSyncInformer) {
+			t.Fatal("watcher must not start for unrecognized objects")
+		}
+		pvcUpdatedForMigration("not-a-pvc", annotated, nil)
+		pvcUpdatedForMigration(annotated, "not-a-pvc", nil)
+		pvcUpdatedForMigration((*v1.PersistentVolumeClaim)(nil), annotated, nil)
+	})
+}
+
+func TestPvcDeletedForMigration(t *testing.T) {
+	resetMigrationStateForTest(t)
+
+	// Unrecognized objects are a no-op.
+	pvcDeletedForMigration("not-a-pvc")
+	pvcDeletedForMigration((*v1.PersistentVolumeClaim)(nil))
+
+	cancelled := false
+	activeMigrationsMu.Lock()
+	activeMigrations["ns/pvc"] = &activeMigration{
+		cancel: func() { cancelled = true },
+		crKind: "VolumeMigration",
+		crName: "pvc",
+	}
+	activeMigrationsMu.Unlock()
+
+	pvcDeletedForMigration(&v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc"},
+	})
+
+	if !cancelled {
+		t.Fatal("expected cancel for matching active migration")
+	}
+
+	// A deletion discovered during a relist arrives as a tombstone; it must
+	// still cancel the watcher.
+	tombstoneCancelled := false
+	activeMigrationsMu.Lock()
+	activeMigrations["ns/pvc-tombstone"] = &activeMigration{
+		cancel: func() { tombstoneCancelled = true },
+		crKind: "VolumeMigration",
+		crName: "pvc-tombstone",
+	}
+	activeMigrationsMu.Unlock()
+
+	// Empty and non-PVC tombstones are a no-op.
+	pvcDeletedForMigration(cache.DeletedFinalStateUnknown{Key: "ns/pvc-tombstone"})
+	pvcDeletedForMigration(cache.DeletedFinalStateUnknown{Key: "ns/pvc-tombstone", Obj: "not-a-pvc"})
+	if tombstoneCancelled {
+		t.Fatal("expected no cancel for an empty or non-PVC tombstone")
+	}
+
+	pvcDeletedForMigration(cache.DeletedFinalStateUnknown{
+		Key: "ns/pvc-tombstone",
+		Obj: &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc-tombstone"},
+		},
+	})
+	if !tombstoneCancelled {
+		t.Fatal("expected cancel for a tombstoned PVC with an active migration")
+	}
+}
+
 func TestHandlePvcMigrationAnnotations(t *testing.T) {
 	pvc := func(ns, name string, ann map[string]string) *v1.PersistentVolumeClaim {
 		return &v1.PersistentVolumeClaim{
@@ -758,7 +868,7 @@ func TestHandlePvcMigrationAnnotations(t *testing.T) {
 	}
 
 	// handlePvcMigrationAnnotations must not depend on the orchestrator utility: it is invoked from
-	// the PVC informer on both cluster flavors and gates purely on the resolved feature flag. A nil
+	// the PVC informer and gates purely on the resolved feature flag. A nil
 	// orchestrator therefore has to be survivable, so that re-introducing a lookup here without a
 	// nil guard fails loudly instead of panicking inside the informer callback.
 	t.Run("does not dereference the orchestrator", func(t *testing.T) {

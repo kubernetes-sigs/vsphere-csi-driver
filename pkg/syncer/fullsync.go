@@ -210,7 +210,7 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 	for _, pv := range k8sPVs {
 		// k8sPVs contains valid CSI volumes or migrated vSphere volumes
 		if pv.Spec.CSI != nil {
-			k8sPVMap[pv.Spec.CSI.VolumeHandle] = ""
+			k8sPVMap[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = ""
 		} else if migrationFeatureStateForFullSync && pv.Spec.VsphereVolume != nil {
 			// For vSphere volumes, migration service will register volumes in CNS.
 			// Note that we can never reach here in case of a multi VC setup
@@ -225,7 +225,7 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 					vc, migrationVolumeSpec, err)
 				return err
 			}
-			k8sPVMap[volumeHandle] = ""
+			k8sPVMap[common.CanonicalVolumeID(volumeHandle)] = ""
 		}
 	}
 	// pvToPVCMap maps pv name to corresponding PVC.
@@ -470,6 +470,10 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 		log.Infof("calling validateAndCorrectVolumeInfoSnapshotDetails with %d volumes",
 			len(cnsBlockVolumeMap))
 		validateAndCorrectVolumeInfoSnapshotDetails(ctx, volManager, cnsBlockVolumeMap, preReadVolumeInfos)
+		if isSnapServiceRestoreHandoverEnabled(ctx) {
+			// Runs after the snapshot details were written, so a value from this full sync counts.
+			markRestoredSnapshotSizesMeasured(ctx, preReadVolumeInfos)
+		}
 	}
 	vcHostObj, vcHostObjFound := metadataSyncer.configInfo.GetCfg().VirtualCenter[vc]
 	if !vcHostObjFound {
@@ -931,11 +935,14 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 
 	volumeIdTok8sPVMap := make(map[string]*v1.PersistentVolume)
 	scNameToPolicyIdMap := make(map[string]string)
+	// vacToPolicyIDMap is fetched lazily, only when a volume with a VolumeAttributesClass needs a CnsVolumeInfo.
+	var vacToPolicyIDMap map[string]string
+	var k8sClient clientset.Interface
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsPodVMOnStretchSupervisorFSSEnabled {
 		// Create volumeIdTok8sPVMap map for easy lookup of PVs
 		for _, pv := range currentK8sPV {
 			if pv.Spec.CSI != nil {
-				volumeIdTok8sPVMap[pv.Spec.CSI.VolumeHandle] = pv
+				volumeIdTok8sPVMap[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = pv
 			} else {
 				log.Errorf("PV %s: is not a CSI Volume", pv.Name)
 			}
@@ -945,7 +952,7 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 			log.Errorf("volumeInfoCRFullSync: Failed to get KubeConfig. err: %v", err)
 			return
 		}
-		k8sClient, err := clientset.NewForConfig(config)
+		k8sClient, err = clientset.NewForConfig(config)
 		if err != nil {
 			log.Errorf("volumeInfoCRFullSync: Failed to create kubernetes client. Err: %+v", err)
 			return
@@ -957,10 +964,8 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 		}
 		// Create scNameToPolicyIdMap map for easy lookup of PolicyIds for a given storageclass name
 		for _, sc := range storageClassList.Items {
-			if _, ok := scNameToPolicyIdMap[sc.Parameters[scParamStoragePolicyID]]; !ok {
-				scNameToPolicyIdMap[sc.Name] =
-					sc.Parameters[scParamStoragePolicyID]
-			}
+			// StorageClass names are unique, so no existence check is needed.
+			scNameToPolicyIdMap[sc.Name] = common.GetStoragePolicyIDFromParams(sc.Parameters)
 		}
 	}
 
@@ -983,7 +988,7 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 			} else if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload &&
 				IsPodVMOnStretchSupervisorFSSEnabled {
 				isLinkedCloneVolume := false
-				pv := volumeIdTok8sPVMap[volumeID]
+				pv := volumeIdTok8sPVMap[common.CanonicalVolumeID(volumeID)]
 				// claimref will be nil when volume is static provisioned or any available/released pv
 				// which are not claimed by pvc. added a check to handle such cases.
 				if pv.Spec.ClaimRef == nil {
@@ -1001,9 +1006,42 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 						isLinkedCloneVolume = true
 					}
 					pvcCapacity := pvc.Status.Capacity[v1.ResourceStorage]
+					if isRestoredPV(pv) && isSnapServiceRestoreHandoverEnabled(ctx) {
+						// A plain CnsVolumeInfo would hide the CnsDeletedVolumeInfo without taking over its charge.
+						var policyID string
+						if pvc.Spec.StorageClassName != nil {
+							policyID = scNameToPolicyIdMap[*pvc.Spec.StorageClassName]
+						}
+						handoverRestoredVolumeInFullSync(ctx, k8sClient, vc, pv, pvc, policyID, &pvcCapacity)
+						continue
+					}
 					if pvc.Spec.StorageClassName != nil {
+						policyID := scNameToPolicyIdMap[*pvc.Spec.StorageClassName]
+						// A volume with a VolumeAttributesClass is backed by, and charged to, the VAC's policy.
+						vacName := ""
+						if IsVMPVCStoragePolicyMutabilityEnabled && pvc.Status.CurrentVolumeAttributesClassName != nil &&
+							*pvc.Status.CurrentVolumeAttributesClassName != "" {
+							if vacToPolicyIDMap == nil {
+								vacToPolicyIDMap, err = fetchVACToStoragePolicyMapping(ctx)
+								if err != nil {
+									log.Warnf("FullSync for VC %s: failed to fetch VolumeAttributesClasses for volume %s. "+
+										"Error: %+v", vc, volumeID, err)
+									continue
+								}
+							}
+							if vacPolicyID := vacToPolicyIDMap[*pvc.Status.CurrentVolumeAttributesClassName]; vacPolicyID != "" {
+								vacName, policyID = *pvc.Status.CurrentVolumeAttributesClassName, vacPolicyID
+							} else {
+								// Do not attribute the volume to its StorageClass: the CnsVolumeInfo would not be
+								// revisited once created. Retry on the next full sync instead.
+								log.Warnf("FullSync for VC %s: cannot resolve current VolumeAttributesClass %q for "+
+									"volume %s; retrying next full sync", vc, *pvc.Status.CurrentVolumeAttributesClassName,
+									volumeID)
+								continue
+							}
+						}
 						err = volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeID, pvc.Namespace,
-							scNameToPolicyIdMap[*pvc.Spec.StorageClassName], *pvc.Spec.StorageClassName, vc.String(),
+							policyID, *pvc.Spec.StorageClassName, vacName, vc.String(),
 							&pvcCapacity, isLinkedCloneVolume)
 						if err != nil {
 							log.Warnf("FullSync for VC %s: failed to create VolumeInfo CR for volume %s."+
@@ -1361,7 +1399,7 @@ func fullSyncConstructVolumeMaps(ctx context.Context, pvList []*v1.PersistentVol
 	cnsVolumeMap := make(map[string]bool)
 
 	for _, vol := range cnsVolumeList {
-		cnsVolumeMap[vol.VolumeId.Id] = true
+		cnsVolumeMap[common.CanonicalVolumeID(vol.VolumeId.Id)] = true
 	}
 	var err error
 	var queryVolumeIds []cnstypes.CnsVolumeId
@@ -1385,12 +1423,16 @@ func fullSyncConstructVolumeMaps(ctx context.Context, pvList []*v1.PersistentVol
 			// Do nothing for other cases.
 			continue
 		}
-		if metadata, ok := volumeToK8sEntityMetadataMap[volumeHandle]; ok {
-			volumeToK8sEntityMetadataMap[volumeHandle] = append(k8sMetadata, metadata...)
+		// CNS volume IDs are case insensitive and CNS returns them in lower case.
+		// Key the maps by the canonical spelling, but keep volumeHandle as it is
+		// for the requests sent to CNS.
+		volumeKey := common.CanonicalVolumeID(volumeHandle)
+		if metadata, ok := volumeToK8sEntityMetadataMap[volumeKey]; ok {
+			volumeToK8sEntityMetadataMap[volumeKey] = append(k8sMetadata, metadata...)
 		} else {
-			volumeToK8sEntityMetadataMap[volumeHandle] = k8sMetadata
+			volumeToK8sEntityMetadataMap[volumeKey] = k8sMetadata
 		}
-		if cnsVolumeMap[volumeHandle] {
+		if cnsVolumeMap[volumeKey] {
 			// PV exist in both K8S and CNS cache, add to queryVolumeIds list to
 			// check if metadata has been changed or not.
 			queryVolumeIds = append(queryVolumeIds, cnstypes.CnsVolumeId{Id: volumeHandle})
@@ -1420,10 +1462,11 @@ func fullSyncConstructVolumeMaps(ctx context.Context, pvList []*v1.PersistentVol
 					cnsMetadata = append(cnsMetadata, metadata)
 				}
 			}
-			volumeToCnsEntityMetadataMap[volume.VolumeId.Id] = cnsMetadata
-			preserveHealthLabelsOnK8sPVMetadata(volumeToK8sEntityMetadataMap[volume.VolumeId.Id], cnsMetadata)
+			volumeKey := common.CanonicalVolumeID(volume.VolumeId.Id)
+			volumeToCnsEntityMetadataMap[volumeKey] = cnsMetadata
+			preserveHealthLabelsOnK8sPVMetadata(volumeToK8sEntityMetadataMap[volumeKey], cnsMetadata)
 
-			volumeClusterDistributionMap[volume.VolumeId.Id] =
+			volumeClusterDistributionMap[volumeKey] =
 				hasClusterDistributionSet(ctx, volume, clusterIDforVolumeMetadata,
 					metadataSyncer.configInfo.GetCfg().Global.ClusterDistribution)
 		}
@@ -1461,9 +1504,10 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 		} else {
 			volumeHandle = pv.Spec.CSI.VolumeHandle
 		}
-		volumeToCnsEntityMetadata, presentInCNS := volumeToCnsEntityMetadataMap[volumeHandle]
-		volumeToK8sEntityMetadata, presentInK8S := volumeToK8sEntityMetadataMap[volumeHandle]
-		_, volumeClusterDistributionSet := volumeClusterDistributionMap[volumeHandle]
+		volumeKey := common.CanonicalVolumeID(volumeHandle)
+		volumeToCnsEntityMetadata, presentInCNS := volumeToCnsEntityMetadataMap[volumeKey]
+		volumeToK8sEntityMetadata, presentInK8S := volumeToK8sEntityMetadataMap[volumeKey]
+		_, volumeClusterDistributionSet := volumeClusterDistributionMap[volumeKey]
 		if !presentInK8S {
 			log.Infof("FullSync for VC %s: Skipping volume: %s with VolumeId %q. Volume is not present in the k8s",
 				vc, pv.Name, volumeHandle)
@@ -1505,7 +1549,7 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 				Metadata: cnstypes.CnsVolumeMetadata{
 					ContainerCluster:      containerCluster,
 					ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
-					EntityMetadata:        volumeToK8sEntityMetadataMap[volumeHandle],
+					EntityMetadata:        volumeToK8sEntityMetadataMap[volumeKey],
 				},
 			}
 			if volumeType == common.BlockVolumeType {
@@ -1540,11 +1584,11 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 					ContainerCluster:      containerCluster,
 					ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 					// Update metadata in CNS with the new metadata present in K8S.
-					EntityMetadata: volumeToK8sEntityMetadataMap[volumeHandle],
+					EntityMetadata: volumeToK8sEntityMetadataMap[volumeKey],
 				},
 			}
 			// Delete metadata in CNS which is not present in K8S.
-			for _, oldMetadata := range volumeToCnsEntityMetadataMap[volumeHandle] {
+			for _, oldMetadata := range volumeToCnsEntityMetadataMap[volumeKey] {
 				oldEntityName := oldMetadata.(*cnstypes.CnsKubernetesEntityMetadata).EntityName
 				oldEntityNameSpace := oldMetadata.(*cnstypes.CnsKubernetesEntityMetadata).Namespace
 				oldEntityType := oldMetadata.(*cnstypes.CnsKubernetesEntityMetadata).EntityType
@@ -1686,7 +1730,7 @@ func getMissingPVVolumeUpdateSpecs(ctx context.Context, cnsVolumeList []cnstypes
 	}
 
 	for _, vol := range cnsVolumeList {
-		if _, existsInK8s := k8sPVMap[vol.VolumeId.Id]; existsInK8s {
+		if _, existsInK8s := k8sPVMap[common.CanonicalVolumeID(vol.VolumeId.Id)]; existsInK8s {
 			continue
 		}
 

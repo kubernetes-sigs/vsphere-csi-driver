@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi/property"
-	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/view"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 	"github.com/vmware/govmomi/vim25/types"
+	"golang.org/x/sync/semaphore"
 
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
+	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
@@ -22,6 +27,12 @@ const (
 	// in case of vc connection failure, we wait for a minute
 	// to not overwhelm the vc with continuous requests
 	waitForUpdatesRetry = 1 * time.Minute
+	// Bounds each ListView vCenter call, and each timed wait for viewMu, so one
+	// stalled request cannot hold its slot of the lock indefinitely. A single
+	// shared hold can still last up to about twice this: an Add that times out
+	// is followed, under the same hold, by a cleanup Remove with its own budget
+	// (see discardInterruptedAdd).
+	listViewCallTimeout = 30 * time.Second
 	// `info` is a defined property in a Task object
 	// we want to monitor the TaskInfo that includes the status of a task
 	infoPropertyName = "info"
@@ -50,9 +61,95 @@ type ListViewImpl struct {
 	shouldStopListening bool
 	// this mutex is used while logging out expired VC session and creating a new one
 	mu sync.RWMutex
+	// viewMu orders task registration/removal against view replacement and
+	// cleanup, so an operation cannot modify an obsolete ListView generation.
+	// Registration and removal hold it shared and run concurrently; only the
+	// view lifecycle holds it exclusively. See viewLock.
+	viewMu viewLock
 	// isReady defines the ready state of the listview + property collector mechanism
 	isReady bool
+	// afterViewRLock, if set, is called by AddTask and RemoveTask once they
+	// hold viewMu shared, before they talk to vCenter. Tests only: it lets a
+	// test change vCenter state at a point the listener cannot overtake.
+	afterViewRLock atomic.Pointer[func()]
 }
+
+// runAfterViewRLock calls the afterViewRLock test hook, if one is set.
+func (l *ListViewImpl) runAfterViewRLock() {
+	if hook := l.afterViewRLock.Load(); hook != nil {
+		(*hook)()
+	}
+}
+
+// viewLockSharedSlots bounds how many task registrations and removals may be
+// talking to vCenter at once on one ListView.
+//
+// These used to be fully serialized, each holding the lock across a vCenter
+// round trip. Every CNS operation in the process waits on its task through this
+// one ListView, so under a burst the lock itself became the throughput ceiling:
+// in a 1000-volume registration it was busy about 95% of the time at roughly
+// 1000 calls a minute, while vCenter answered each call in under 10ms.
+//
+// The value comes from Little's law (holders in use = call rate x hold time).
+// A burst peaks at roughly 30 registrations and removals a second, and without
+// the session check a hold is one round trip, about 28ms, so only one or two
+// slots are in use at normal vCenter latency. The bound matters only when
+// vCenter slows down: 32 keeps 30 calls a second flowing up to about 1s per
+// call before callers queue again. Protecting vCenter from overload is left to
+// CNS's own admission limits rather than to this lock.
+//
+// The vCenter client keeps Go's default of 2 idle connections per host, so
+// more than 2 concurrent calls open extra TLS connections that are closed once
+// idle again.
+const viewLockSharedSlots = 32
+
+// viewLock orders task registration and removal against view replacement.
+//
+// Registration and removal take it shared, so they no longer queue behind each
+// other's vCenter round trips. Replacing, destroying or invalidating the view
+// takes it exclusively, which still guarantees that no task is added to or
+// removed from a ListView generation that is being torn down. The underlying
+// semaphore is FIFO, so a pending exclusive holder is not starved by a stream of
+// shared ones.
+//
+// Every wait honors the caller's context, and a caller whose context has
+// already ended never waits. The zero value is ready for use.
+type viewLock struct {
+	once sync.Once
+	sem  *semaphore.Weighted
+}
+
+func (v *viewLock) weighted() *semaphore.Weighted {
+	v.once.Do(func() { v.sem = semaphore.NewWeighted(viewLockSharedSlots) })
+	return v.sem
+}
+
+func (v *viewLock) acquire(ctx context.Context, n int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := v.weighted().Acquire(ctx, n); err != nil {
+		return err
+	}
+	// Acquire may win the race against a context that ended while waiting.
+	if err := ctx.Err(); err != nil {
+		v.weighted().Release(n)
+		return err
+	}
+	return nil
+}
+
+// RLock takes the lock shared, for task registration and removal.
+func (v *viewLock) RLock(ctx context.Context) error { return v.acquire(ctx, 1) }
+
+// RUnlock releases a shared hold.
+func (v *viewLock) RUnlock() { v.weighted().Release(1) }
+
+// Lock takes the lock exclusively, for the view lifecycle.
+func (v *viewLock) Lock(ctx context.Context) error { return v.acquire(ctx, viewLockSharedSlots) }
+
+// Unlock releases an exclusive hold.
+func (v *viewLock) Unlock() { v.weighted().Release(viewLockSharedSlots) }
 
 // TaskDetails is used to hold state for a task
 type TaskDetails struct {
@@ -70,6 +167,13 @@ type TaskResult struct {
 
 var ErrListViewTaskAddition = errors.New("failure to add task to listview")
 var ErrSessionNotAuthenticated = errors.New("session is not authenticated")
+
+// ErrTaskMonitoring indicates that the task outcome is unknown because the
+// driver could not observe it. It is not a vCenter task failure.
+var ErrTaskMonitoring = errors.New("task monitoring interrupted")
+
+// ErrTaskFailed is emitted only for a terminal vCenter task error.
+var ErrTaskFailed = errors.New("vCenter task failed")
 
 // NewListViewImpl creates a new listView object and starts a goroutine to listen to property collector task updates
 func NewListViewImpl(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter) (*ListViewImpl, error) {
@@ -121,16 +225,41 @@ func (l *ListViewImpl) restartContainer() {
 	}
 }
 
+// vc returns the current VirtualCenter. ResetVirtualCenter swaps the pointer
+// under l.mu, so the read is guarded -- but only the read: anything slow done
+// with the result (a login, a session check, a property collector call) must
+// happen after this returns, never with l.mu held. See connect.
+func (l *ListViewImpl) vc() *cnsvsphere.VirtualCenter {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.virtualCenter
+}
+
+// createListView connects to vCenter and builds the ListView object. Callers
+// that have already connected should call newListView instead -- in particular
+// anything holding viewMu or l.mu, which must not be held across a login.
 func (l *ListViewImpl) createListView(ctx context.Context, tasks []types.ManagedObjectReference) error {
 	log := logger.GetLogger(ctx)
-	if err := l.virtualCenter.Connect(ctx); err != nil {
+	vc := l.vc()
+	if err := vc.Connect(ctx); err != nil {
 		return logger.LogNewErrorf(log, "failed to create a ListView. error: %+v", err)
 	} else {
 		log.Debugf("connection to vc successful")
 	}
+	client := vc.VimClient()
+	if client == nil {
+		return logger.LogNewError(log, "failed to create a ListView. error: vCenter client is nil after connect")
+	}
+	return l.newListView(ctx, client, tasks)
+}
+
+// newListView builds the ListView object on an already connected client.
+func (l *ListViewImpl) newListView(ctx context.Context, client *vim25.Client,
+	tasks []types.ManagedObjectReference) error {
+	log := logger.GetLogger(ctx)
 	// doing a direct assignment to t.listView in case of failure
 	// leads to NPE while accessing listView elsewhere
-	listView, err := view.NewManager(l.virtualCenter.Client.Client).CreateListView(ctx, tasks)
+	listView, err := view.NewManager(client).CreateListView(ctx, tasks)
 	if err != nil {
 		return err
 	}
@@ -166,27 +295,6 @@ func getListViewWaitFilter(listView *view.ListView) *property.WaitFilter {
 	return filter
 }
 
-func (l *ListViewImpl) isSessionValid(ctx context.Context) bool {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	log := logger.GetLogger(ctx)
-	if l.virtualCenter.Client == nil || l.virtualCenter.Client.Client == nil {
-		return false
-	}
-	// If session hasn't expired, nothing to do.
-	sessionMgr := session.NewManager(l.virtualCenter.Client.Client)
-	// SessionMgr.UserSession(ctx) retrieves and returns the SessionManager's
-	// CurrentSession field. Nil is returned if the session is not
-	// authenticated or timed out.
-	if userSession, err := sessionMgr.UserSession(ctx); err != nil {
-		log.Errorf("failed to obtain user session with err: %v", err)
-		return false
-	} else if userSession != nil {
-		return true
-	}
-	return false
-}
-
 // IsListViewReady wraps a read lock to access the state of isReady
 func (l *ListViewImpl) IsListViewReady() bool {
 	l.mu.RLock()
@@ -196,31 +304,52 @@ func (l *ListViewImpl) IsListViewReady() bool {
 
 // AddTask adds task to listView and the internal map
 func (l *ListViewImpl) AddTask(ctx context.Context, taskMoRef types.ManagedObjectReference, ch chan TaskResult) error {
+	ctx, cancel := context.WithTimeout(ctx, listViewCallTimeout)
+	defer cancel()
+	if err := l.viewMu.RLock(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
+	}
+	defer l.viewMu.RUnlock()
+	l.runAfterViewRLock()
 	log := logger.GetLogger(ctx)
 	log.Infof("AddTask called for %+v", taskMoRef)
 
 	if !l.IsListViewReady() {
 		return fmt.Errorf("%w. task: %v, err: listview not ready", ErrListViewTaskAddition, taskMoRef)
 	}
-
-	if !l.isSessionValid(ctx) {
-		log.Infof("current session is not valid")
-		l.SetListViewNotReady(ctx)
-		return fmt.Errorf("%w. task: %v, err: listview not ready", ErrListViewTaskAddition, taskMoRef)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
 	}
 
+	// There is deliberately no separate session check here. It cost a second
+	// vCenter round trip on every registration while holding the lock, and it
+	// added nothing: an expired session makes the Add below fail, which takes
+	// the same path -- the view is marked not ready and the listener rebuilds
+	// it -- and the caller sees the same ErrListViewTaskAddition. The listener's
+	// WaitForUpdatesEx loop also notices a dead session on its own.
 	l.taskMap.Upsert(taskMoRef, TaskDetails{
 		Reference:        taskMoRef,
 		MarkedForRemoval: false,
 		ResultCh:         ch,
 	})
 	log.Debugf("task %+v added to map", taskMoRef)
-	log.Infof("client is valid. trying to add task to listview object")
+	log.Infof("trying to add task to listview object")
 
-	response, err := l.listView.Add(l.ctx, []types.ManagedObjectReference{taskMoRef})
+	response, err := l.listView.Add(ctx, []types.ManagedObjectReference{taskMoRef})
 	if err != nil {
 		l.taskMap.Delete(taskMoRef)
-		l.SetListViewNotReady(ctx)
+		switch {
+		case l.invalidatesView(err):
+			// The session or connection is gone; only a rebuild recovers.
+			l.SetListViewNotReady(ctx)
+		case isInterruptedCall(err):
+			// The Add may still have been applied. A task left in the view
+			// with no channel would make a later retry of the same task miss
+			// its initial update, so take it out again rather than tear down
+			// the view every other pending task in the process relies on.
+			l.discardInterruptedAdd(ctx, taskMoRef)
+		}
+		// Any other fault is vCenter rejecting this one call; the view is fine.
 		return fmt.Errorf("%w. task: %v, err: %v", ErrListViewTaskAddition, taskMoRef, err)
 	}
 	if len(response) > 0 {
@@ -244,36 +373,125 @@ func (l *ListViewImpl) AddTask(ctx context.Context, taskMoRef types.ManagedObjec
 
 // RemoveTask removes task from listview and the internal map
 func (l *ListViewImpl) RemoveTask(ctx context.Context, taskMoRef types.ManagedObjectReference) error {
-	log := logger.GetLogger(ctx)
-	// the op context has a timeout of 5 mins.
-	// if CNS doesn't respond within that time, the context deadline is exceeded.
-	// in that case, we need to use the context used my ListViewImpl which is init from controller or syncer main
-	deadline, ok := ctx.Deadline()
-	if !ok || time.Now().After(deadline) {
-		log.Infof("op timeout. context deadline exceeded. using listview context without a timeout")
-		ctx = l.ctx
+	// Cleanup must still be attempted after the request has been canceled, but
+	// neither the lock nor the vCenter calls may block indefinitely.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listViewCallTimeout)
+	defer cancel()
+	if err := l.viewMu.RLock(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
 	}
+	defer l.viewMu.RUnlock()
+	l.runAfterViewRLock()
+	log := logger.GetLogger(ctx)
 
 	if !l.IsListViewReady() {
 		return fmt.Errorf("%w. task: %v, err: listview not ready", ErrListViewTaskAddition, taskMoRef)
 	}
 
-	if !l.isSessionValid(ctx) {
-		log.Infof("current session is not valid")
-		l.SetListViewNotReady(ctx)
-		return fmt.Errorf("%w. task: %v, err: listview not ready", ErrListViewTaskAddition, taskMoRef)
-	}
-
-	log.Infof("client is valid. trying to remove task from listview object")
-	_, err := l.listView.Remove(l.ctx, []types.ManagedObjectReference{taskMoRef})
+	// No separate session check, for the reason given in AddTask: an expired
+	// session fails the Remove below, which marks the view not ready.
+	log.Infof("trying to remove task from listview object")
+	_, err := l.listView.Remove(ctx, []types.ManagedObjectReference{taskMoRef})
 	if err != nil {
-		l.SetListViewNotReady(ctx)
+		// Only a lost session or connection invalidates the view. A task that
+		// stays in the view after an interrupted or rejected Remove is
+		// harmless: its map entry is kept, so the caller's retry or the
+		// marked-for-deletion cleanup removes it later.
+		if l.invalidatesView(err) {
+			l.SetListViewNotReady(ctx)
+		}
 		return logger.LogNewErrorf(log, "failed to remove task %v from ListView. error: %+v", taskMoRef, err)
 	}
 	log.Infof("task %+v removed from listView", taskMoRef)
 	l.taskMap.Delete(taskMoRef)
 	log.Debugf("task %+v removed from map", taskMoRef)
 	return nil
+}
+
+// invalidatesView reports whether a failed ListView call means the view can no
+// longer be used: the session is not authenticated, the view object itself is
+// gone (it belonged to a session that ended), or the request never got a SOAP
+// answer at all. Any other fault is vCenter rejecting that one call, and an
+// interrupted call (context ended) is not evidence that the session or
+// connection is broken -- a slow vCenter produces it too. Tearing the view down
+// for those would hand ErrTaskMonitoring to every pending task in the process.
+func (l *ListViewImpl) invalidatesView(err error) bool {
+	if err == nil || isInterruptedCall(err) {
+		return false
+	}
+	if soap.IsSoapFault(err) {
+		switch f := soap.ToSoapFault(err).VimFault().(type) {
+		case types.NotAuthenticated, *types.NotAuthenticated:
+			return true
+		case types.ManagedObjectNotFound:
+			return l.isCurrentView(f.Obj)
+		case *types.ManagedObjectNotFound:
+			return l.isCurrentView(f.Obj)
+		}
+		return false
+	}
+	if soap.IsVimFault(err) {
+		_, notAuthenticated := soap.ToVimFault(err).(*types.NotAuthenticated)
+		return notAuthenticated
+	}
+	// No SOAP answer: a transport failure (connection refused or reset, TLS,
+	// EOF). The listener has to reconnect.
+	return true
+}
+
+// isCurrentView reports whether ref names the current ListView object. Only
+// Type and Value are compared, as cnsvsphere.IsManagedObjectNotFound does: the
+// reference in a fault may carry a ServerGUID the one returned by
+// CreateListView does not, or the other way round.
+func (l *ListViewImpl) isCurrentView(ref types.ManagedObjectReference) bool {
+	if l.listView == nil {
+		return false
+	}
+	current := l.listView.Reference()
+	return ref.Type == current.Type && ref.Value == current.Value
+}
+
+// isInterruptedCall reports whether a call ended because its context did, so
+// whether vCenter applied it is unknown.
+func isInterruptedCall(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// discardInterruptedAdd removes a task whose Add was interrupted and may have
+// been applied anyway. If that cannot be confirmed either, the view is rebuilt,
+// which was the only remedy before.
+//
+// A successful Remove does not prove the task is out of the view. The
+// interrupted Add may still be in progress in vCenter, and the Remove goes out
+// on another connection, so vCenter can run it first and apply the Add after.
+// The task then stays in the view with no map entry, and the next retry of the
+// same task gets no initial update and waits until its caller's timeout. That
+// fixes itself: the retry's cleanup RemoveTask takes the task out of the view,
+// so the retry after it is reported normally. It is rare -- it needs an Add
+// that vCenter takes longer than listViewCallTimeout to apply, overtaken by the
+// Remove -- and costs one retry of one task. Rebuilding the view instead would
+// close the gap, but it fails every pending task in the process.
+func (l *ListViewImpl) discardInterruptedAdd(ctx context.Context, taskMoRef types.ManagedObjectReference) {
+	log := logger.GetLogger(ctx)
+	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listViewCallTimeout)
+	defer cancel()
+	if _, err := l.listView.Remove(removeCtx, []types.ManagedObjectReference{taskMoRef}); err != nil {
+		log.Warnf("could not remove task %v after an interrupted add, rebuilding the listview: %v", taskMoRef, err)
+		l.SetListViewNotReady(ctx)
+	}
+}
+
+// faultTypeName names a task fault the way the rest of the driver reports
+// faults, for example "vim.fault.InvalidState".
+func faultTypeName(fault *types.LocalizedMethodFault) string {
+	if fault == nil || fault.Fault == nil {
+		return "unknown fault"
+	}
+	name := reflect.TypeOf(fault.Fault).String()
+	if i := strings.LastIndex(name, "."); i >= 0 {
+		name = name[i+1:]
+	}
+	return csifault.VimFaultPrefix + name
 }
 
 func (l *ListViewImpl) SetListViewNotReady(ctx context.Context) {
@@ -289,13 +507,18 @@ func (l *ListViewImpl) SetListViewNotReady(ctx context.Context) {
 	log.Info("cancelled context")
 }
 
+// connect establishes the vCenter session the ListView rides on.
+//
+// l.mu is deliberately not held here. l.mu guards ListView state (isReady, the
+// listView object, the waitForUpdates context); the connection is guarded by
+// the VirtualCenter's own ClientMutex, which Connect takes. Holding l.mu as
+// well put a lock every AddTask and RemoveTask needs -- while they hold viewMu
+// -- behind however long a login takes, so the deadline those calls set for
+// themselves bounded nothing.
 func (l *ListViewImpl) connect() error {
-	log := logger.GetLogger(l.ctx)
-	log.Debugf("waiting for lock before calling connect")
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	log.Debugf("acquired lock before calling connect")
-	return l.virtualCenter.Connect(l.ctx)
+	ctx, cancel := context.WithTimeout(l.ctx, listViewCallTimeout)
+	defer cancel()
+	return l.vc().Connect(ctx)
 }
 
 // listenToTaskUpdates is a long-running goroutine
@@ -306,7 +529,9 @@ func (l *ListViewImpl) connect() error {
 func (l *ListViewImpl) listenToTaskUpdates() {
 	log := logger.GetLogger(l.ctx)
 	filter := getListViewWaitFilter(l.listView)
+	l.mu.Lock()
 	l.waitForUpdatesContext, l.waitForUpdatesCancelFunc = context.WithCancel(context.Background())
+	l.mu.Unlock()
 	// we need to recreate the listView and the wait filter after any error from vc
 	// for the first iteration we already have the listView and filter initialized
 	recreateView := false
@@ -320,12 +545,28 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 			log.Infof("connection to vc successful")
 		}
 
+		// Read the client before taking any ListView lock: VimClient waits on
+		// the VirtualCenter's ClientMutex, and nothing below may hold viewMu or
+		// l.mu while waiting on a connection.
+		vimClient := l.vc().VimClient()
+		if vimClient == nil {
+			log.Error("vCenter client is nil after a successful connect")
+			time.Sleep(waitForUpdatesRetry)
+			continue
+		}
+
 		log.Infof("attempting lock before re-creating listview")
+		setupCtx, setupCancel := context.WithTimeout(l.ctx, listViewCallTimeout)
+		if err := l.viewMu.Lock(setupCtx); err != nil {
+			setupCancel()
+			log.Errorf("failed to acquire listview lock: %v", err)
+			continue
+		}
 		l.mu.Lock()
 		log.Infof("acquired lock before re-creating listview")
 		if recreateView {
 			if l.listView != nil {
-				destroyListviewErr := l.listView.Destroy(l.ctx)
+				destroyListviewErr := l.listView.Destroy(setupCtx)
 				if destroyListviewErr != nil {
 					// ignoring the error and re-creating the list view
 					log.Errorf("failed to destroy listview object. err: %v", destroyListviewErr)
@@ -334,10 +575,14 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 				}
 			}
 			log.Info("re-creating the listView object")
-			err := l.createListView(l.ctx, nil)
+			// newListView, not createListView: the loop connected above, and
+			// re-connecting here would do it with viewMu and l.mu held.
+			err := l.newListView(setupCtx, vimClient, nil)
 			if err != nil {
 				log.Errorf("failed to create a ListView. error: %+v", err)
 				l.mu.Unlock()
+				l.viewMu.Unlock()
+				setupCancel()
 				continue
 			}
 			log.Info("successfully created listview")
@@ -349,15 +594,19 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 
 		log.Info("Starting listening for task updates...")
 		log.Infof("waitForUpdatesContext %v", l.waitForUpdatesContext)
-		pc, pcErr := property.DefaultCollector(l.virtualCenter.Client.Client).Create(l.ctx)
+		pc, pcErr := property.DefaultCollector(vimClient).Create(setupCtx)
 		if pcErr != nil {
 			log.Errorf("failed to create PropertyCollector for WaitForUpdatesEx for ListView. error: %+v", pcErr)
 			l.mu.Unlock()
+			l.viewMu.Unlock()
+			setupCancel()
 			continue
 		}
 		l.isReady = true
 		log.Infof("listview ready state is %v", l.isReady)
 		l.mu.Unlock()
+		l.viewMu.Unlock()
+		setupCancel()
 		err := property.WaitForUpdatesEx(l.waitForUpdatesContext, pc, filter, func(updates []types.ObjectUpdate) bool {
 			log.Debugf("Got %d property collector update(s)", len(updates))
 			for _, update := range updates {
@@ -376,7 +625,9 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 		// Attempt to clean up the property collector using a new context to
 		// ensure it goes through. This call *might* fail if the session's
 		// auth has expired, but it is worth trying.
-		_ = pc.Destroy(context.Background())
+		destroyCtx, destroyCancel := context.WithTimeout(context.Background(), listViewCallTimeout)
+		_ = pc.Destroy(destroyCtx)
+		destroyCancel()
 
 		// if property collector returns any errors,
 		// we want to immediately return a fault for all the pending tasks in the map
@@ -385,7 +636,10 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 			log.Errorf("WaitForUpdates returned err: %v for vc: %+v", err,
 				l.virtualCenter.Config.Host)
 			recreateView = true
-			l.reportErrorOnAllPendingTasks(err)
+			if err := l.viewMu.Lock(l.ctx); err != nil {
+				log.Errorf("failed to acquire listview lock after collector failure: %v", err)
+				return
+			}
 			log.Info("waiting for lock before setting listview ready state to false")
 			l.mu.Lock()
 			log.Info("acquired lock before setting listview ready state to false")
@@ -393,6 +647,8 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 			l.isReady = false
 			log.Infof("listview ready state is %v", l.isReady)
 			l.mu.Unlock()
+			l.reportErrorOnAllPendingTasks(err)
+			l.viewMu.Unlock()
 		}
 		// use case: unit tests: this will help us stop listening
 		// and finish the unit test
@@ -409,7 +665,7 @@ func (l *ListViewImpl) reportErrorOnAllPendingTasks(err error) {
 	for _, taskDetails := range l.taskMap.GetAll() {
 		result := TaskResult{
 			TaskInfo: nil,
-			Err:      err,
+			Err:      fmt.Errorf("%w: %w", ErrTaskMonitoring, err),
 		}
 		// Non-blocking send
 		select {
@@ -443,7 +699,14 @@ func (l *ListViewImpl) processTaskUpdate(prop types.PropertyChange) {
 		return
 	} else if taskInfo.State == types.TaskInfoStateError {
 		result.TaskInfo = nil
-		result.Err = errors.New(taskInfo.Error.LocalizedMessage)
+		// Name the fault type as well: the localized message alone ("The
+		// operation is not allowed in the current state") does not say which
+		// fault it was, and this text reaches CR status and events.
+		var message string
+		if taskInfo.Error != nil {
+			message = taskInfo.Error.LocalizedMessage
+		}
+		result.Err = fmt.Errorf("%w: %s (%s)", ErrTaskFailed, message, faultTypeName(taskInfo.Error))
 	} else {
 		result.TaskInfo = &taskInfo
 		result.Err = nil
@@ -463,7 +726,22 @@ func (l *ListViewImpl) processTaskUpdate(prop types.PropertyChange) {
 // RemoveTasksMarkedForDeletion goes over the list of tasks in the map
 // and removes tasks that have been marked for deletion
 func RemoveTasksMarkedForDeletion(l *ListViewImpl) {
-	ctx := logger.NewContextWithLogger(context.Background())
+	ctx, cancel := context.WithTimeout(logger.NewContextWithLogger(context.Background()), listViewCallTimeout)
+	defer cancel()
+	// Tasks are marked only after a failed removal, so there is usually
+	// nothing to purge, and that case takes no lock at all.
+	if !hasTasksMarkedForRemoval(l.taskMap) {
+		return
+	}
+	// Exclusive, unlike RemoveTask. The purge works from a snapshot of the map:
+	// under a shared hold an AddTask that re-registers a marked task could run
+	// between the snapshot and the purge, which would then remove the fresh
+	// registration from both the view and the map, and its waiter would never
+	// hear back.
+	if err := l.viewMu.Lock(ctx); err != nil {
+		return
+	}
+	defer l.viewMu.Unlock()
 	log := logger.GetLogger(ctx)
 	if l.listView == nil {
 		log.Errorf("ListView is empty. Will attempt to remove invalid tasks in next attempt. ")
@@ -473,7 +751,10 @@ func RemoveTasksMarkedForDeletion(l *ListViewImpl) {
 	var tasksToDelete []types.ManagedObjectReference
 	for _, taskDetails := range l.taskMap.GetAll() {
 		if taskDetails.MarkedForRemoval {
-			_, err := l.listView.Remove(l.ctx, []types.ManagedObjectReference{taskDetails.Reference})
+			if ctx.Err() != nil {
+				break
+			}
+			_, err := l.listView.Remove(ctx, []types.ManagedObjectReference{taskDetails.Reference})
 			if err != nil {
 				log.Errorf("failed to remove task from ListView. error: %+v", err)
 				continue
@@ -487,15 +768,31 @@ func RemoveTasksMarkedForDeletion(l *ListViewImpl) {
 	log.Debugf("pending tasks count after purging: %v", l.taskMap.Count())
 }
 
+// hasTasksMarkedForRemoval reports whether any task in the map is marked for
+// removal.
+func hasTasksMarkedForRemoval(taskMap InMemoryMapIf) bool {
+	for _, taskDetails := range taskMap.GetAll() {
+		if taskDetails.MarkedForRemoval {
+			return true
+		}
+	}
+	return false
+}
+
 // MarkTaskForDeletion marks a given task MoRef for deletion by setting a boolean flag in the TaskDetails object
 func (l *ListViewImpl) MarkTaskForDeletion(ctx context.Context, taskMoRef types.ManagedObjectReference) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listViewCallTimeout)
+	defer cancel()
+	if err := l.viewMu.RLock(ctx); err != nil {
+		return fmt.Errorf("%w: %w", ErrTaskMonitoring, err)
+	}
+	defer l.viewMu.RUnlock()
 	log := logger.GetLogger(ctx)
-	taskDetails, ok := l.taskMap.Get(taskMoRef)
-	if !ok {
+	// One map operation: viewMu is only held shared here, so a separate Get
+	// and Upsert could write back a stale copy over a concurrent change.
+	if !l.taskMap.MarkForRemoval(taskMoRef) {
 		return logger.LogNewErrorf(log, "failed to retrieve taskDetails for %+v", taskMoRef)
 	}
-	taskDetails.MarkedForRemoval = true
-	l.taskMap.Upsert(taskMoRef, taskDetails)
 	log.Infof("%v marked for deletion", taskMoRef)
 	return nil
 }

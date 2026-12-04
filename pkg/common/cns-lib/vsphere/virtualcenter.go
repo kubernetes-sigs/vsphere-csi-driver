@@ -34,6 +34,7 @@ import (
 
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/pbm"
@@ -49,6 +50,7 @@ import (
 	"github.com/vmware/govmomi/vslm"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/tlsprofile"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 
@@ -65,25 +67,32 @@ const (
 	statusSuccess = "success"
 	// failed request
 	statusFailUnknown = "fail-unknown"
-
-	// Retry configuration for InvalidLogin errors during connection establishment.
-	// These constants define the retry behavior when authentication fails,
-	// which can happen during password rotation by WCP service.
-	// Uses a flat 3-minute (180s) delay matching vCenter's SSO lockout window
-	// (5 attempts in 180s). After one retry, the function returns an error,
-	// allowing Kubernetes to restart the container for fresh attempts.
-	// This approach is lockout-proof and leverages Kubernetes' restart mechanism.
-	maxLoginRetries = 2 // Initial attempt + 1 retry after 180s
-	retryDelay      = 3 * time.Minute
-
-	// restLoginCooldown is how long connect() waits before attempting another
-	// rest login after one was rejected as an authentication failure. It matches
-	// retryDelay, and for the same reason: the rest re-login path runs on every
-	// connect() and has no attempt limit of its own, so without a cooldown a
-	// wrong password would spend vCenter's SSO lockout budget (5 attempts in
-	// 180s) within seconds on an active cluster and lock the account out.
-	restLoginCooldown = retryDelay
 )
+
+// loginCooldown is how long Connect refuses to attempt another full login after
+// one was rejected as an InvalidLogin, which is what password rotation by the
+// WCP service looks like from here. It matches vCenter's SSO lockout window
+// (5 attempts in 180s), so a wrong password can never spend more than one
+// attempt per window no matter how many callers ask for a connection.
+//
+// The cooldown is a wall-clock stamp rather than a sleep inside Connect on
+// purpose. Sleeping held ClientMutex for the whole delay -- every other caller
+// of Connect, and everything downstream of them, queued behind an attempt that
+// was only ever going to wait -- and it bounded nothing: a caller with a
+// shorter context than the delay returned early, so the next caller started a
+// fresh attempt and the lockout budget was spent at the rate callers arrived.
+// A stamp is honoured by every caller regardless of its deadline, and the retry
+// happens on whichever caller's Connect lands after the cooldown expires.
+// A variable rather than a constant so tests can shorten it.
+var loginCooldown = 3 * time.Minute
+
+// restLoginCooldown is how long connect() waits before attempting another
+// rest login after one was rejected as an authentication failure. It matches
+// loginCooldown, and for the same reason: the rest re-login path runs on every
+// connect() and has no attempt limit of its own, so without a cooldown a
+// wrong password would spend vCenter's SSO lockout budget (5 attempts in
+// 180s) within seconds on an active cluster and lock the account out.
+var restLoginCooldown = loginCooldown
 
 // restLoginTimeout bounds a rest re-login attempt on connect()'s repair path.
 // NewClient sets soap.Client.Timeout to 0 and the rest client shares that
@@ -92,6 +101,24 @@ const (
 // which every other caller of Connect is queued behind. A variable rather than
 // a constant so tests can shorten it.
 var restLoginTimeout = 60 * time.Second
+
+// sessionCheckInterval is how long a session that Connect has verified with
+// vCenter is trusted before Connect verifies it again.
+//
+// Verifying takes two round trips, a SOAP UserSession read and a rest session
+// read, and it runs under ClientMutex, which every caller of Connect shares.
+// Connect is called before nearly every vCenter operation, so verifying on every
+// call capped the whole process at however many verifications the lock let
+// through: about 27 a second at 10-30ms each, and 3-4 a second when a loaded
+// vCenter took ~140ms to answer the rest read. Every vCenter operation in the
+// process queued behind that, while vCenter itself had capacity to spare.
+//
+// Trusting a verified session for this long does not delay noticing a lost one:
+// a SOAP call that fails with NotAuthenticated withdraws the trust at once (see
+// MetricRoundTripper.onNotAuthenticated), and the next Connect verifies and logs
+// in again. Only a session lost without any SOAP call noticing waits out the
+// interval. A variable rather than a constant so tests can change it.
+var sessionCheckInterval = 30 * time.Second
 
 // VirtualCenter holds details of a virtual center instance.
 type VirtualCenter struct {
@@ -109,7 +136,10 @@ type VirtualCenter struct {
 	VsanClient *vsan.Client
 	// VslmClient represents the Vslm client instance.
 	VslmClient *vslm.Client
-	// ClientMutex is used for exclusive connection creation.
+	// ClientMutex is used for exclusive connection creation. Connect holds it
+	// for every call, so nothing that can take a network round trip should run
+	// under it on the common path: a session verified within
+	// sessionCheckInterval is trusted without one.
 	ClientMutex *sync.Mutex
 	// restLoginCooldownUntil is the time before which connect() will not
 	// attempt another rest re-login, set when one was rejected as an
@@ -117,11 +147,132 @@ type VirtualCenter struct {
 	// written only from connect(), which callers reach through Connect while it
 	// holds ClientMutex, the same protection vc.Client and vc.RestClient have.
 	restLoginCooldownUntil time.Time
+	// loginCooldownUntil is the time before which Connect will not attempt
+	// another full login, set when one was rejected as an InvalidLogin. Zero
+	// means no cooldown is in effect. loginCooldownErr is the rejection that
+	// set it, replayed to callers that arrive during the cooldown so they see
+	// the real authentication failure rather than a substitute error that
+	// IsInvalidLoginError would not recognise. Both are read and written only
+	// from Connect while it holds ClientMutex, the same protection vc.Client
+	// and restLoginCooldownUntil have.
+	loginCooldownUntil time.Time
+	loginCooldownErr   error
+	// sessionTrust records which client Connect last confirmed with vCenter,
+	// and when. It is held by pointer, like ClientMutex, so every copy of this
+	// VirtualCenter (see Snapshot) shares it, and a NotAuthenticated fault seen
+	// through any of them withdraws the trust for all. Created on first use by
+	// sessionTrustLocked, under ClientMutex.
+	sessionTrust *sessionTrust
+}
+
+// sessionTrust is the state behind Connect's sessionCheckInterval fast path.
+//
+// It has its own mutex rather than relying on ClientMutex, because the SOAP
+// round tripper withdraws the trust on a NotAuthenticated fault from whichever
+// goroutine made the call, and that goroutine may not hold ClientMutex, or may
+// be connect() itself, holding it. mu is never held across a network call or
+// while taking ClientMutex, so taking it never waits on anything slow.
+type sessionTrust struct {
+	mu sync.Mutex
+	// client is the client whose session was confirmed. The trust applies to
+	// that client only: a copy of the VirtualCenter that logged in again on its
+	// own has a different client, and the session the original still holds was
+	// not the one confirmed.
+	client *govmomi.Client
+	// verifiedAt is when the session was confirmed. Zero means the next Connect
+	// must confirm it.
+	verifiedAt time.Time
+	// invalidations counts invalidate calls. connect() samples it before
+	// verifying, and the verification is recorded only if no invalidation
+	// landed in between: a NotAuthenticated seen on another goroutine while
+	// connect() was running may be about the session connect() just verified,
+	// and recording the verification would hide it for a full
+	// sessionCheckInterval.
+	invalidations uint64
+}
+
+// generation returns the invalidation count, to pass to markVerified.
+func (s *sessionTrust) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.invalidations
+}
+
+// markVerified records that client's session was confirmed live, unless an
+// invalidation has happened since generation returned gen. The check and the
+// write happen under one lock, so an invalidation cannot land between them.
+func (s *sessionTrust) markVerified(gen uint64, client *govmomi.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.invalidations != gen {
+		return
+	}
+	s.client, s.verifiedAt = client, time.Now()
+}
+
+// invalidate makes the next Connect confirm the session with vCenter rather
+// than trusting the last confirmation.
+func (s *sessionTrust) invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidations++
+	s.client, s.verifiedAt = nil, time.Time{}
+}
+
+// trusted reports whether client's session was confirmed live within
+// sessionCheckInterval.
+func (s *sessionTrust) trusted(client *govmomi.Client) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return client != nil && s.client == client && !s.verifiedAt.IsZero() &&
+		time.Since(s.verifiedAt) < sessionCheckInterval
+}
+
+// sessionTrustLocked returns vc's sessionTrust, creating it on first use. The
+// caller must hold ClientMutex, which is what makes the lazy creation safe.
+func (vc *VirtualCenter) sessionTrustLocked() *sessionTrust {
+	if vc.sessionTrust == nil {
+		vc.sessionTrust = &sessionTrust{}
+	}
+	return vc.sessionTrust
+}
+
+// invalidateSessionCheck makes the next Connect confirm the session with
+// vCenter rather than trusting the last confirmation. The caller must hold
+// ClientMutex.
+func (vc *VirtualCenter) invalidateSessionCheck() {
+	vc.sessionTrustLocked().invalidate()
+}
+
+// sessionRecentlyVerified reports whether vc.Client's session was confirmed
+// live within sessionCheckInterval. The caller must hold ClientMutex.
+func (vc *VirtualCenter) sessionRecentlyVerified() bool {
+	return vc.sessionTrustLocked().trusted(vc.Client)
+}
+
+// Snapshot returns a copy of vc taken under ClientMutex, for callers that want
+// a VirtualCenter whose client fields a concurrent Disconnect cannot clear
+// from under them. Copying without the lock races every write connect() and
+// Disconnect make to those fields.
+//
+// The copy shares ClientMutex and the session trust with vc, so a
+// NotAuthenticated fault seen through either withdraws the trust for both. It
+// does not share the client fields: a Connect on the copy that has to log in
+// again updates the copy only, and vc then verifies its own session rather
+// than trusting the copy's.
+func (vc *VirtualCenter) Snapshot() VirtualCenter {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	vc.sessionTrustLocked()
+	return *vc
 }
 
 type MetricRoundTripper struct {
 	roundTripper soap.RoundTripper
 	clientName   string
+	// onNotAuthenticated, if set, is called when a request fails with a
+	// NotAuthenticated fault, i.e. the session the client rides on is gone.
+	onNotAuthenticated func()
 }
 
 var (
@@ -236,6 +387,9 @@ func (vc *VirtualCenter) NewClient(ctx context.Context, useragent string) (*govm
 		log.Debugf("using thumbprint %s for url %s ", vc.Config.Thumbprint, url.Host)
 	}
 
+	// Advertise the full (post-quantum) key exchange group list to vCenter.
+	tlsprofile.ApplyClient(soapClient.DefaultTransport().TLSClientConfig)
+
 	soapClient.Timeout = 0 * time.Minute
 	log.Debugf("Setting vCenter soap client timeout to %v", soapClient.Timeout)
 	vimClient, err := vim25.NewClient(ctx, soapClient)
@@ -284,7 +438,14 @@ func (vc *VirtualCenter) NewClient(ctx context.Context, useragent string) (*govm
 		vc.Config.RoundTripperCount = DefaultRoundTripperCount
 	}
 	rt := vim25.Retry(client.RoundTripper, vim25.TemporaryNetworkError(vc.Config.RoundTripperCount))
-	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt}
+	// The soap client carries the property-collector traffic, the busiest
+	// stream of calls this process makes, so a lost session shows up here first.
+	// The hook is bound to the shared sessionTrust rather than to vc, so it
+	// withdraws the trust for every copy of vc, including the one the hook was
+	// not created from. NewClient is called only from connect(), under
+	// ClientMutex.
+	client.RoundTripper = &MetricRoundTripper{clientName: "soap", roundTripper: rt,
+		onNotAuthenticated: vc.sessionTrustLocked().invalidate}
 	return client, restClient, nil
 }
 
@@ -456,6 +617,7 @@ func (vc *VirtualCenter) restLogin(ctx context.Context, client *govmomi.Client, 
 // This helper is used during error handling and retry logic.
 func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 	log := logger.GetLogger(ctx)
+	vc.invalidateSessionCheck()
 	if vc.Client != nil {
 		if err := vc.Client.Logout(ctx); err != nil {
 			log.With("err", err).Warn("Could not logout of VC session")
@@ -471,68 +633,67 @@ func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 }
 
 // Connect establishes a new connection with vSphere with updated credentials.
-// If credentials are invalid due to password rotation, it retries with a flat 3-minute delay
-// to avoid account lockout. The delay matches vCenter's SSO lockout window (5 attempts in 180s),
-// ensuring each retry happens after the previous lockout window expires.
-// For any other failure, it fails immediately without retry.
-// After each login attempt, the client is cleaned up to avoid resource leaks.
+//
+// An InvalidLogin -- what password rotation by the WCP service looks like from
+// here -- puts the whole VirtualCenter into a loginCooldown, during which every
+// Connect replays that rejection without going near vCenter. That is the only
+// thing keeping a wrong password inside vCenter's SSO lockout budget: Connect
+// is called per operation, by the listview watchdog on a 30s ticker and by the
+// listview update loop, and nothing else limits how often those arrive. The
+// cooldown deliberately replaces an in-Connect retry delay, which held
+// ClientMutex for its whole duration and was cut short by any caller whose own
+// context was shorter -- see loginCooldown.
+//
+// For any other failure, it fails immediately. After each login attempt, the
+// client is cleaned up to avoid resource leaks.
+//
+// A session confirmed live within sessionCheckInterval is trusted without
+// asking vCenter again, so the common call holds ClientMutex only long enough
+// to read a timestamp. Confirming takes two round trips, and Connect runs before
+// nearly every vCenter operation in the process, all of them queued on this one
+// lock; see sessionCheckInterval.
 func (vc *VirtualCenter) Connect(ctx context.Context) error {
 	log := logger.GetLogger(ctx)
 
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
 
-	var err error
-	for attempt := 1; attempt <= maxLoginRetries; attempt++ {
-		err = vc.connect(ctx)
-		if err == nil {
-			// Connection successful
-			log.With("attempt", attempt).Debug("Successfully connected to vCenter")
-			return nil
-		}
-
-		// Check if this is an InvalidLogin error that we should retry
-		if !IsInvalidLoginError(ctx, err) {
-			// Not an authentication error - fail immediately without retry
-			log.With("err", err).Error("Cannot connect to vCenter")
-			break
-		}
-
-		// If this is the last attempt, don't wait - just exit
-		if attempt >= maxLoginRetries {
-			log.With("attempts", maxLoginRetries, "err", err).
-				Warn("Cannot connect to vCenter after all retry attempts with InvalidLogin error")
-			break
-		}
-
-		// Log the retry attempt
-		log.With("attempt", attempt, "retryDelay", retryDelay, "maxAttempts", maxLoginRetries).
-			Warn("Unable to login to VC with invalid login error, retrying (possibly due to credential rotation)")
-
-		// Cleanup before retrying to ensure clean state
-		vc.cleanupVCClient(ctx)
-
-		// Wait before retrying.
-		// Since defer in not a good practice in loops, we stop the timer explicitly.
-		retryTimer := time.NewTimer(retryDelay)
-		select {
-		case <-ctx.Done():
-			retryTimer.Stop()
-			log.With("err", ctx.Err()).Error("Context cancelled during retry backoff")
-			return ctx.Err()
-		case <-retryTimer.C:
-			retryTimer.Stop()
-			// Continue to next attempt
-		}
+	if remaining := time.Until(vc.loginCooldownUntil); remaining > 0 {
+		log.With("remaining", remaining.Truncate(time.Second), "err", vc.loginCooldownErr).
+			Warn("not attempting a vCenter login: the last attempt was rejected as an invalid login, " +
+				"and retrying it on every Connect risks locking the account out")
+		return vc.loginCooldownErr
 	}
 
-	// We reach here in one of the following cases:
-	// 1. All retry attempts failed with InvalidLogin errors.
-	// 2. The context was cancelled.
-	// 3. Some other error occurred while creating a new client.
-	// In all these cases, we need to clean up the client before returning the error.
+	trust := vc.sessionTrustLocked()
+	if vc.Client != nil && vc.RestClient != nil && trust.trusted(vc.Client) {
+		return nil
+	}
+
+	gen := trust.generation()
+	err := vc.connect(ctx)
+	if err == nil {
+		log.Debug("Successfully connected to vCenter")
+		vc.loginCooldownUntil, vc.loginCooldownErr = time.Time{}, nil
+		trust.markVerified(gen, vc.Client)
+		return nil
+	}
+
+	wrapped := fmt.Errorf("failed to connect to vCenter: %w", err)
+	if IsInvalidLoginError(ctx, err) {
+		// Stamped before cleanup so the cooldown holds even if cleanup itself
+		// fails: a caller arriving a moment later must not get a fresh attempt.
+		vc.loginCooldownUntil, vc.loginCooldownErr = time.Now().Add(loginCooldown), wrapped
+		log.With("cooldown", loginCooldown, "err", err).
+			Warn("Unable to login to VC with invalid login error (possibly due to credential rotation); " +
+				"not attempting another login until the cooldown expires")
+	} else {
+		log.With("err", err).Error("Cannot connect to vCenter")
+	}
+
+	// Clean up the client before returning the error, in both branches.
 	vc.cleanupVCClient(ctx)
-	return fmt.Errorf("failed to connect to vCenter: %w", err)
+	return wrapped
 }
 
 // connect creates a connection to the virtual center host.
@@ -949,6 +1110,24 @@ func (vc *VirtualCenter) GetDatacenters(ctx context.Context) ([]*Datacenter, err
 	return vc.ListDatacenters(ctx)
 }
 
+// VimClient returns the vim25 client of the current connection, or nil if
+// there is none yet.
+//
+// vc.Client is read under ClientMutex here, not bare: connect() rewrites it
+// under that same lock on every reconnect, so an unlocked read races that
+// write (the same reasoning spelled out in GetTagManager). Callers that hold a
+// lock of their own while reading the client should use this instead of
+// widening their lock to cover Connect -- a lock held across a login is a lock
+// held for as long as the login takes.
+func (vc *VirtualCenter) VimClient() *vim25.Client {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	if vc.Client == nil {
+		return nil
+	}
+	return vc.Client.Client
+}
+
 // Disconnect disconnects the virtual center host connection if connected.
 //
 // Takes ClientMutex for its whole body, the same protection Connect/connect
@@ -962,6 +1141,9 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
 
+	// Whatever happens below, the next Connect must not trust a session that
+	// was confirmed before this disconnect.
+	vc.invalidateSessionCheck()
 	if vc.Client == nil {
 		log.Info("Client wasn't connected, ignoring")
 		return nil
@@ -1272,6 +1454,9 @@ func (mrt *MetricRoundTripper) RoundTrip(ctx context.Context, req, resp soap.Has
 	requestTime := time.Now()
 	err := mrt.roundTripper.RoundTrip(ctx, req, resp)
 	if err != nil {
+		if mrt.onNotAuthenticated != nil && fault.Is(err, &types.NotAuthenticated{}) {
+			mrt.onNotAuthenticated()
+		}
 		timeTaken := time.Since(requestTime).Seconds()
 		prometheus.RequestOpsMetric.WithLabelValues(requestName, mrt.clientName, statusFailUnknown).Observe(timeTaken)
 		return err
