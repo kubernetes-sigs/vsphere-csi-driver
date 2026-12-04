@@ -338,8 +338,8 @@ func (e *placementNotCurrentError) Error() string { return e.st.Err().Error() }
 func (e *placementNotCurrentError) GRPCStatus() *status.Status { return e.st }
 
 // kubeReadError maps a failed Kubernetes API read. NotFound is a stable state of the request and
-// keeps FailedPrecondition; any other error is transient, and Unavailable tells external-provisioner
-// to retry instead of treating the attempt as finished.
+// keeps FailedPrecondition. Every other failure, transient or not (for example Forbidden), maps to
+// Unavailable, which tells external-provisioner to retry instead of treating the attempt as finished.
 func kubeReadError(err error, format string, args ...any) error {
 	code := codes.Unavailable
 	if apierrors.IsNotFound(err) {

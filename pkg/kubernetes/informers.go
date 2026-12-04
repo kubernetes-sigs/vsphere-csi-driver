@@ -255,17 +255,17 @@ func (im *InformerManager) AddConfigMapListener(ctx context.Context, client clie
 // InitPodInformer registers the Pod shared informer with the factory (no event handlers).
 // Idempotent. Call before Listen when only the Pod lister/cache is needed (e.g. WCP host-local
 // placement). A listener added later through AddPodListener shares the same informer.
-func (im *InformerManager) InitPodInformer() {
+// managedFields are stripped from the cached Pods, as for the PV and PVC informers.
+func (im *InformerManager) InitPodInformer(ctx context.Context) {
 	if im.podInformer != nil {
 		return
 	}
+	log := logger.GetLogger(ctx)
 	im.podInformer = im.informerFactory.Core().V1().Pods().Informer()
+	if err := im.podInformer.SetTransform(TransformStripManagedFields); err != nil {
+		log.Warnf("failed to set managedFields-stripping transform on Pod informer: %v", err)
+	}
 	im.podSynced = im.podInformer.HasSynced
-}
-
-// PodInformerSynced returns the Pod informer's HasSynced func, or nil if not registered.
-func (im *InformerManager) PodInformerSynced() cache.InformerSynced {
-	return im.podSynced
 }
 
 // AddPodListener hooks up add, update, delete callbacks.

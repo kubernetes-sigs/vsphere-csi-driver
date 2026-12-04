@@ -409,9 +409,10 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 
 	if isHostLocalStorageAndPodVMV2Enabled(ctx) {
 		im := k8s.NewInformer(ctx, c.k8sClient)
-		im.InitPodInformer()
-		im.Listen()
-		if podSynced := im.PodInformerSynced(); podSynced != nil && !cache.WaitForCacheSync(ctx.Done(), podSynced) {
+		im.InitPodInformer(ctx)
+		// Listen waits for every registered informer, including the Pod informer, to sync and
+		// returns nil if the wait is stopped first.
+		if im.Listen() == nil {
 			return logger.LogNewErrorf(log, "host-local placement Pod informer cache sync failed")
 		}
 		c.podLister = im.GetPodLister()
