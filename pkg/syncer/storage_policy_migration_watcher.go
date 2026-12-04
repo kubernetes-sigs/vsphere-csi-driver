@@ -54,6 +54,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo"
@@ -541,17 +542,9 @@ func getMigrationCR(ctx context.Context, namespace, kind, name string) (*unstruc
 func migrationCRGVR(kind string) (schema.GroupVersionResource, error) {
 	switch kind {
 	case common.MigrationCRKindVMInfra:
-		return schema.GroupVersionResource{
-			Group:    common.MobilityOperatorGroup,
-			Version:  common.MobilityOperatorVersion,
-			Resource: common.MobilityOperatorVMInfraResource,
-		}, nil
+		return apigate.VirtualMachineInfraMigrationsGVR, nil
 	case common.MigrationCRKindVolume:
-		return schema.GroupVersionResource{
-			Group:    common.MobilityOperatorGroup,
-			Version:  common.MobilityOperatorVersion,
-			Resource: common.MobilityOperatorVolumeResource,
-		}, nil
+		return apigate.VolumeMigrationsGVR, nil
 	}
 	return schema.GroupVersionResource{}, fmt.Errorf("unsupported migration CR kind %q", kind)
 }

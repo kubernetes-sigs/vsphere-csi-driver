@@ -17,7 +17,9 @@ limitations under the License.
 package syncer
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/workqueue"
@@ -115,5 +117,32 @@ func TestDelStoragePolicyQuota_EnqueuesWithIsDeletedTrue(t *testing.T) {
 	}
 	if items[0].policyQuota.Spec.StoragePolicyId != "policy-del" {
 		t.Errorf("StoragePolicyId = %q, want %q", items[0].policyQuota.Spec.StoragePolicyId, "policy-del")
+	}
+}
+
+func TestWaitForQuotaCacheSyncTimesOut(t *testing.T) {
+	old := quotaCacheSyncTimeout
+	quotaCacheSyncTimeout = 50 * time.Millisecond
+	defer func() { quotaCacheSyncTimeout = old }()
+
+	err := waitForQuotaCacheSync(context.Background(), make(chan struct{}), func() bool { return false })
+	if err == nil {
+		t.Fatal("expected an error when the cache never syncs")
+	}
+}
+
+func TestWaitForQuotaCacheSyncSucceeds(t *testing.T) {
+	err := waitForQuotaCacheSync(context.Background(), make(chan struct{}), func() bool { return true })
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestWaitForQuotaCacheSyncStopsWhenStopChCloses(t *testing.T) {
+	stopCh := make(chan struct{})
+	close(stopCh)
+
+	if err := waitForQuotaCacheSync(context.Background(), stopCh, func() bool { return false }); err == nil {
+		t.Fatal("expected an error when stopCh is closed before the cache syncs")
 	}
 }

@@ -30,11 +30,14 @@ import (
 	"time"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	rl "k8s.io/client-go/tools/leaderelection/resourcelock"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/node"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
@@ -62,6 +65,14 @@ const operationModeWebHookServer = "WEBHOOK_SERVER"
 // OperationModeWebHookServer starts container for metadata sync.
 const operationModeMetaDataSync = "METADATA_SYNC"
 
+// operationModeAPIGate runs as an init container. It blocks until every external API version the
+// controller needs is served, then exits.
+const operationModeAPIGate = "API_GATE"
+
+// apiGateTimeout bounds how long the API gate waits before it exits with an error. The kubelet then
+// restarts the init container, so the pod keeps retrying while its Events show what is missing.
+const apiGateTimeout = 10 * time.Minute
+
 var (
 	enableLeaderElection    = flag.Bool("leader-election", false, "Enable leader election.")
 	leaderElectionNamespace = flag.String("leader-election-namespace", "", "Namespace where the leader "+
@@ -77,7 +88,7 @@ var (
 			"Defaults to 5 seconds.")
 	printVersion  = flag.Bool("version", false, "Print syncer version and exit")
 	operationMode = flag.String("operation-mode", operationModeMetaDataSync,
-		"specify operation mode METADATA_SYNC or WEBHOOK_SERVER")
+		"specify operation mode METADATA_SYNC, WEBHOOK_SERVER or API_GATE")
 	enableWebhookClientCertVerification = flag.Bool("webhook-client-cert-verification", false,
 		"Enable client cert authenticate of apiserver to CSI webhook")
 
@@ -111,6 +122,11 @@ func main() {
 		log.Infof("GOMEMLIMIT is set to: %s", goMemLimit)
 	} else {
 		log.Infof("GOMEMLIMIT is not set, using Go default memory management")
+	}
+
+	// The API gate needs none of the set-up below, so it runs first and exits.
+	if *operationMode == operationModeAPIGate {
+		os.Exit(runAPIGate(ctx))
 	}
 
 	if *enableProfileLogger {
@@ -534,4 +550,43 @@ func inClusterNamespace() string {
 	}
 
 	return "default"
+}
+
+// runAPIGate waits for every API version in apigate.Requirements and returns the process exit code:
+// 0 when all are usable, 1 when setting up the clients fails or the wait times out.
+func runAPIGate(ctx context.Context) int {
+	log := logger.GetLogger(ctx)
+	log.Infof("Starting container with operation mode: %v", operationModeAPIGate)
+
+	cfg, err := k8s.GetKubeConfig(ctx)
+	if err != nil {
+		log.Errorf("API gate: failed to get kubeconfig. Error: %v", err)
+		return 1
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		log.Errorf("API gate: failed to create dynamic client. Error: %v", err)
+		return 1
+	}
+	disc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		log.Errorf("API gate: failed to create discovery client. Error: %v", err)
+		return 1
+	}
+	clientset, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		log.Errorf("API gate: failed to create clientset. Error: %v", err)
+		return 1
+	}
+
+	rec := apigate.NewPodRecorder(clientset)
+
+	waitCtx, cancel := context.WithTimeout(ctx, apiGateTimeout)
+	defer cancel()
+	if err := apigate.Wait(waitCtx, dyn, disc, apigate.Requirements, rec); err != nil {
+		log.Errorf("API gate: %v", err)
+		return 1
+	}
+	log.Info("API gate: all required APIs are usable")
+	return 0
 }

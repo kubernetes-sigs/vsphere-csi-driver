@@ -24,8 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 )
 
 // NodeMappingGVR identifies the platform resource that records which ESXi
@@ -36,11 +37,7 @@ import (
 //
 // These types mirror virtualnode.vmware.com/v1alpha1 NodeMapping from the
 // Supervisor controller-managers APIs; keep them in sync with that definition.
-var NodeMappingGVR = schema.GroupVersionResource{
-	Group:    "virtualnode.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "nodemappings",
-}
+var NodeMappingGVR = apigate.NodeMappingsGVR
 
 // NodeMappingConditionReady reports whether status.hosts reflects the current
 // set of ESXi hosts represented by the Node.
