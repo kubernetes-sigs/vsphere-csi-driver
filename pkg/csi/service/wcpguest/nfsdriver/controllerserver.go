@@ -20,12 +20,14 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -85,6 +87,13 @@ func (snap nfsSnapshot) archiveName(enableCompression bool) string {
 		return fmt.Sprintf("%v.tar.gz", snap.src)
 	}
 	return fmt.Sprintf("%v.tar", snap.src)
+}
+
+// sourceVolumeIDFileName is the name of the file, next to the archive, that holds the ID of the
+// volume the snapshot was cut from. DEVIATION FROM VENDORED UPSTREAM: upstream records nothing,
+// and the snapshot ID names only the source's directory, not its export or full ID.
+func (snap nfsSnapshot) sourceVolumeIDFileName() string {
+	return fmt.Sprintf("%v.source-volume-id", snap.src)
 }
 
 // Ordering of elements in the CSI volume id.
@@ -172,7 +181,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 	// Mount nfs base share so we can create a subdirectory
 	if err = cs.internalMount(ctx, nfsVol, parameters, volCap); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount nfs server: %v", err)
+		return nil, status.Errorf(mountErrorCode(err), "failed to mount nfs server: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, nfsVol); err != nil {
@@ -199,13 +208,33 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 
 	if req.GetVolumeContentSource() != nil {
-		if err := cs.copyVolume(ctx, req, nfsVol); err != nil {
-			// Leaving the half-populated directory would make the provisioner's retry find the
-			// directory, copy again over a partial result and report success.
-			if createdByThisCall {
-				cs.removeFailedVolumeDir(ctx, nfsVol, volCap, internalVolumePath)
+		// A copy can outlast the provisioner's timeout. Its retries are refused with Aborted while
+		// the copy holds the volume lock (TryAcquire above); one that comes after the copy finished
+		// must not copy again, which would only time out again, so a volume this process has
+		// finished populating is returned as it is. The volume ID does not name the content source,
+		// so the cache records it: a request with another source is for a different volume, which
+		// the CSI spec says to refuse with AlreadyExists.
+		source := contentSourceKey(req.GetVolumeContentSource())
+		populated, cacheErr := cs.Driver.volPopulatedCache.Get(nfsVol.id, CacheReadTypeDefault)
+		if cacheErr != nil {
+			return nil, status.Errorf(codes.Internal, "%v", cacheErr)
+		}
+		if populated != nil && !createdByThisCall {
+			if populatedFrom, _ := populated.(string); populatedFrom != source {
+				return nil, status.Errorf(codes.AlreadyExists,
+					"volume %s already exists and was populated from %s, not from %s", nfsVol.id, populatedFrom, source)
 			}
-			return nil, err
+			klog.V(2).Infof("CreateVolume: volume %s is already populated from its content source", nfsVol.id)
+		} else {
+			if err := cs.copyVolume(ctx, req, nfsVol); err != nil {
+				// Leaving the half-populated directory would make the provisioner's retry find the
+				// directory, copy again over a partial result and report success.
+				if createdByThisCall {
+					cs.removeFailedVolumeDir(nfsVol, internalVolumePath)
+				}
+				return nil, err
+			}
+			cs.Driver.volPopulatedCache.Set(nfsVol.id, source)
 		}
 	}
 
@@ -256,7 +285,7 @@ func (cs *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 		// mount nfs base share so we can delete the subdirectory
 		volCap := getVolumeCapabilityFromSecret(volumeID, req.GetSecrets())
 		if err = cs.internalMount(ctx, nfsVol, nil, volCap); err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to mount nfs server: %v", err)
+			return nil, status.Errorf(mountErrorCode(err), "failed to mount nfs server: %v", err)
 		}
 		defer func() {
 			if err = cs.internalUnmount(ctx, nfsVol); err != nil {
@@ -368,10 +397,18 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "failed to create nfsSnapshot: %v", err)
 	}
+
+	// A retry of a snapshot whose response was lost, typically because archiving outlasted the
+	// snapshotter's timeout, must not write the archive while the first attempt still does.
+	if acquired := cs.Driver.volumeLocks.TryAcquire(snapshot.id); !acquired {
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, snapshot.id)
+	}
+	defer cs.Driver.volumeLocks.Release(snapshot.id)
+
 	snapVol := volumeFromSnapshot(snapshot)
 	volCap := getVolumeCapabilityFromSecret(req.GetSourceVolumeId(), req.GetSecrets())
 	if err = cs.internalMount(ctx, snapVol, req.GetParameters(), volCap); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount snapshot nfs server: %v", err)
+		return nil, status.Errorf(mountErrorCode(err), "failed to mount snapshot nfs server: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, snapVol); err != nil {
@@ -386,8 +423,24 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		return nil, err
 	}
 
+	dstPath := filepath.Join(snapInternalVolPath, snapshot.archiveName(cs.Driver.enableSnapshotCompression))
+	// The archive gets its final name only once it is complete, so one that exists is this snapshot,
+	// cut by an earlier attempt. Archiving again would replace it with a later copy of the volume.
+	if fi, err := os.Stat(dstPath); err == nil {
+		klog.V(2).Infof("CreateSnapshot: archive %s of snapshot %s already exists", dstPath, snapshot.id)
+		return snapshotResponse(snapshot, srcVol, fi), nil
+	}
+	partialPath := dstPath + partialArchiveSuffix
+	sourceIDPath := filepath.Join(snapInternalVolPath, snapshot.sourceVolumeIDFileName())
+	archived := false
+	defer func() {
+		if !archived {
+			removeFailedSnapshot(snapInternalVolPath, partialPath, sourceIDPath)
+		}
+	}()
+
 	if err = cs.internalMount(ctx, srcVol, req.GetParameters(), volCap); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
+		return nil, status.Errorf(mountErrorCode(err), "failed to mount src nfs server: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, srcVol); err != nil {
@@ -396,42 +449,76 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 	}()
 
 	srcPath := getInternalVolumePath(cs.Driver.workingMountDir, srcVol)
-	dstPath := filepath.Join(snapInternalVolPath, snapshot.archiveName(cs.Driver.enableSnapshotCompression))
 
-	klog.V(2).Infof("tar %v -> %v", srcPath, dstPath)
+	klog.V(2).Infof("tar %v -> %v", srcPath, partialPath)
 	if cs.Driver.useTarCommandInSnapshot {
 		var tarArgs []string
 		if cs.Driver.enableSnapshotCompression {
-			tarArgs = []string{"-C", srcPath, "-czvf", dstPath, "."}
+			tarArgs = []string{"-C", srcPath, "-czvf", partialPath, "."}
 		} else {
-			tarArgs = []string{"-C", srcPath, "-cvf", dstPath, "."}
+			tarArgs = []string{"-C", srcPath, "-cvf", partialPath, "."}
 		}
 		if out, err := exec.Command("tar", tarArgs...).CombinedOutput(); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to create archive for snapshot: %v: %v", err, string(out))
 		}
 	} else {
-		if err := TarPack(srcPath, dstPath, cs.Driver.enableSnapshotCompression); err != nil {
+		if err := TarPack(srcPath, partialPath, cs.Driver.enableSnapshotCompression); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to create archive for snapshot: %v", err)
 		}
 	}
+	// Written before the archive gets its final name, which is what makes the snapshot exist: a
+	// complete archive therefore always has a complete record, and the record is only ever
+	// rewritten while there is no complete archive, by a retry under the snapshot's lock.
+	if err := os.WriteFile(sourceIDPath, []byte(srcVol.id), 0644); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to record the source volume of snapshot: %v", err)
+	}
+	if err := os.Rename(partialPath, dstPath); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to complete archive for snapshot: %v", err)
+	}
+	archived = true
 	klog.V(2).Infof("tar %s -> %s complete", srcPath, dstPath)
 
-	var snapshotSize int64
 	fi, err := os.Stat(dstPath)
 	if err != nil {
 		klog.Warningf("failed to determine snapshot size: %v", err)
-	} else {
-		snapshotSize = fi.Size()
 	}
-	return &csi.CreateSnapshotResponse{
+	return snapshotResponse(snapshot, srcVol, fi), nil
+}
+
+// partialArchiveSuffix marks a snapshot archive that is still being written.
+const partialArchiveSuffix = ".partial"
+
+// snapshotResponse describes snap, whose archive is archive (nil if it could not be read). The
+// archive's modification time is the creation time, so every call for the snapshot reports the same.
+func snapshotResponse(snap *nfsSnapshot, srcVol *nfsVolume, archive os.FileInfo) *csi.CreateSnapshotResponse {
+	resp := &csi.CreateSnapshotResponse{
 		Snapshot: &csi.Snapshot{
-			SnapshotId:     snapshot.id,
+			SnapshotId:     snap.id,
 			SourceVolumeId: srcVol.id,
-			SizeBytes:      snapshotSize,
 			CreationTime:   timestamppb.Now(),
 			ReadyToUse:     true,
 		},
-	}, nil
+	}
+	if archive != nil {
+		resp.Snapshot.SizeBytes = archive.Size()
+		resp.Snapshot.CreationTime = timestamppb.New(archive.ModTime())
+	}
+	return resp
+}
+
+// removeFailedSnapshot removes what a failed CreateSnapshot left on the NFS server. The snapshot
+// was never reported, so the snapshotter has no ID to call DeleteSnapshot with, and nothing else
+// would remove it. The directory is removed only if that leaves it empty.
+func removeFailedSnapshot(snapDir, partialPath, sourceIDPath string) {
+	if err := os.Remove(partialPath); err != nil && !os.IsNotExist(err) {
+		klog.Warningf("failed to remove partial snapshot archive %s: %v", partialPath, err)
+	}
+	if err := os.Remove(sourceIDPath); err != nil && !os.IsNotExist(err) {
+		klog.Warningf("failed to remove the source volume record %s of a failed snapshot: %v", sourceIDPath, err)
+	}
+	if err := os.Remove(snapDir); err != nil && !os.IsNotExist(err) {
+		klog.V(4).Infof("not removing snapshot directory %s: %v", snapDir, err)
+	}
 }
 
 func (cs *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (
@@ -449,7 +536,7 @@ func (cs *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteS
 	volCap := getVolumeCapabilityFromSecret(req.SnapshotId, req.GetSecrets())
 	vol := volumeFromSnapshot(snap)
 	if err = cs.internalMount(ctx, vol, nil, volCap); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount nfs server for snapshot deletion: %v", err)
+		return nil, status.Errorf(mountErrorCode(err), "failed to mount nfs server for snapshot deletion: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, vol); err != nil {
@@ -534,6 +621,20 @@ func (cs *ControllerServer) internalMount(ctx context.Context, vol *nfsVolume, v
 		}
 	}
 
+	m := cs.Driver.scratchMounts.lock(targetPath)
+	defer cs.Driver.scratchMounts.unlock(targetPath, m)
+	if m.users > 0 {
+		// The path names only the volume or snapshot, so volumes on two exports can want the same
+		// one; sharing the mount would hand this caller the other export's directory.
+		if !strings.EqualFold(m.server, vol.server) || m.share != sharePath {
+			return status.Errorf(codes.Aborted, "scratch path %s is in use by another operation for %s:%s, not %s:%s",
+				targetPath, m.server, m.share, vol.server, sharePath)
+		}
+		m.users++
+		klog.V(4).Infof("internalMount: %s is already mounted for %d other operation(s)", targetPath, m.users-1)
+		return nil
+	}
+
 	// volContext is deliberately not logged: it can carry user-supplied mount options.
 	klog.V(2).Infof("internalMount: mounting %s:%s at scratch path %s", vol.server, sharePath, targetPath)
 	_, err := cs.Driver.ns.NodePublishVolume(ctx, &csi.NodePublishVolumeRequest{
@@ -542,12 +643,34 @@ func (cs *ControllerServer) internalMount(ctx context.Context, vol *nfsVolume, v
 		VolumeCapability: volCap,
 		VolumeId:         vol.id,
 	})
+	if err == nil {
+		m.users = 1
+		m.server, m.share = vol.server, sharePath
+	}
 	return err
+}
+
+// mountErrorCode is the code to fail an operation with when internalMount returned err: Aborted, which
+// the caller retries, when another operation holds the scratch path, and Internal otherwise.
+func mountErrorCode(err error) codes.Code {
+	if status.Code(err) == codes.Aborted {
+		return codes.Aborted
+	}
+	return codes.Internal
 }
 
 // Unmount nfs server at base-dir
 func (cs *ControllerServer) internalUnmount(ctx context.Context, vol *nfsVolume) error {
 	targetPath := getInternalMountPath(cs.Driver.workingMountDir, vol)
+
+	m := cs.Driver.scratchMounts.lock(targetPath)
+	defer cs.Driver.scratchMounts.unlock(targetPath, m)
+	if m.users > 1 {
+		m.users--
+		klog.V(4).Infof("internalUnmount: leaving %s mounted for %d other operation(s)", targetPath, m.users)
+		return nil
+	}
+	m.users = 0
 
 	// Unmount nfs server at base-dir
 	klog.V(4).Infof("internally unmounting %v", targetPath)
@@ -556,6 +679,68 @@ func (cs *ControllerServer) internalUnmount(ctx context.Context, vol *nfsVolume)
 		TargetPath: targetPath,
 	})
 	return err
+}
+
+// scratchMounts counts the operations using each internal mount, by target path.
+//
+// DEVIATION FROM VENDORED UPSTREAM: upstream mounts and unmounts the target path in every
+// operation. The path is named after the volume or snapshot, so operations on the same one that
+// overlap (a snapshot lookup and CreateSnapshot, two restores of one snapshot, a clone and a
+// snapshot of one volume, CreateVolume and the copy into it) share a mount, and the first to
+// finish unmounts it, and removes the mount point, under the others. They then find no archive,
+// fail to copy, or write into a directory they create again on the controller's own disk. Here
+// internalMount mounts a path only if no operation has it mounted, and internalUnmount unmounts it
+// only for the last one. The path does not name the export: a statically provisioned volume whose
+// handle leaves the name empty gets the path of its directory, which a volume on another export can
+// share. internalMount therefore shares a mount only with operations on the same export, and refuses
+// the path to an operation on another one, with Aborted, until it is unmounted.
+type scratchMounts struct {
+	mu      sync.Mutex
+	entries map[string]*scratchMount
+}
+
+// scratchMount is the state of the internal mount at one target path.
+type scratchMount struct {
+	// lock is held while the path is being mounted or unmounted, and guards users, server and share.
+	lock sync.Mutex
+	// refs is the number of callers holding or waiting for lock. Guarded by scratchMounts.mu.
+	refs int
+	// users is the number of internalMount calls of the path that succeeded and that no
+	// internalUnmount has matched yet.
+	users int
+	// server and share are the export mounted at the path while users > 0.
+	server, share string
+}
+
+// lock returns the state of the mount at path, locked.
+func (s *scratchMounts) lock(path string) *scratchMount {
+	s.mu.Lock()
+	if s.entries == nil {
+		s.entries = make(map[string]*scratchMount)
+	}
+	m := s.entries[path]
+	if m == nil {
+		m = &scratchMount{}
+		s.entries[path] = m
+	}
+	m.refs++
+	s.mu.Unlock()
+	m.lock.Lock()
+	return m
+}
+
+// unlock unlocks m, the state of the mount at path, and forgets it once the path is neither
+// mounted nor waited for.
+func (s *scratchMounts) unlock(path string, m *scratchMount) {
+	s.mu.Lock()
+	m.refs--
+	if m.refs == 0 && m.users == 0 {
+		// The package's "delete" constant (utils.go) shadows the builtin. The map holds only the
+		// paths in use right now, so it is small.
+		maps.DeleteFunc(s.entries, func(p string, _ *scratchMount) bool { return p == path })
+	}
+	s.mu.Unlock()
+	m.lock.Unlock()
 }
 
 func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest,
@@ -572,7 +757,7 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 	}
 
 	if err = cs.internalMount(ctx, snapVol, nil, volCap); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount src nfs server for snapshot volume copy: %v", err)
+		return status.Errorf(mountErrorCode(err), "failed to mount src nfs server for snapshot volume copy: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, snapVol); err != nil {
@@ -580,7 +765,7 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 		}
 	}()
 	if err = cs.internalMount(ctx, dstVol, nil, volCap); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount dst nfs server for snapshot volume copy: %v", err)
+		return status.Errorf(mountErrorCode(err), "failed to mount dst nfs server for snapshot volume copy: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, dstVol); err != nil {
@@ -635,7 +820,7 @@ func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateV
 		volCap = req.GetVolumeCapabilities()[0]
 	}
 	if err = cs.internalMount(ctx, srcVol, nil, volCap); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
+		return status.Errorf(mountErrorCode(err), "failed to mount src nfs server: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, srcVol); err != nil {
@@ -643,7 +828,7 @@ func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateV
 		}
 	}()
 	if err = cs.internalMount(ctx, dstVol, nil, volCap); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount dst nfs server: %v", err)
+		return status.Errorf(mountErrorCode(err), "failed to mount dst nfs server: %v", err)
 	}
 	defer func() {
 		if err = cs.internalUnmount(ctx, dstVol); err != nil {
@@ -660,6 +845,18 @@ func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateV
 	return nil
 }
 
+// contentSourceKey identifies a CreateVolume content source in volPopulatedCache.
+func contentSourceKey(src *csi.VolumeContentSource) string {
+	switch s := src.GetType().(type) {
+	case *csi.VolumeContentSource_Snapshot:
+		return fmt.Sprintf("snapshot %q", s.Snapshot.GetSnapshotId())
+	case *csi.VolumeContentSource_Volume:
+		return fmt.Sprintf("volume %q", s.Volume.GetVolumeId())
+	default:
+		return fmt.Sprintf("%T", s)
+	}
+}
+
 func (cs *ControllerServer) copyVolume(ctx context.Context, req *csi.CreateVolumeRequest, vol *nfsVolume) error {
 	vs := req.VolumeContentSource
 	switch vs.Type.(type) {
@@ -673,15 +870,10 @@ func (cs *ControllerServer) copyVolume(ctx context.Context, req *csi.CreateVolum
 }
 
 // removeFailedVolumeDir removes the directory of a volume whose creation failed part-way, so a
-// retry starts from an empty directory. Copying into the volume unmounts it, so it is mounted
-// again first; failures here are only logged because the original error is what the caller
-// must see.
-func (cs *ControllerServer) removeFailedVolumeDir(ctx context.Context, vol *nfsVolume,
-	volCap *csi.VolumeCapability, internalVolumePath string) {
-	if err := cs.internalMount(ctx, vol, nil, volCap); err != nil {
-		klog.Warningf("failed to mount nfs server to clean up the partially created volume %s: %v", vol.id, err)
-		return
-	}
+// retry starts from an empty directory. CreateVolume still has the volume mounted: the copy's own
+// mount of it only added a user (see scratchMounts). Failures here are only logged because the
+// original error is what the caller must see.
+func (cs *ControllerServer) removeFailedVolumeDir(vol *nfsVolume, internalVolumePath string) {
 	mountPath := getInternalMountPath(cs.Driver.workingMountDir, vol)
 	if err := removeAllInside(mountPath, internalVolumePath); err != nil {
 		klog.Warningf("failed to remove partially created volume directory %s: %v", internalVolumePath, err)
@@ -794,6 +986,10 @@ func newNFSSnapshot(name string, params map[string]string, vol *nfsVolume) (*nfs
 		if err := validateIDComponent(name, value); err != nil {
 			return nil, err
 		}
+	}
+	// Mint only IDs that getNfsSnapFromID accepts again, or the snapshot could not be deleted.
+	if err := validateSnapshotDirs(snapshot); err != nil {
+		return nil, err
 	}
 	snapshot.id = getSnapshotIDFromNfsSnapshot(snapshot)
 	return snapshot, nil
@@ -952,8 +1148,17 @@ func getNfsVolFromID(id string) (*nfsVolume, error) {
 	// IDs minted by this package carry VolumeIDPrefix (see getVolumeIDFromNfsVol). Remember the
 	// ID as given, which is what the volume must be reported back as, and parse the rest.
 	rawID := id
+	prefixed := IsGuestVolumeID(id)
 	id = strings.TrimPrefix(id, VolumeIDPrefix)
 	segments := strings.Split(id, separator)
+	// DEVIATION FROM VENDORED UPSTREAM: a prefixed ID is only accepted in the one shape
+	// getVolumeIDFromNfsVol mints. Anything else carrying the prefix was written by hand, for a
+	// statically provisioned volume, and the older shapes accepted below must not let it name a
+	// directory for DeleteVolume to remove.
+	if prefixed && len(segments) != totalIDElements {
+		return nil, fmt.Errorf("volume ID %q is not of the form %s<server>#<share>#<subDir>#<name>#<onDelete> "+
+			"that this driver creates", rawID, VolumeIDPrefix)
+	}
 	if len(segments) < 3 {
 		klog.V(2).Infof("could not split %s into server, baseDir and subDir with separator(%s)", id, separator)
 		// try with separator "/"
@@ -989,6 +1194,11 @@ func getNfsVolFromID(id string) (*nfsVolume, error) {
 		if err := validateSubDir(uuid); err != nil {
 			return nil, fmt.Errorf("invalid uuid %q: %v", uuid, err)
 		}
+	}
+	// DeleteVolume deletes the directory for any onDelete other than retain or archive, so a
+	// misspelt one must not decode as "delete".
+	if err := validateOnDeleteValue(onDelete); err != nil {
+		return nil, err
 	}
 
 	return &nfsVolume{
@@ -1033,6 +1243,22 @@ func getNfsSnapFromID(id string) (*nfsSnapshot, error) {
 	return snap, nil
 }
 
+// validateSnapshotDirs rejects a snapshot whose directory would resolve to the share root or
+// outside it. The snapshot name is the directory DeleteSnapshot removes, so an ID with an empty or
+// "." name would make it remove the whole export's contents, and ".." a directory above it.
+func validateSnapshotDirs(snap *nfsSnapshot) error {
+	if err := validatePath(snap.baseDir); err != nil {
+		return fmt.Errorf("invalid share %q: %v", snap.baseDir, err)
+	}
+	if err := validateSubDir(snap.uuid); err != nil {
+		return fmt.Errorf("invalid snapshot name %q: %v", snap.uuid, err)
+	}
+	if err := validateSubDir(snap.src); err != nil {
+		return fmt.Errorf("invalid source volume name %q: %v", snap.src, err)
+	}
+	return nil
+}
+
 // isValidVolumeCapabilities validates the given VolumeCapability array is valid
 func isValidVolumeCapabilities(volCaps []*csi.VolumeCapability) error {
 	if len(volCaps) == 0 {
@@ -1067,17 +1293,19 @@ func validateSnapshot(snapInternalVolPath string, snap *nfsSnapshot, enableCompr
 		if err != nil {
 			return err
 		}
-		// Check if it's either compressed or uncompressed archive
-		compressedName := snap.archiveName(true)
-		uncompressedName := snap.archiveName(false)
-		if d.Name() != compressedName && d.Name() != uncompressedName {
-			// there should be just one archive in the snapshot path and archive name should match
-			return status.Errorf(codes.AlreadyExists,
-				"snapshot with the same name but different source volume ID already exists: found %q, desired %q",
-				d.Name(), expectedArchiveName)
+		// Check if it's either compressed or uncompressed archive, complete or still being written,
+		// or the record of its source volume
+		switch d.Name() {
+		case snap.archiveName(true), snap.archiveName(false),
+			snap.archiveName(true) + partialArchiveSuffix, snap.archiveName(false) + partialArchiveSuffix,
+			snap.sourceVolumeIDFileName():
+			// If archive already exists (either compressed or uncompressed), snapshot was already created
+			return nil
 		}
-		// If archive already exists (either compressed or uncompressed), snapshot was already created
-		return nil
+		// there should be just one archive in the snapshot path and archive name should match
+		return status.Errorf(codes.AlreadyExists,
+			"snapshot with the same name but different source volume ID already exists: found %q, desired %q",
+			d.Name(), expectedArchiveName)
 	})
 }
 
