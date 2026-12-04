@@ -183,3 +183,82 @@ func TestWaitUntilTimeoutWithCleanup(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+// escapeFixture builds a mount directory with a symlink "tenant/link" that points at an absolute
+// directory outside the mount, as a client with write access to an export could plant. The
+// directory outside holds "data/precious".
+func escapeFixture(t *testing.T) (mount, outside string) {
+	t.Helper()
+	base := t.TempDir()
+	mount = filepath.Join(base, "mount")
+	outside = filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(mount, "tenant"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "data"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "data", "precious"), []byte("x"), 0644))
+	require.NoError(t, os.Symlink(outside, filepath.Join(mount, "tenant", "link")))
+	return mount, outside
+}
+
+func TestRemoveAllInside(t *testing.T) {
+	t.Run("removes a nested directory", func(t *testing.T) {
+		mount, _ := escapeFixture(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(mount, "ns", "claim"), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(mount, "ns", "claim", "f"), []byte("x"), 0644))
+		require.NoError(t, removeAllInside(mount, filepath.Join(mount, "ns", "claim")))
+		require.NoDirExists(t, filepath.Join(mount, "ns", "claim"))
+		require.DirExists(t, filepath.Join(mount, "ns"))
+	})
+	t.Run("a missing target is not an error", func(t *testing.T) {
+		mount, _ := escapeFixture(t)
+		require.NoError(t, removeAllInside(mount, filepath.Join(mount, "gone")))
+		require.NoError(t, removeAllInside(mount, filepath.Join(mount, "gone", "deeper")))
+	})
+	t.Run("a missing mount is not an error", func(t *testing.T) {
+		mount, _ := escapeFixture(t)
+		require.NoError(t, removeAllInside(filepath.Join(mount, "nope"), filepath.Join(mount, "nope", "x")))
+	})
+	t.Run("does not follow an intermediate symlink out of the mount", func(t *testing.T) {
+		mount, outside := escapeFixture(t)
+		err := removeAllInside(mount, filepath.Join(mount, "tenant", "link", "data"))
+		require.Error(t, err)
+		require.FileExists(t, filepath.Join(outside, "data", "precious"))
+	})
+	t.Run("removes a symlink that is the last element without following it", func(t *testing.T) {
+		mount, outside := escapeFixture(t)
+		require.NoError(t, removeAllInside(mount, filepath.Join(mount, "tenant", "link")))
+		require.NoFileExists(t, filepath.Join(mount, "tenant", "link"))
+		require.FileExists(t, filepath.Join(outside, "data", "precious"))
+	})
+	t.Run("refuses the mount itself and paths outside it", func(t *testing.T) {
+		mount, outside := escapeFixture(t)
+		require.Error(t, removeAllInside(mount, mount))
+		require.Error(t, removeAllInside(mount, outside))
+		require.Error(t, removeAllInside(mount, filepath.Join(mount, "..", "outside")))
+		require.FileExists(t, filepath.Join(outside, "data", "precious"))
+	})
+}
+
+func TestMkdirAllInside(t *testing.T) {
+	mount, outside := escapeFixture(t)
+	require.NoError(t, mkdirAllInside(mount, filepath.Join(mount, "archived-ns"), 0755))
+	require.DirExists(t, filepath.Join(mount, "archived-ns"))
+
+	require.Error(t, mkdirAllInside(mount, filepath.Join(mount, "tenant", "link", "new"), 0755))
+	require.NoDirExists(t, filepath.Join(outside, "new"))
+	require.Error(t, mkdirAllInside(mount, mount, 0755))
+}
+
+func TestRenameInside(t *testing.T) {
+	mount, outside := escapeFixture(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(mount, "ns", "claim"), 0755))
+	require.NoError(t, renameInside(mount, filepath.Join(mount, "ns", "claim"),
+		filepath.Join(mount, "ns", "archived-claim")))
+	require.DirExists(t, filepath.Join(mount, "ns", "archived-claim"))
+
+	// A destination reached through a symlink would move the directory out of the export.
+	require.NoError(t, os.MkdirAll(filepath.Join(mount, "src"), 0755))
+	require.Error(t, renameInside(mount, filepath.Join(mount, "src"), filepath.Join(mount, "tenant", "link", "src")))
+	require.DirExists(t, filepath.Join(mount, "src"))
+	require.NoDirExists(t, filepath.Join(outside, "src"))
+	require.Error(t, renameInside(mount, mount, filepath.Join(mount, "x")))
+}
