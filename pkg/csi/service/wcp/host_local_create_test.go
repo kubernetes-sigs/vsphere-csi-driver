@@ -143,15 +143,20 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 			k8sObjects...)
 		e.k8s = fake.NewClientset(objects...)
 		ct.controller.k8sClient = e.k8s
-		// The consumer Pods come from the shared informer cache in production; seed an equivalent.
-		podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
-			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-		for _, obj := range objects {
-			if pod, ok := obj.(*v1.Pod); ok {
-				require.NoError(t, podIndexer.Add(pod))
+		// Init builds the Pod lister only for HostLocalStorage + PodVM v2, so every other
+		// combination runs with a nil lister, as in production.
+		ct.controller.podLister = nil
+		if hostLocal && podVMV2 {
+			// The consumer Pods come from the shared informer cache in production; seed an equivalent.
+			podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+				cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+			for _, obj := range objects {
+				if pod, ok := obj.(*v1.Pod); ok {
+					require.NoError(t, podIndexer.Add(pod))
+				}
 			}
+			ct.controller.podLister = corelisters.NewPodLister(podIndexer)
 		}
-		ct.controller.podLister = corelisters.NewPodLister(podIndexer)
 		ct.controller.dynamicClient = nil
 		return e
 	}
@@ -262,18 +267,26 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("PodVM v2 linked clone", func(t *testing.T) {
-		originalHostMounts := datastoreHostMounts
-		t.Cleanup(func() { datastoreHostMounts = originalHostMounts })
-		setup(true, true, storagev1.VolumeBindingImmediate, "")
-		source := request(nil)
-		delete(source.Parameters, common.AttributeHostLocalPolicy)
-		created, _, err := ct.controller.createBlockVolume(ctx, source, false, clusterComputeResourceMoIds)
+	// sharedRequest is a request without the host-local policy parameter.
+	sharedRequest := func(segments ...map[string]string) *csi.CreateVolumeRequest {
+		req := request(nil, segments...)
+		delete(req.Parameters, common.AttributeHostLocalPolicy)
+		return req
+	}
+	// createShared creates a shared volume that is deleted when t ends.
+	createShared := func(t *testing.T, req *csi.CreateVolumeRequest) *csi.CreateVolumeResponse {
+		created, _, err := ct.controller.createBlockVolume(ctx, req, false, clusterComputeResourceMoIds)
 		require.NoError(t, err)
 		t.Cleanup(func() {
 			_, err := ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: created.Volume.VolumeId})
 			require.NoError(t, err)
 		})
+		return created
+	}
+	// sharedSnapshot creates a shared volume and a snapshot of it, both deleted when t ends, and
+	// returns the snapshot ID.
+	sharedSnapshot := func(t *testing.T) string {
+		created := createShared(t, sharedRequest())
 		snapshot, err := ct.controller.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
 			SourceVolumeId: created.Volume.VolumeId,
 			Name:           "snapshot-" + uuid.New().String(),
@@ -285,12 +298,74 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 			_, err := ct.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snapID})
 			require.NoError(t, err)
 		})
-		cloneRequest := func() *csi.CreateVolumeRequest {
-			req := request(map[string]string{common.AttributeIsLinkedCloneKey: "true"}, zoneSegment("zone-1"))
-			req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
-				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapID}}}
-			return req
+		return snapID
+	}
+	linkedClone := func(snapID string, segments ...map[string]string) *csi.CreateVolumeRequest {
+		req := request(map[string]string{common.AttributeIsLinkedCloneKey: "true"}, segments...)
+		req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapID}}}
+		return req
+	}
+
+	// The tests below pin the behavior when HostLocalStorage + PodVM v2 is not fully enabled: none
+	// of them may build or read the Pod lister, the PodVMPlacement or the source-host pre-check.
+	t.Run("feature disabled", func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			hostLocal, podVMV2 bool
+		}{
+			{name: "both disabled"},
+			{name: "HostLocalStorage only", hostLocal: true},
+			{name: "PodVM v2 only", podVMV2: true},
+		} {
+			t.Run(tc.name+": a shared volume is created without a Pod lister", func(t *testing.T) {
+				e := setup(tc.hostLocal, tc.podVMV2, storagev1.VolumeBindingImmediate, "")
+				require.Nil(t, ct.controller.podLister)
+				createShared(t, sharedRequest())
+				assertLegacyPathOnly(t, e)
+				require.False(t, readsResource(e.k8s, "list", "pods"), "no consumer Pod is looked up")
+			})
 		}
+		t.Run("PodVM v2 only: a host-local request is still unsupported", func(t *testing.T) {
+			e := setup(false, true, storagev1.VolumeBindingImmediate, "")
+			_, faultType, err := ct.controller.createBlockVolume(ctx, request(nil, zoneSegment("zone-1")),
+				true, clusterComputeResourceMoIds)
+			require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+			require.Equal(t, csifault.CSIUnimplementedFault, faultType)
+			assertLegacyPathOnly(t, e)
+		})
+		t.Run("HostLocalStorage only: a linked clone has no source-host pre-check", func(t *testing.T) {
+			originalHostMounts := datastoreHostMounts
+			t.Cleanup(func() { datastoreHostMounts = originalHostMounts })
+			setup(true, false, storagev1.VolumeBindingImmediate, "")
+			snapID := sharedSnapshot(t)
+			mountsRead := 0
+			datastoreHostMounts = func(context.Context, *cnsvsphere.DatastoreInfo) ([]vimtypes.DatastoreHostMount, error) {
+				mountsRead++
+				return []vimtypes.DatastoreHostMount{{Key: hostRefs("host-12")[0]}}, nil
+			}
+			e := setup(true, false, storagev1.VolumeBindingImmediate, "")
+			e.co.linkedClone = true
+			response, _, err := ct.controller.createBlockVolume(ctx, linkedClone(snapID, nodeSegment("zone-1", "esx-12")),
+				true, clusterComputeResourceMoIds)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: response.Volume.VolumeId})
+				require.NoError(t, err)
+			})
+			require.Equal(t, topologies(nodeSegment("zone-1", "esx-12")), response.Volume.AccessibleTopology)
+			require.Zero(t, mountsRead, "the source datastore's host mounts are not read")
+			require.Equal(t, 1, e.co.legacyMapReads)
+			assertLegacyPathOnly(t, e)
+		})
+	})
+
+	t.Run("PodVM v2 linked clone", func(t *testing.T) {
+		originalHostMounts := datastoreHostMounts
+		t.Cleanup(func() { datastoreHostMounts = originalHostMounts })
+		setup(true, true, storagev1.VolumeBindingImmediate, "")
+		snapID := sharedSnapshot(t)
+		cloneRequest := func() *csi.CreateVolumeRequest { return linkedClone(snapID, zoneSegment("zone-1")) }
 		// The source datastore is exclusive to sourceHost.
 		mountsRead := 0
 		sourceHost := ""
