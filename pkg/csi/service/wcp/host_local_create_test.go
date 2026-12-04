@@ -36,6 +36,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
@@ -66,7 +68,9 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 	originalClusterHosts := getClusterHostMoIDs
 	originalK8sClient := ct.controller.k8sClient
 	originalDynamicClient := ct.controller.dynamicClient
+	originalPodLister := ct.controller.podLister
 	t.Cleanup(func() {
+		ct.controller.podLister = originalPodLister
 		commonco.ContainerOrchestratorUtility = originalCO
 		isHostLocalStorageSupportEnabled = originalHostLocal
 		IsMultipleClustersPerVsphereZoneFSSEnabled = originalMultiCluster
@@ -139,6 +143,15 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 			k8sObjects...)
 		e.k8s = fake.NewClientset(objects...)
 		ct.controller.k8sClient = e.k8s
+		// The consumer Pods come from the shared informer cache in production; seed an equivalent.
+		podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+			cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		for _, obj := range objects {
+			if pod, ok := obj.(*v1.Pod); ok {
+				require.NoError(t, podIndexer.Add(pod))
+			}
+		}
+		ct.controller.podLister = corelisters.NewPodLister(podIndexer)
 		ct.controller.dynamicClient = nil
 		return e
 	}
@@ -247,6 +260,76 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("PodVM v2 linked clone", func(t *testing.T) {
+		originalHostMounts := datastoreHostMounts
+		t.Cleanup(func() { datastoreHostMounts = originalHostMounts })
+		setup(true, true, storagev1.VolumeBindingImmediate, "")
+		source := request(nil)
+		delete(source.Parameters, common.AttributeHostLocalPolicy)
+		created, _, err := ct.controller.createBlockVolume(ctx, source, false, clusterComputeResourceMoIds)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: created.Volume.VolumeId})
+			require.NoError(t, err)
+		})
+		snapshot, err := ct.controller.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+			SourceVolumeId: created.Volume.VolumeId,
+			Name:           "snapshot-" + uuid.New().String(),
+			Parameters:     map[string]string{common.VolumeSnapshotNamespaceKey: "tenant-a"},
+		})
+		require.NoError(t, err)
+		snapID := snapshot.Snapshot.SnapshotId
+		t.Cleanup(func() {
+			_, err := ct.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snapID})
+			require.NoError(t, err)
+		})
+		cloneRequest := func() *csi.CreateVolumeRequest {
+			req := request(map[string]string{common.AttributeIsLinkedCloneKey: "true"}, zoneSegment("zone-1"))
+			req.VolumeContentSource = &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snapID}}}
+			return req
+		}
+		// The source datastore is exclusive to sourceHost.
+		mountsRead := 0
+		sourceHost := ""
+		datastoreHostMounts = func(context.Context, *cnsvsphere.DatastoreInfo) ([]vimtypes.DatastoreHostMount, error) {
+			mountsRead++
+			return []vimtypes.DatastoreHostMount{{Key: vimtypes.ManagedObjectReference{
+				Type: "HostSystem", Value: sourceHost}}}, nil
+		}
+
+		t.Run("backing host is recovered from the source datastore", func(t *testing.T) {
+			e := setup(true, true, storagev1.VolumeBindingImmediate, "")
+			e.co.linkedClone = true
+			sourceHost, mountsRead = "host-13", 0
+			req := cloneRequest()
+			response, _, err := ct.controller.createBlockVolume(ctx, req, true, clusterComputeResourceMoIds)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: response.Volume.VolumeId})
+				require.NoError(t, err)
+			})
+			// CNS is given datastores for a linked clone, so its result carries no host; the
+			// result check must accept the host recovered from the single host mount.
+			require.Equal(t, 2, mountsRead, "the mount is read before the create and to recover the host")
+			require.Equal(t, topologies(zoneSegment("zone-1")), response.Volume.AccessibleTopology)
+			require.Equal(t, "host-13", response.Volume.VolumeContext[common.AnnESXiHostMoID])
+			assertPodVMV2PathOnly(t, e)
+		})
+		t.Run("a source host outside the candidates fails before the create", func(t *testing.T) {
+			e := setup(true, true, storagev1.VolumeBindingImmediate, "")
+			e.co.linkedClone = true
+			// host-15 has no owning Node, so it is never a candidate.
+			sourceHost, mountsRead = "host-15", 0
+			_, faultType, err := ct.controller.createBlockVolume(ctx, cloneRequest(), true,
+				clusterComputeResourceMoIds)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.Equal(t, csifault.CSIInvalidArgumentFault, faultType)
+			require.ErrorContains(t, err, `host "host-15" owning the source volume`)
+			require.Equal(t, 1, mountsRead, "no clone is created, so no host is recovered")
+		})
 	})
 
 	t.Run("HostLocalStorage and PodVM v2", func(t *testing.T) {

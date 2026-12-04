@@ -252,6 +252,22 @@ func (im *InformerManager) AddConfigMapListener(ctx context.Context, client clie
 	return nil
 }
 
+// InitPodInformer registers the Pod shared informer with the factory (no event handlers).
+// Idempotent. Call before Listen when only the Pod lister/cache is needed (e.g. WCP host-local
+// placement). A listener added later through AddPodListener shares the same informer.
+func (im *InformerManager) InitPodInformer() {
+	if im.podInformer != nil {
+		return
+	}
+	im.podInformer = im.informerFactory.Core().V1().Pods().Informer()
+	im.podSynced = im.podInformer.HasSynced
+}
+
+// PodInformerSynced returns the Pod informer's HasSynced func, or nil if not registered.
+func (im *InformerManager) PodInformerSynced() cache.InformerSynced {
+	return im.podSynced
+}
+
 // AddPodListener hooks up add, update, delete callbacks.
 func (im *InformerManager) AddPodListener(ctx context.Context, add func(obj interface{}),
 	update func(oldObj, newObj interface{}), remove func(obj interface{})) error {
