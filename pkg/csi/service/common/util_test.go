@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -45,6 +47,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -1184,4 +1187,27 @@ func TestIsLinkedCloneFallback(t *testing.T) {
 			assert.Equal(t, tt.want, IsLinkedCloneFallback(tt.pvc))
 		})
 	}
+}
+
+func TestGetClusterComputeResourceMoIds_AvailabilityZoneVersionNotServed(t *testing.T) {
+	gomega.RegisterTestingT(t)
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	fakeClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{apigate.AvailabilityZonesGVR: "AvailabilityZoneList"})
+	fakeClient.PrependReactor("list", "availabilityzones",
+		func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(
+				schema.GroupResource{Group: "topology.tanzu.vmware.com", Resource: "availabilityzones"}, "")
+		})
+	patches.ApplyFuncVar(&getAvailabilityZoneClient, func() (dynamic.Interface, error) {
+		return fakeClient, nil
+	})
+
+	moIDs, multiple, err := GetClusterComputeResourceMoIds(context.Background())
+
+	gomega.Expect(err).To(gomega.BeNil())
+	gomega.Expect(multiple).To(gomega.BeFalse())
+	gomega.Expect(moIDs).To(gomega.BeNil())
 }

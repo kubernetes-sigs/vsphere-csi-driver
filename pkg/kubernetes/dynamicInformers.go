@@ -18,6 +18,7 @@ package kubernetes
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -101,4 +102,17 @@ func GetDynamicInformer(ctx context.Context, crdGroup, crdVersion, crdName, name
 	// Return informer from shared dynamic informer factory for input resource.
 	gvr := schema.GroupVersionResource{Group: crdGroup, Version: crdVersion, Resource: crdName}
 	return dynamicInformerFactory.ForResource(gvr), nil
+}
+
+// NewPrivateDynamicInformer returns an informer for gvr in namespace from a new factory that is not
+// cached or shared. Use it when the caller stops the informer on failure and tries again later: a
+// stopped informer cannot be run again, and the cached factories behind GetDynamicInformer would
+// return the same stopped informer on every attempt.
+func NewPrivateDynamicInformer(cfg *restclient.Config, gvr schema.GroupVersionResource,
+	namespace string) (informers.GenericInformer, error) {
+	dc, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("could not create dynamic client for %s: %w", gvr.String(), err)
+	}
+	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dc, 0, namespace, nil).ForResource(gvr), nil
 }

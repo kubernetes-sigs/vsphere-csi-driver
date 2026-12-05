@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	fvv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume/v1alpha1"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -72,21 +73,9 @@ var (
 )
 
 var (
-	vpcNetworkConfigurationGVR = schema.GroupVersionResource{
-		Group:    "crd.nsx.vmware.com",
-		Version:  "v1alpha1",
-		Resource: "vpcnetworkconfigurations",
-	}
-	fvsFileVolumeGVR = schema.GroupVersionResource{
-		Group:    fvsGroup,
-		Version:  fvsVersion,
-		Resource: "filevolumes",
-	}
-	fvsFileVolumeServiceGVR = schema.GroupVersionResource{
-		Group:    fvsGroup,
-		Version:  fvsVersion,
-		Resource: "filevolumeservices",
-	}
+	vpcNetworkConfigurationGVR = apigate.VPCNetworkConfigurationsGVR
+	fvsFileVolumeGVR           = apigate.FileVolumesGVR
+	fvsFileVolumeServiceGVR    = apigate.FileVolumeServicesGVR
 )
 
 // fvsZonesForNamespace resolves zone labels for a supervisor namespace for FVS filtering and topology.

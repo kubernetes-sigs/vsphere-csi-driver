@@ -18,6 +18,7 @@ package wcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -28,7 +29,9 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -61,7 +64,8 @@ func (c *controller) readPodVMPlacement(ctx context.Context, namespace, name str
 //     owns. No Pod or PodVMPlacement is read.
 //   - A WaitForFirstConsumer claim on a VirtualNode is narrowed to spec.target.hostMoID of the
 //     consumer Pod's PodVMPlacement, because a VirtualNode identifies a cluster, not a host.
-func constrainToPodPlacement(ctx context.Context, client kubernetes.Interface, read placementReader,
+func constrainToPodPlacement(ctx context.Context, client kubernetes.Interface, pods corelisters.PodLister,
+	read placementReader,
 	vcUUID, namespace, pvcName string, candidates []vimtypes.ManagedObjectReference,
 	inventory map[string]map[string]string) ([]vimtypes.ManagedObjectReference, error) {
 	if namespace == "" || pvcName == "" {
@@ -69,7 +73,7 @@ func constrainToPodPlacement(ctx context.Context, client kubernetes.Interface, r
 	}
 	pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get PVC %s/%s: %w", namespace, pvcName, err)
+		return nil, kubeReadError(err, "failed to get PVC %s/%s", namespace, pvcName)
 	}
 	if pvc.Spec.VolumeName != "" {
 		return constrainToBoundPV(ctx, client, pvc, candidates)
@@ -79,8 +83,8 @@ func constrainToPodPlacement(ctx context.Context, client kubernetes.Interface, r
 	}
 	sc, err := client.StorageV1().StorageClasses().Get(ctx, *pvc.Spec.StorageClassName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get StorageClass %q of PVC %s/%s: %w",
-			*pvc.Spec.StorageClassName, namespace, pvcName, err)
+		return nil, kubeReadError(err, "failed to get StorageClass %q of PVC %s/%s",
+			*pvc.Spec.StorageClassName, namespace, pvcName)
 	}
 	if sc.VolumeBindingMode == nil || *sc.VolumeBindingMode == storagev1.VolumeBindingImmediate {
 		return candidates, nil
@@ -89,15 +93,15 @@ func constrainToPodPlacement(ctx context.Context, client kubernetes.Interface, r
 		return nil, fmt.Errorf("StorageClass %q has unsupported volume binding mode %q",
 			sc.Name, *sc.VolumeBindingMode)
 	}
-	return constrainToSelectedNode(ctx, client, read, vcUUID, pvc, candidates, inventory)
+	return constrainToSelectedNode(ctx, client, pods, read, vcUUID, pvc, candidates, inventory)
 }
 
 func constrainToBoundPV(ctx context.Context, client kubernetes.Interface, pvc *v1.PersistentVolumeClaim,
 	candidates []vimtypes.ManagedObjectReference) ([]vimtypes.ManagedObjectReference, error) {
 	pv, err := client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get PV %q bound to PVC %s/%s: %w",
-			pvc.Spec.VolumeName, pvc.Namespace, pvc.Name, err)
+		return nil, kubeReadError(err, "failed to get PV %q bound to PVC %s/%s",
+			pvc.Spec.VolumeName, pvc.Namespace, pvc.Name)
 	}
 	host := pv.Annotations[common.AnnPodVMHostPinned]
 	if host == "" {
@@ -108,7 +112,8 @@ func constrainToBoundPV(ctx context.Context, client kubernetes.Interface, pvc *v
 	return narrowToPlacementHost(candidates, host, "bound PV "+pv.Name)
 }
 
-func constrainToSelectedNode(ctx context.Context, client kubernetes.Interface, read placementReader,
+func constrainToSelectedNode(ctx context.Context, client kubernetes.Interface, pods corelisters.PodLister,
+	read placementReader,
 	vcUUID string, pvc *v1.PersistentVolumeClaim, candidates []vimtypes.ManagedObjectReference,
 	inventory map[string]map[string]string) ([]vimtypes.ManagedObjectReference, error) {
 	namespace, pvcName := pvc.Namespace, pvc.Name
@@ -124,7 +129,7 @@ func constrainToSelectedNode(ctx context.Context, client kubernetes.Interface, r
 			"selected Node %q of PVC %s/%s no longer exists", selectedNode, namespace, pvcName)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get Node %q selected for PVC %s/%s: %w", selectedNode, namespace, pvcName, err)
+		return nil, kubeReadError(err, "failed to get Node %q selected for PVC %s/%s", selectedNode, namespace, pvcName)
 	}
 	if node.DeletionTimestamp != nil {
 		return nil, status.Errorf(codes.ResourceExhausted,
@@ -140,7 +145,7 @@ func constrainToSelectedNode(ctx context.Context, client kubernetes.Interface, r
 			namespace, pvcName, selectedNode, host)
 		return narrowToPlacementHost(candidates, host, "dedicated Node "+selectedNode)
 	case podvmv2.IsVirtualNode(node):
-		return constrainToVirtualNodePlacement(ctx, client, read, vcUUID, selectedNode, pvc, candidates, inventory)
+		return constrainToVirtualNodePlacement(ctx, pods, read, vcUUID, selectedNode, pvc, candidates, inventory)
 	default:
 		return nil, fmt.Errorf("selected Node %q of PVC %s/%s is served by unsupported virtual-kubelet provider %q",
 			selectedNode, namespace, pvcName, podvmv2.NodeTypeOf(node))
@@ -166,10 +171,10 @@ func dedicatedNodeHost(nodeName string, inventory map[string]map[string]string) 
 	return host, nil
 }
 
-func constrainToVirtualNodePlacement(ctx context.Context, client kubernetes.Interface, read placementReader,
+func constrainToVirtualNodePlacement(ctx context.Context, pods corelisters.PodLister, read placementReader,
 	vcUUID, selectedNode string, pvc *v1.PersistentVolumeClaim, candidates []vimtypes.ManagedObjectReference,
 	inventory map[string]map[string]string) ([]vimtypes.ManagedObjectReference, error) {
-	consumers, err := findClaimConsumers(ctx, client, pvc)
+	consumers, err := findClaimConsumers(pods, pvc)
 	if err != nil {
 		return nil, err
 	}
@@ -187,19 +192,21 @@ func constrainToVirtualNodePlacement(ctx context.Context, client kubernetes.Inte
 }
 
 // findClaimConsumers returns the live Pods that mount the claim, including Pods still waiting to be bound.
-// TODO: Check if the scheduler can record the selected Pod's name and UID on the PVC alongside the selected Node
-// and refresh them on scheduling retries. CSI could then use a direct Pod GET, verify the UID and claim reference,
-// and read the PodVMPlacement without scanning Pods in the namespace.
-func findClaimConsumers(ctx context.Context, client kubernetes.Interface,
-	pvc *v1.PersistentVolumeClaim) ([]*v1.Pod, error) {
+//
+// The Pods come from a shared informer cache, so a request does not issue a namespace-wide LIST.
+// A Pod the cache has not observed yet is reported as "no live Pod", which is Unavailable and
+// retried.
+func findClaimConsumers(pods corelisters.PodLister, pvc *v1.PersistentVolumeClaim) ([]*v1.Pod, error) {
 	namespace, pvcName := pvc.Namespace, pvc.Name
-	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
+	if pods == nil {
+		return nil, status.Errorf(codes.Internal, "Pod lister is not initialized")
+	}
+	cached, err := pods.Pods(namespace).List(labels.Everything())
 	if err != nil {
-		return nil, fmt.Errorf("failed to list Pods in namespace %q: %w", namespace, err)
+		return nil, kubeReadError(err, "failed to list Pods in namespace %q", namespace)
 	}
 	var consumers []*v1.Pod
-	for i := range pods.Items {
-		pod := &pods.Items[i]
+	for _, pod := range cached {
 		if pod.DeletionTimestamp != nil || pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed {
 			continue
 		}
@@ -249,7 +256,10 @@ func findClaimConsumerPlacement(ctx context.Context, read placementReader, pvc *
 	var match *podvmv2.PodVMPlacement
 	for _, pod := range pending {
 		placement, err := readCurrentPodPlacement(ctx, read, pod)
-		if status.Code(err) == codes.Unavailable {
+		// Skip only a placement that is not written for this Pod yet. A failed read could hide a
+		// second match, so it fails the request instead of being skipped.
+		var notCurrent *placementNotCurrentError
+		if errors.As(err, &notCurrent) {
 			continue
 		}
 		if err != nil {
@@ -297,22 +307,45 @@ func readCurrentPodPlacement(ctx context.Context, read placementReader,
 	name := consumer.Namespace + "/" + consumer.Name
 	placement, err := read(ctx, consumer.Namespace, consumer.Name)
 	if apierrors.IsNotFound(err) || (err == nil && placement == nil) {
-		return nil, status.Errorf(codes.Unavailable, "PodVMPlacement %s is not written yet", name)
+		return nil, notCurrentf("PodVMPlacement %s is not written yet", name)
 	}
 	if err != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "failed to get PodVMPlacement %s: %v", name, err)
+		return nil, status.Errorf(codes.Unavailable, "failed to get PodVMPlacement %s: %v", name, err)
 	}
 	if placement.DeletionTimestamp != nil {
-		return nil, status.Errorf(codes.Unavailable, "PodVMPlacement %s is being deleted", name)
+		return nil, notCurrentf("PodVMPlacement %s is being deleted", name)
 	}
 	// Pod names are reused and garbage collection is asynchronous, so an object left by an earlier
 	// Pod of the same name can still exist. Treat it as not written yet for this Pod.
 	if !placement.AppliesTo(consumer) {
-		return nil, status.Errorf(codes.Unavailable,
+		return nil, notCurrentf(
 			"PodVMPlacement %s is not controlled by Pod UID %q; the placement for this Pod is not written yet",
 			name, consumer.UID)
 	}
 	return placement, nil
+}
+
+// placementNotCurrentError reports that the consumer Pod's PodVMPlacement is missing, being deleted
+// or left by an earlier Pod of the same name. It carries codes.Unavailable.
+type placementNotCurrentError struct{ st *status.Status }
+
+func notCurrentf(format string, args ...any) error {
+	return &placementNotCurrentError{st: status.Newf(codes.Unavailable, format, args...)}
+}
+
+func (e *placementNotCurrentError) Error() string { return e.st.Err().Error() }
+
+func (e *placementNotCurrentError) GRPCStatus() *status.Status { return e.st }
+
+// kubeReadError maps a failed Kubernetes API read. NotFound is a stable state of the request and
+// keeps FailedPrecondition. Every other failure, transient or not (for example Forbidden), maps to
+// Unavailable, which tells external-provisioner to retry instead of treating the attempt as finished.
+func kubeReadError(err error, format string, args ...any) error {
+	code := codes.Unavailable
+	if apierrors.IsNotFound(err) {
+		code = codes.FailedPrecondition
+	}
+	return status.Errorf(code, "%s: %v", fmt.Sprintf(format, args...), err)
 }
 
 // committedPlacementHost validates placement against the selected Node and inventory. CSI does not

@@ -32,7 +32,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -49,6 +48,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	clusterspiv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/clusterstoragepolicyinfo/v1alpha1"
 	infraspiv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/infrastoragepolicyinfo/v1alpha1"
@@ -106,11 +106,7 @@ const (
 // namespace's StoragePolicyInfo topology recomputes when its zone assignments
 // change. It is watched as an unstructured object because no typed Go client is
 // registered for this CRD.
-var zoneGVK = schema.GroupVersionKind{
-	Group:   "topology.tanzu.vmware.com",
-	Version: "v1alpha1",
-	Kind:    "Zone",
-}
+var zoneGVK = apigate.ZoneGVK
 
 // Add registers the StoragePolicyInfo controller with the Manager (WCP / Workload only).
 func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,

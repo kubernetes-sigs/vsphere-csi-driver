@@ -34,10 +34,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -383,18 +383,16 @@ func GetClusterComputeResourceMoIds(ctx context.Context) ([]string, bool, error)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to create AvailabilityZone client using config. Err: %+v", err)
 	}
-	azResource := schema.GroupVersionResource{
-		Group: "topology.tanzu.vmware.com", Version: "v1alpha1", Resource: "availabilityzones"}
 	// Get AvailabilityZone list.
-	azList, err := azClient.Resource(azResource).List(ctx, metav1.ListOptions{})
+	azList, err := azClient.Resource(apigate.AvailabilityZonesGVR).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		// If the AvailabilityZone CR is not registered in the
 		// supervisor cluster, we receive NoKindMatchError. In such cases
 		// return nil array for ClusterComputeResourceMoIds with no error.
 		// AvailabilityZone CR is not registered when supervisor cluster was installed prior to vSphere 8.0.
 		// Upgrading vSphere to 8.0 does not create zone CRs on existing supervisor clusters.
-		_, ok := err.(*apiMeta.NoKindMatchError)
-		if ok {
+		// A dynamic client reports an unserved version as NotFound, a REST mapper as NoMatch.
+		if apiMeta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
 			log.Infof("AvailabilityZone CR is not registered on the cluster")
 			return nil, false, nil
 		}

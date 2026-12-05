@@ -28,7 +28,6 @@ import (
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
-	vmoperatorv1alpha1 "github.com/vmware-tanzu/vm-operator/api/v1alpha1"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	vmoperatorv1alpha5 "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
 	v1 "k8s.io/api/core/v1"
@@ -250,12 +249,6 @@ func NewClientForGroup(ctx context.Context, config *restclient.Config, groupName
 			return nil, err
 		}
 	case vmoperatortypes.GroupName:
-		log.Info("adding scheme for vm-operator version v1alpha1")
-		err = vmoperatorv1alpha1.AddToScheme(scheme)
-		if err != nil {
-			log.Errorf("failed to add to scheme with err: %+v", err)
-			return nil, err
-		}
 		log.Info("adding scheme for vm-operator version v1alpha2")
 		err = vmoperatortypes.AddToScheme(scheme)
 		if err != nil {
@@ -357,12 +350,8 @@ func NewVirtualMachineWatcher(ctx context.Context, config *restclient.Config,
 	log := logger.GetLogger(ctx)
 
 	scheme := runtime.NewScheme()
-	log.Info("adding scheme for vm-operator versions v1alpha1, v1alpha2")
+	log.Info("adding scheme for vm-operator version v1alpha2")
 	err = vmoperatortypes.AddToScheme(scheme)
-	if err != nil {
-		log.Errorf("failed to add to scheme with err: %+v", err)
-	}
-	err = vmoperatorv1alpha1.AddToScheme(scheme)
 	if err != nil {
 		log.Errorf("failed to add to scheme with err: %+v", err)
 	}

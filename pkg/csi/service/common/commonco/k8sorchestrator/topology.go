@@ -41,7 +41,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
@@ -49,6 +48,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/node"
@@ -142,8 +142,11 @@ var (
 	csiNodeTopologyInformer *cache.SharedIndexInformer
 	// zoneInformer is an informer watching the namespaced zone instances in supervisor cluster.
 	zoneInformer cache.SharedIndexInformer
-	// startZoneInformerOnce ensures zone informer is started only once
-	startZoneInformerOnce sync.Once
+	// zoneInformerLock serializes StartZonesInformer and guards zoneInformerStarted.
+	zoneInformerLock sync.Mutex
+	// zoneInformerStarted is true once the zone informer has started and synced. A failed attempt
+	// leaves it false so the next StartZonesInformer call tries again.
+	zoneInformerStarted bool
 )
 
 // nodeVolumeTopology implements the commoncotypes.NodeTopologyService interface. It stores
@@ -332,18 +335,17 @@ func startAvailabilityZoneInformer(ctx context.Context, cfg *restclient.Config) 
 		return nil, fmt.Errorf("failed to create AvailabilityZone client using config. Err: %+v", err)
 	}
 	// Get AvailabilityZone list
-	azResource := schema.GroupVersionResource{
-		Group: "topology.tanzu.vmware.com", Version: "v1alpha1", Resource: "availabilityzones"}
-	_, err = azClient.Resource(azResource).List(ctx, metav1.ListOptions{})
+	_, err = azClient.Resource(apigate.AvailabilityZonesGVR).List(ctx, metav1.ListOptions{})
 	// Handling the scenario where AvailabilityZone CR is not registered in the
 	// supervisor cluster.
-	if apiMeta.IsNoMatchError(err) {
+	// A dynamic client reports an unserved version as NotFound, a REST mapper as NoMatch.
+	if apiMeta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
 		log.Info("AvailabilityZone CR is not registered on the cluster")
 		return nil, common.ErrAvailabilityZoneCRNotRegistered
 	}
 	// At this point, we are sure the AZ CR is registered. Create an informer for AvailabilityZone instances.
-	dynInformer, err := k8s.GetDynamicInformer(ctx, "topology.tanzu.vmware.com",
-		"v1alpha1", "availabilityzones", metav1.NamespaceAll, cfg, true)
+	dynInformer, err := k8s.GetDynamicInformer(ctx, apigate.AvailabilityZonesGVR.Group,
+		apigate.AvailabilityZonesGVR.Version, apigate.AvailabilityZonesGVR.Resource, metav1.NamespaceAll, cfg, true)
 	if err != nil {
 		log.Errorf("failed to create dynamic informer for AvailabilityZone CR. Error: %+v",
 			err)
@@ -1679,64 +1681,75 @@ func getSharedDatastoresInClusters(ctx context.Context, clusterMorefs []string,
 	return allSharedDatastores, nil
 }
 
-// StartZonesInformer watches on changes to Zone instances.
+// zoneInformerSyncTimeout bounds the wait for the Zone informer cache to sync. It is a variable so
+// tests can shorten it.
+var zoneInformerSyncTimeout = 5 * time.Minute
+
+// waitForZoneInformerSync waits until synced reports true. It returns an error when ctx ends or the
+// timeout passes first, for example because the Zone CRD is not served, so the caller can retry.
+func waitForZoneInformerSync(ctx context.Context, synced cache.InformerSynced, timeout time.Duration) error {
+	log := logger.GetLogger(ctx)
+	syncCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), synced) {
+		return logger.LogNewErrorf(log, "Zone informer cache did not sync within %v", timeout)
+	}
+	return nil
+}
+
+// StartZonesInformer watches on changes to Zone instances. It starts the informer once; when an
+// attempt fails it stops that attempt's informer and returns the error, and the next call tries
+// again with a new informer.
 func (c *K8sOrchestrator) StartZonesInformer(ctx context.Context, restClientConfig *restclient.Config,
 	namespace string) error {
-
-	log := logger.GetLogger(ctx)
-	var initErr error
-	var stopCh chan struct{}
-
-	// Internal reset function - closes stopCh and resets globals
-	resetForRetry := func() {
-		if stopCh != nil {
-			close(stopCh)
-			stopCh = nil
-		}
-		zoneInformer = nil
-		startZoneInformerOnce = sync.Once{}
-	}
-
-	// Internal initialization function
-	startInternal := func() error {
-		if restClientConfig == nil {
-			cfg, err := clientconfig.GetConfig()
-			if err != nil {
-				return logger.LogNewErrorf(log,
-					"failed to get restClientConfig. Error: %+v", err)
-			}
-			restClientConfig = cfg
-		}
-
-		dynInformer, err := k8s.GetDynamicInformer(ctx,
-			"topology.tanzu.vmware.com", "v1alpha1", "zones",
-			namespace, restClientConfig, false)
-		if err != nil {
-			return logger.LogNewErrorf(log,
-				"failed to create dynamic informer for Zones CR. Error: %+v", err)
-		}
-		zoneInformer = dynInformer.Informer()
-
-		stopCh = make(chan struct{})
-		go func() {
-			log.Info("Informer to watch on Zones CR starting..")
-			zoneInformer.Run(stopCh)
-		}()
-
-		if !cache.WaitForCacheSync(ctx.Done(), zoneInformer.HasSynced) {
-			return logger.LogNewErrorf(log, "Zone informer cache sync failed")
-		}
+	zoneInformerLock.Lock()
+	defer zoneInformerLock.Unlock()
+	if zoneInformerStarted {
 		return nil
 	}
+	return startZonesInformerLocked(ctx, restClientConfig, namespace, zoneInformerSyncTimeout,
+		func(cfg *restclient.Config) (cache.SharedIndexInformer, error) {
+			// A private informer, because a stopped informer cannot be run again and the cached
+			// factory behind GetDynamicInformer would hand the same one to every retry.
+			dynInformer, err := k8s.NewPrivateDynamicInformer(cfg, apigate.ZonesGVR, namespace)
+			if err != nil {
+				return nil, err
+			}
+			return dynInformer.Informer(), nil
+		})
+}
 
-	// Execute initialization only once
-	startZoneInformerOnce.Do(func() {
-		initErr = startInternal()
-		if initErr != nil {
-			resetForRetry()
+// startZonesInformerLocked does one attempt of StartZonesInformer. zoneInformerLock must be held.
+// newInformer builds the informer, so tests can supply one.
+func startZonesInformerLocked(ctx context.Context, restClientConfig *restclient.Config, namespace string,
+	timeout time.Duration, newInformer func(*restclient.Config) (cache.SharedIndexInformer, error)) error {
+	log := logger.GetLogger(ctx)
+	if restClientConfig == nil {
+		cfg, err := clientconfig.GetConfig()
+		if err != nil {
+			return logger.LogNewErrorf(log, "failed to get restClientConfig. Error: %+v", err)
 		}
-	})
-	return initErr
+		restClientConfig = cfg
+	}
+
+	informer, err := newInformer(restClientConfig)
+	if err != nil {
+		return logger.LogNewErrorf(log, "failed to create dynamic informer for Zones CR. Error: %+v", err)
+	}
+	stopCh := make(chan struct{})
+	go func() {
+		log.Infof("Informer to watch on Zones CR in namespace %q starting..", namespace)
+		informer.Run(stopCh)
+	}()
+
+	if err := waitForZoneInformerSync(ctx, informer.HasSynced, timeout); err != nil {
+		close(stopCh)
+		return err
+	}
+	// Publish the informer only once it has synced, so readers never see a stopped one.
+	zoneInformer = informer
+	zoneInformerStarted = true
+	return nil
 }
 
 // GetZonesForNamespace fetches the zones associated with a namespace.

@@ -29,9 +29,13 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/podvmv2"
@@ -48,13 +52,41 @@ type placementFixture struct {
 	placement      *podvmv2.PodVMPlacement
 	otherPlacement *podvmv2.PodVMPlacement
 	readErr        error
+	otherReadErr   error
 	extra          []runtime.Object
 	candidates     []vimtypes.ManagedObjectReference
 	inventory      map[string]map[string]string
 	vcUUID         string
 	// missingPVC leaves the claim out of the API server.
 	missingPVC bool
+	// apiFailure makes the API server fail this verb and resource, as a transient error would.
+	apiFailure *[2]string
+	// podLists counts the consumer Pod lookups made through the Pod lister.
+	podLists int
 }
+
+// countingPodLister serves the Pods of one fixture run from a cache, like the shared Pod informer,
+// and records each namespace lookup. A failing lister models an unreadable cache.
+type countingPodLister struct {
+	corelisters.PodLister
+	lookups *int
+	err     error
+}
+
+func (l countingPodLister) Pods(namespace string) corelisters.PodNamespaceLister {
+	*l.lookups++
+	if l.err != nil {
+		return failingPodNamespaceLister{err: l.err}
+	}
+	return l.PodLister.Pods(namespace)
+}
+
+type failingPodNamespaceLister struct {
+	corelisters.PodNamespaceLister
+	err error
+}
+
+func (l failingPodNamespaceLister) List(labels.Selector) ([]*v1.Pod, error) { return nil, l.err }
 
 func newPlacementFixture(selectedNode string, virtual bool, host string) *placementFixture {
 	binding := storagev1.VolumeBindingWaitForFirstConsumer
@@ -108,12 +140,32 @@ func (f *placementFixture) run(t *testing.T) ([]vimtypes.ManagedObjectReference,
 		}
 	}
 	client := fake.NewClientset(objects...)
+	if f.apiFailure != nil {
+		client.PrependReactor(f.apiFailure[0], f.apiFailure[1], func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("etcd leader changed")
+		})
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, obj := range objects {
+		if pod, ok := obj.(*v1.Pod); ok {
+			require.NoError(t, indexer.Add(pod))
+		}
+	}
+	f.podLists = 0
+	pods := countingPodLister{PodLister: corelisters.NewPodLister(indexer), lookups: &f.podLists}
+	if f.apiFailure != nil && *f.apiFailure == [2]string{"list", "pods"} {
+		pods.err = apierrors.NewServiceUnavailable("etcd leader changed")
+	}
 	reads := 0
 	read := func(_ context.Context, namespace, name string) (*podvmv2.PodVMPlacement, error) {
 		reads++
 		require.NotNil(t, f.pod, "the placement is read only for a consumer Pod")
 		require.Equal(t, f.pod.Namespace, namespace, "the placement is in the Pod's namespace")
 		if name != f.pod.Name {
+			if f.otherReadErr != nil {
+				return nil, f.otherReadErr
+			}
 			if p := f.otherPlacement; p != nil && p.Name == name {
 				return p, nil
 			}
@@ -124,7 +176,7 @@ func (f *placementFixture) run(t *testing.T) ([]vimtypes.ManagedObjectReference,
 		}
 		return f.placement, nil
 	}
-	result, err := constrainToPodPlacement(context.Background(), client, read, f.vcUUID, f.pvc.Namespace,
+	result, err := constrainToPodPlacement(context.Background(), client, pods, read, f.vcUUID, f.pvc.Namespace,
 		f.pvc.Name, f.candidates, f.inventory)
 	return result, reads, client, err
 }
@@ -257,7 +309,15 @@ func TestPodPlacementOnVirtualNode(t *testing.T) {
 			mutate: func(f *placementFixture) { f.readErr = notFound }},
 		{name: "placement reader returns no object", code: codes.Unavailable,
 			mutate: func(f *placementFixture) { f.placement = nil }},
-		{name: "placement read fails", mutate: func(f *placementFixture) { f.readErr = errors.New("unavailable") }},
+		{name: "placement read fails transiently", code: codes.Unavailable,
+			mutate: func(f *placementFixture) { f.readErr = errors.New("connection refused") }},
+		{name: "a failed read of another pending consumer is not skipped", code: codes.Unavailable,
+			mutate: func(f *placementFixture) {
+				// app-0 targets the selected Node, but app-1's placement could not be read, so app-0
+				// cannot be shown to be the only match.
+				f.extra = append(f.extra, otherConsumer("app-1", "app-1-uid"))
+				f.otherReadErr = errors.New("connection refused")
+			}},
 		{name: "placement being deleted", code: codes.Unavailable, mutate: func(f *placementFixture) {
 			now := metav1.Now()
 			f.placement.DeletionTimestamp = &now
@@ -397,9 +457,9 @@ func TestPodPlacementOnDedicatedNode(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(f)
 			}
-			result, reads, client, err := f.run(t)
+			result, reads, _, err := f.run(t)
 			require.Zero(t, reads, "a dedicated Node never reads a PodVMPlacement")
-			require.False(t, readsResource(client, "list", "pods"), "a dedicated Node never looks up the Pod")
+			require.Zero(t, f.podLists, "a dedicated Node never looks up the Pod")
 			if tc.want == "" {
 				require.Error(t, err)
 				if tc.code != codes.OK {
@@ -422,6 +482,7 @@ func TestPodPlacementBindingContext(t *testing.T) {
 		want []string
 		// noNodeRead asserts the selected Node and consumer Pod are not read.
 		noNodeRead bool
+		code       codes.Code
 	}{
 		{name: "Immediate keeps every candidate", noNodeRead: true,
 			want: []string{"host-11", "host-12", "host-13", "host-14"},
@@ -451,11 +512,26 @@ func TestPodPlacementBindingContext(t *testing.T) {
 		{name: "bound PV missing", noNodeRead: true, mutate: func(f *placementFixture) {
 			f.pvc.Spec.VolumeName = "pv-disk"
 		}},
-		{name: "PVC missing", noNodeRead: true, mutate: func(f *placementFixture) { f.missingPVC = true }},
+		{name: "PVC missing", noNodeRead: true, code: codes.FailedPrecondition,
+			mutate: func(f *placementFixture) { f.missingPVC = true }},
+		{name: "PVC read fails transiently", noNodeRead: true, code: codes.Unavailable,
+			mutate: func(f *placementFixture) { f.apiFailure = &[2]string{"get", "persistentvolumeclaims"} }},
+		{name: "bound PV read fails transiently", noNodeRead: true, code: codes.Unavailable,
+			mutate: func(f *placementFixture) {
+				f.pvc.Spec.VolumeName = "pv-disk"
+				f.apiFailure = &[2]string{"get", "persistentvolumes"}
+			}},
+		{name: "StorageClass read fails transiently", noNodeRead: true, code: codes.Unavailable,
+			mutate: func(f *placementFixture) { f.apiFailure = &[2]string{"get", "storageclasses"} }},
+		{name: "selected Node read fails transiently", code: codes.Unavailable,
+			mutate: func(f *placementFixture) { f.apiFailure = &[2]string{"get", "nodes"} }},
+		{name: "consumer Pod list fails transiently", code: codes.Unavailable,
+			mutate: func(f *placementFixture) { f.apiFailure = &[2]string{"list", "pods"} }},
 		{name: "PVC without a StorageClass", noNodeRead: true, mutate: func(f *placementFixture) {
 			f.pvc.Spec.StorageClassName = nil
 		}},
-		{name: "StorageClass missing", noNodeRead: true, mutate: func(f *placementFixture) { f.sc = nil }},
+		{name: "StorageClass missing", noNodeRead: true, code: codes.FailedPrecondition,
+			mutate: func(f *placementFixture) { f.sc = nil }},
 		{name: "unsupported binding mode", noNodeRead: true, mutate: func(f *placementFixture) {
 			mode := storagev1.VolumeBindingMode("Eventually")
 			f.sc.VolumeBindingMode = &mode
@@ -473,10 +549,13 @@ func TestPodPlacementBindingContext(t *testing.T) {
 			require.Zero(t, reads, "only WaitForFirstConsumer on a VirtualNode reads a PodVMPlacement")
 			if tc.noNodeRead {
 				require.False(t, readsResource(client, "get", "nodes"), "the selected Node must not be read")
-				require.False(t, readsResource(client, "list", "pods"), "the consumer Pod must not be looked up")
+				require.Zero(t, f.podLists, "the consumer Pod must not be looked up")
 			}
 			if tc.want == nil {
 				require.Error(t, err)
+				if tc.code != codes.OK {
+					require.Equal(t, tc.code, status.Code(err), "%v", err)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -485,10 +564,10 @@ func TestPodPlacementBindingContext(t *testing.T) {
 	}
 
 	t.Run("PVC identity is required", func(t *testing.T) {
-		_, err := constrainToPodPlacement(context.Background(), fake.NewClientset(), nil, testPlacementVCUUID,
+		_, err := constrainToPodPlacement(context.Background(), fake.NewClientset(), nil, nil, testPlacementVCUUID,
 			"", "disk", hostRefs("host-11"), upgradeInventory())
 		require.Error(t, err)
-		_, err = constrainToPodPlacement(context.Background(), fake.NewClientset(), nil, testPlacementVCUUID,
+		_, err = constrainToPodPlacement(context.Background(), fake.NewClientset(), nil, nil, testPlacementVCUUID,
 			"tenant-a", "", hostRefs("host-11"), upgradeInventory())
 		require.Error(t, err)
 	})
