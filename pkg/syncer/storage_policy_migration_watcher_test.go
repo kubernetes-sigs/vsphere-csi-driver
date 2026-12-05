@@ -1943,6 +1943,76 @@ func TestStartMigrationWatcher(t *testing.T) {
 		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionInfeasible)
 	})
 
+	// startWatcherWithoutCR starts the watcher when the migration CR named by
+	// the PVC annotations has already been deleted.
+	startWatcherWithoutCR := func(t *testing.T) {
+		t.Helper()
+		fakeDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
+			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"})
+		migrationDynamicClientGetter = func() (dynamic.Interface, error) { return fakeDyn, nil }
+		startMigrationWatcher(ctx, "ns", "pvc-1", common.MigrationCRKindVolume, "cr-1", syncer)
+	}
+
+	t.Run("relaunch after Complete with the CR already deleted exits without writing", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("recorded Complete for another target with the CR deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-silver", "policy-uuid-silver")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+	})
+
+	t.Run("recorded Infeasible with the CR deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+	})
+
+	// makeDeletingCR returns a CR as the API server shows it once the Mobility
+	// Operator has deleted it and its finalizer is still present: generation
+	// was incremented, so Ready (observedGeneration 1) is no longer current.
+	makeDeletingCR := func() *unstructured.Unstructured {
+		cr := makeCRAt("True", "Succeeded", 2, 1, "policy-uuid-gold")
+		cr.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+		cr.SetFinalizers([]string{"volumemigration.mobilityoperator.vmware.com/finalizer"})
+		return cr
+	}
+
+	t.Run("relaunch after Complete with the CR being deleted keeps Complete", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, makeDeletingCR())
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("recorded Infeasible with the CR being deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		dyn := startWatcher(t, makeDeletingCR())
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+		if err := dyn.Resource(gvr).Namespace("ns").Delete(ctx, "cr-1", metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("delete CR failed: %v", err)
+		}
+		waitForExit(t)
+	})
+
 	t.Run("recorded Complete but CR is a new generation -> writes InProgress and polls", func(t *testing.T) {
 		setup(t)
 		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
