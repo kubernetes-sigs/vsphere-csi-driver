@@ -813,36 +813,59 @@ func DeleteVolumeUtil(ctx context.Context, volManager cnsvolume.Manager, volumeI
 	return "", nil
 }
 
+// shouldQueryVolumeBeforeExpand returns whether the current volume size must be queried from CNS
+// before calling ExpandVolume. vSphere 8 and above skips the query for block volumes. Legacy file
+// share volumes ("file:<uuid>") always query: CNS rejects an extend of a file share to its current or
+// a smaller capacity, so an expand that is retried after it already succeeded would otherwise fail
+// instead of being a no-op. FVS handles ("fv:<ns>:<name>") are not CNS volumes and are not matched.
+func shouldQueryVolumeBeforeExpand(ctx context.Context, volumeID string, isvSphere8AndAbove bool) bool {
+	return !isvSphere8AndAbove || strings.HasPrefix(volumeID, "file:")
+}
+
 // ExpandVolumeUtil is the helper function to extend CNS volume for given
 // volumeId.
 func ExpandVolumeUtil(ctx context.Context, vCenterManager vsphere.VirtualCenterManager,
 	vCenterHost commontypes.FQDN, volumeManager cnsvolume.Manager, volumeID string, capacityInMb int64,
 	extraParams interface{}) (string, error) {
+	faultType, _, err := ExpandVolumeUtilWithCapacity(ctx, vCenterManager, vCenterHost, volumeManager,
+		volumeID, capacityInMb, extraParams)
+	return faultType, err
+}
+
+// ExpandVolumeUtilWithCapacity extends the CNS volume for the given volumeId, like ExpandVolumeUtil.
+// Besides the fault type it returns the capacity in Mb the volume has after the call, which the caller
+// reports back in ControllerExpandVolumeResponse. That is capacityInMb, except for a legacy file share
+// ("file:<uuid>") that CNS already holds at a larger capacity: its current capacity is returned, since
+// the share is never shrunk.
+func ExpandVolumeUtilWithCapacity(ctx context.Context, vCenterManager vsphere.VirtualCenterManager,
+	vCenterHost commontypes.FQDN, volumeManager cnsvolume.Manager, volumeID string, capacityInMb int64,
+	extraParams interface{}) (string, int64, error) {
 	var err error
 	log := logger.GetLogger(ctx)
 	log.Debugf("vSphere CSI driver expanding volume %q to new size %d Mb.", volumeID, capacityInMb)
 	var faultType string
 	var isvSphere8AndAbove, expansionRequired bool
+	var currentSizeInMb int64
 
 	// Checking if vsphere version is 8 and above.
 	vc, err := GetVCenterFromVCHost(ctx, vCenterManager, vCenterHost)
 	if err != nil {
 		log.Errorf("failed to get vcenter. err=%v", err)
-		return csifault.CSIInternalFault, err
+		return csifault.CSIInternalFault, capacityInMb, err
 	}
 	isvSphere8AndAbove, err = IsvSphere8AndAbove(ctx, vc.Client.ServiceContent.About)
 	if err != nil {
-		return "", logger.LogNewErrorf(log,
+		return "", capacityInMb, logger.LogNewErrorf(log,
 			"Error while determining whether vSphere version is 8 and above %q. Error= %+v",
 			vc.Client.ServiceContent.About.ApiVersion, err)
 	}
 
-	if !isvSphere8AndAbove {
-		// Query Volume to check Volume Size for vSphere version below 8.0
-		expansionRequired, err = isExpansionRequired(ctx, volumeID, capacityInMb,
+	if shouldQueryVolumeBeforeExpand(ctx, volumeID, isvSphere8AndAbove) {
+		// Query Volume to check Volume Size for vSphere version below 8.0 and for file volumes.
+		expansionRequired, currentSizeInMb, err = isExpansionRequired(ctx, volumeID, capacityInMb,
 			volumeManager)
 		if err != nil {
-			return csifault.CSIInternalFault, err
+			return csifault.CSIInternalFault, capacityInMb, err
 		}
 	} else {
 		// Skip Query Volume to check Volume Size if vSphere version is 8.0 and above
@@ -852,14 +875,53 @@ func ExpandVolumeUtil(ctx context.Context, vCenterManager vsphere.VirtualCenterM
 		faultType, err = volumeManager.ExpandVolume(ctx, volumeID, capacityInMb, extraParams)
 		if err != nil {
 			log.Errorf("failed to expand volume %q with error %+v", volumeID, err)
-			return faultType, err
+			return faultType, capacityInMb, err
 		}
 		log.Infof("Successfully expanded volume for volumeID %q to new size %d Mb.", volumeID, capacityInMb)
 
 	} else {
-		log.Infof("Requested volume size is equal to current size %d Mb. Expansion not required.", capacityInMb)
+		log.Infof("Requested volume size %d Mb is less than or equal to the current size. "+
+			"Expansion not required.", capacityInMb)
+		reconcileNoopExpand(ctx, volumeManager, volumeID, capacityInMb, extraParams)
+		return "", capacityAfterNoopExpand(volumeID, capacityInMb, currentSizeInMb), nil
 	}
-	return "", nil
+	return "", capacityInMb, nil
+}
+
+// reconcileNoopExpand finishes an ExtendVolume operation that an earlier attempt left pending in the
+// operation store, for a legacy file share ("file:<uuid>") that CNS already holds at the requested size.
+// The size check skips volumeManager.ExpandVolume, which is what normally completes the stored operation,
+// so after a controller restart the operation would stay InProgress and never be cleaned up. The volume
+// manager only reconciles the stored operation here and never issues another ExtendVolume, because CNS
+// rejects an extend to a size the share already has. It is best effort: the share is at the requested
+// size, so a failure is logged and does not fail the request. Block volumes do not need this, since they
+// always go through the volume manager on vSphere 8 and above.
+func reconcileNoopExpand(ctx context.Context, volumeManager cnsvolume.Manager, volumeID string,
+	capacityInMb int64, extraParams interface{}) {
+	if !strings.HasPrefix(volumeID, "file:") {
+		return
+	}
+	log := logger.GetLogger(ctx)
+	// Copy the caller's params so the flag is not set on the object the caller may reuse.
+	params := &cnsvolume.ExpandVolumeExtraParams{}
+	if callerParams, ok := extraParams.(*cnsvolume.ExpandVolumeExtraParams); ok && callerParams != nil {
+		*params = *callerParams
+	}
+	params.AlreadyAtRequestedSize = true
+	if _, err := volumeManager.ExpandVolume(ctx, volumeID, capacityInMb, params); err != nil {
+		log.Warnf("failed to reconcile the stored ExpandVolume operation of volume %q, which is already "+
+			"at least %d Mb: %v", volumeID, capacityInMb, err)
+	}
+}
+
+// capacityAfterNoopExpand returns the capacity to report when an expand was skipped because the volume
+// is already at least the requested size. Only a legacy file share ("file:<uuid>") reports the capacity
+// CNS already holds, since the share is never shrunk. Block volumes keep reporting the requested size.
+func capacityAfterNoopExpand(volumeID string, requestedMb int64, currentMb int64) int64 {
+	if strings.HasPrefix(volumeID, "file:") && currentMb > requestedMb {
+		return currentMb
+	}
+	return requestedMb
 }
 
 func ListSnapshotsUtil(ctx context.Context, volManager cnsvolume.Manager, volumeID string, snapshotID string,
@@ -1158,9 +1220,9 @@ func getDatastoreInfoObjList(ctx context.Context, vc *vsphere.VirtualCenter,
 }
 
 // isExpansionRequired verifies if the requested size to expand a volume is
-// greater than the current size.
+// greater than the current size. It also returns the current size in Mb.
 func isExpansionRequired(ctx context.Context, volumeID string, requestedSize int64,
-	volumeManager cnsvolume.Manager) (bool, error) {
+	volumeManager cnsvolume.Manager) (bool, int64, error) {
 	log := logger.GetLogger(ctx)
 	volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
 	queryFilter := cnstypes.CnsQueryFilter{
@@ -1176,7 +1238,7 @@ func isExpansionRequired(ctx context.Context, volumeID string, requestedSize int
 	queryResult, err := volumeManager.QueryAllVolume(ctx, queryFilter, querySelection)
 	if err != nil {
 		log.Errorf("queryVolume failed for volumeID: %q with err=%v", volumeID, err)
-		return false, err
+		return false, 0, err
 	}
 
 	var currentSize int64
@@ -1184,12 +1246,12 @@ func isExpansionRequired(ctx context.Context, volumeID string, requestedSize int
 		currentSize = queryResult.Volumes[0].BackingObjectDetails.GetCnsBackingObjectDetails().CapacityInMb
 	} else {
 		// Error out as volume is not found during a resize operation.
-		return false, logger.LogNewErrorf(log, "failed to find volume by querying volumeID: %q", volumeID)
+		return false, 0, logger.LogNewErrorf(log, "failed to find volume by querying volumeID: %q", volumeID)
 	}
 
 	log.Infof("isExpansionRequired: Found current size of volumeID %q to be %d Mb. "+
 		"Requested size is %d Mb", volumeID, currentSize, requestedSize)
-	return currentSize < requestedSize, nil
+	return currentSize < requestedSize, currentSize, nil
 }
 
 // CreateSnapshotUtil is the helper function to create CNS snapshot for given volumeId
