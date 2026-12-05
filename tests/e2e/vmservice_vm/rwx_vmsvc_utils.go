@@ -32,6 +32,7 @@ import (
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/constants"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/k8testutil"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // CreateCnsFileAccessConfigCRD creates CnsFileAccessConfigCRD using pvc and VMservice VM name
@@ -75,7 +76,7 @@ func RunSSHFromVmServiceVmAndLog(vmIP, cmd string) error {
 	if output[0].Stderr != "" {
 		return fmt.Errorf("command failed with error: %s", output[0].Stderr)
 	} else {
-		framework.Logf("Executed on %s: %s\nOutput: %v", vmIP, cmd, output[0].Stdout)
+		framework.Logf("Executed on %s: %s\nOutput: %v", vmIP, logsafe.Cmd(cmd), output[0].Stdout)
 		return nil
 	}
 }

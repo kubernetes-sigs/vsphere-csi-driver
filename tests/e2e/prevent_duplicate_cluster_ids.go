@@ -36,6 +36,7 @@ import (
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 	admissionapi "k8s.io/pod-security-admission/api"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 var _ = ginkgo.Describe("Prevent duplicate cluster ID", func() {
@@ -910,7 +911,7 @@ var _ = ginkgo.Describe("Prevent duplicate cluster ID", func() {
 		filePath := "/root/vsphere-csi-driver.yaml"
 		cmd := "kubectl delete -f " + filePath
 		for _, k8sMasterIP := range allMasterIps {
-			framework.Logf("Invoking command '%v' on host %v", cmd,
+			framework.Logf("Invoking command '%v' on host %v", logsafe.Cmd(cmd),
 				k8sMasterIP)
 			result, err := sshExec(sshClientConfig, k8sMasterIP,
 				cmd)
@@ -928,7 +929,7 @@ var _ = ginkgo.Describe("Prevent duplicate cluster ID", func() {
 		}
 
 		cmd = "kubectl apply -f " + filePath
-		framework.Logf("Invoking command '%v' on host %v", cmd,
+		framework.Logf("Invoking command '%v' on host %v", logsafe.Cmd(cmd),
 			masterIP)
 		result, err := sshExec(sshClientConfig, masterIP,
 			cmd)

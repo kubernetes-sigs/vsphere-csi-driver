@@ -44,6 +44,7 @@ import (
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 	fss "k8s.io/kubernetes/test/e2e/framework/statefulset"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // checkAnnotationOnSvcPvc checks tkg HA specific annotations on SVC PVC
@@ -667,7 +668,7 @@ func execStopContainerOnGc(sshClientConfig *ssh.ClientConfig, svcMasterIP string
 
 	// delete the temporary log file
 	cmd := "rm container.log"
-	framework.Logf("Invoking command '%v' on host %v", cmd,
+	framework.Logf("Invoking command '%v' on host %v", logsafe.Cmd(cmd),
 		svcMasterIP)
 	result, err := sshExec(sshClientConfig, svcMasterIP,
 		cmd)
@@ -717,7 +718,7 @@ func getClusterNameFromZone(ctx context.Context, availabilityZone string) string
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	addr := ip + ":" + portNum
 
-	framework.Logf("Invoking command %v on vCenter host %v", cmd, addr)
+	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(cmd), addr)
 	result, err := fssh.SSH(ctx, cmd, addr, framework.TestContext.Provider)
 	framework.Logf("result: %v", result)
 	clusterId := strings.Split(result.Stdout, "- ")[1]
@@ -726,7 +727,7 @@ func getClusterNameFromZone(ctx context.Context, availabilityZone string) string
 	fmt.Print(clusterId)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		framework.Failf("couldn't execute command: %s on vCenter host: %v", cmd, err)
+		framework.Failf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(cmd), err)
 	}
 	for _, cluster := range clusterComputeResourceList {
 		clusterMoId := cluster.Reference().Value
@@ -755,7 +756,7 @@ func waitForPodsToBeInTerminatingPhase(sshClientConfig *ssh.ClientConfig, svcMas
 		func(ctx context.Context) (bool, error) {
 			cmd := fmt.Sprintf("kubectl get pod %s --kubeconfig %s -n %s --no-headers|awk '{print $3}'",
 				podName, kubeConfigPath, namespace)
-			framework.Logf("Invoking command '%v' on host %v", cmd,
+			framework.Logf("Invoking command '%v' on host %v", logsafe.Cmd(cmd),
 				svcMasterIP)
 			cmdResult, err := sshExec(sshClientConfig, svcMasterIP,
 				cmd)
@@ -816,7 +817,7 @@ func waitForApiServerToBeUp(svcMasterIp string, sshClientConfig *ssh.ClientConfi
 		func(ctx context.Context) (bool, error) {
 			cmd := fmt.Sprintf("kubectl get ns,sc --kubeconfig %s",
 				kubeConfigPath)
-			framework.Logf("Invoking command '%v' on host %v", cmd,
+			framework.Logf("Invoking command '%v' on host %v", logsafe.Cmd(cmd),
 				svcMasterIp)
 			cmdResult, err := sshExec(sshClientConfig, svcMasterIp,
 				cmd)
