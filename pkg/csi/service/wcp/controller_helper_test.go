@@ -2,6 +2,7 @@ package wcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -633,6 +634,102 @@ func TestResolveHostLocalAccessibleTopologySegments(t *testing.T) {
 		_, err := resolveHostLocalAccessibleTopologySegments(ctx, true,
 			[]vimtypes.ManagedObjectReference{hostRef1, hostRef2}, hostTopo, nil, "vol-1")
 		assert.Error(t, err)
+	})
+}
+
+func TestLinkedCloneFallbackRecord(t *testing.T) {
+	ctx := context.Background()
+	const name, namespace = "pvc-1", "ns-1"
+	newPVC := func(annotations map[string]string) *v1.PersistentVolumeClaim {
+		return &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace, Labels: map[string]string{"label": "value"}, Annotations: annotations,
+		}}
+	}
+	get := func(t *testing.T, client kubernetes.Interface) *v1.PersistentVolumeClaim {
+		t.Helper()
+		pvc, err := client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+		assert.NoError(t, err)
+		return pvc
+	}
+
+	t.Run("a PVC has no record until it is recorded", func(t *testing.T) {
+		c := &controller{k8sClient: fake.NewClientset(newPVC(map[string]string{common.AnnKeyLinkedClone: "true"}))}
+
+		recorded, err := c.isLinkedCloneFallbackRecorded(ctx, name, namespace)
+		assert.NoError(t, err)
+		assert.False(t, recorded)
+
+		assert.NoError(t, c.recordLinkedCloneFallback(ctx, name, namespace))
+
+		recorded, err = c.isLinkedCloneFallbackRecorded(ctx, name, namespace)
+		assert.NoError(t, err)
+		assert.True(t, recorded)
+	})
+
+	t.Run("recording changes nothing else on the PVC, and can be repeated", func(t *testing.T) {
+		c := &controller{k8sClient: fake.NewClientset(newPVC(map[string]string{common.AnnKeyLinkedClone: "true"}))}
+
+		assert.NoError(t, c.recordLinkedCloneFallback(ctx, name, namespace))
+		assert.NoError(t, c.recordLinkedCloneFallback(ctx, name, namespace))
+
+		pvc := get(t, c.k8sClient)
+		assert.Equal(t, map[string]string{
+			common.AnnKeyLinkedClone:         "true",
+			common.AnnKeyLinkedCloneFallback: "true",
+		}, pvc.Annotations)
+		assert.Equal(t, map[string]string{"label": "value"}, pvc.Labels)
+	})
+
+	t.Run("recording works on a PVC that has no annotations", func(t *testing.T) {
+		c := &controller{k8sClient: fake.NewClientset(newPVC(nil))}
+
+		assert.NoError(t, c.recordLinkedCloneFallback(ctx, name, namespace))
+
+		assert.Equal(t, map[string]string{common.AnnKeyLinkedCloneFallback: "true"}, get(t, c.k8sClient).Annotations)
+	})
+
+	t.Run("only the value true is a record", func(t *testing.T) {
+		c := &controller{k8sClient: fake.NewClientset(newPVC(map[string]string{common.AnnKeyLinkedCloneFallback: "false"}))}
+
+		recorded, err := c.isLinkedCloneFallbackRecorded(ctx, name, namespace)
+		assert.NoError(t, err)
+		assert.False(t, recorded)
+	})
+
+	t.Run("a PVC that does not exist has no record, and cannot get one", func(t *testing.T) {
+		c := &controller{k8sClient: fake.NewClientset()}
+
+		recorded, err := c.isLinkedCloneFallbackRecorded(ctx, name, namespace)
+		assert.NoError(t, err)
+		assert.False(t, recorded)
+
+		assert.Error(t, c.recordLinkedCloneFallback(ctx, name, namespace))
+	})
+
+	t.Run("a PVC that is not named has no record, and cannot get one", func(t *testing.T) {
+		client := fake.NewClientset(newPVC(nil))
+		c := &controller{k8sClient: client}
+
+		for _, pvc := range [][2]string{{"", namespace}, {name, ""}, {"", ""}} {
+			recorded, err := c.isLinkedCloneFallbackRecorded(ctx, pvc[0], pvc[1])
+			assert.NoError(t, err)
+			assert.False(t, recorded)
+			assert.Error(t, c.recordLinkedCloneFallback(ctx, pvc[0], pvc[1]))
+		}
+		assert.Empty(t, get(t, client).Annotations)
+	})
+
+	t.Run("errors of the API server are returned", func(t *testing.T) {
+		client := fake.NewClientset(newPVC(nil))
+		for _, verb := range []string{"get", "patch"} {
+			client.PrependReactor(verb, "persistentvolumeclaims",
+				func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("denied") })
+		}
+		c := &controller{k8sClient: client}
+
+		_, err := c.isLinkedCloneFallbackRecorded(ctx, name, namespace)
+		assert.ErrorContains(t, err, "denied")
+		assert.ErrorContains(t, c.recordLinkedCloneFallback(ctx, name, namespace), "denied")
 	})
 }
 

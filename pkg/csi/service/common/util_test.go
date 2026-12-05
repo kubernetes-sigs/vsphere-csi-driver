@@ -1162,6 +1162,33 @@ func TestIsValidChangeId(t *testing.T) {
 	}
 }
 
+func TestIsLinkedCloneFallback(t *testing.T) {
+	pvcWith := func(annotations map[string]string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: annotations}}
+	}
+	tests := []struct {
+		name string
+		pvc  *corev1.PersistentVolumeClaim
+		want bool
+	}{
+		{name: "nil PVC", pvc: nil, want: false},
+		{name: "no annotations", pvc: pvcWith(nil), want: false},
+		{name: "a linked clone", pvc: pvcWith(map[string]string{AnnKeyLinkedClone: "true"}), want: false},
+		{name: "recorded", pvc: pvcWith(map[string]string{AnnKeyLinkedCloneFallback: "true"}), want: true},
+		{
+			name: "recorded for a linked clone PVC",
+			pvc:  pvcWith(map[string]string{AnnKeyLinkedClone: "true", AnnKeyLinkedCloneFallback: "true"}),
+			want: true,
+		},
+		{name: "another value", pvc: pvcWith(map[string]string{AnnKeyLinkedCloneFallback: "false"}), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsLinkedCloneFallback(tt.pvc))
+		})
+	}
+}
+
 func TestGetClusterComputeResourceMoIds_AvailabilityZoneVersionNotServed(t *testing.T) {
 	gomega.RegisterTestingT(t)
 	patches := gomonkey.NewPatches()

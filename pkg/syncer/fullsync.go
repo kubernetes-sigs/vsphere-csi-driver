@@ -1002,7 +1002,7 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 							pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name, err)
 						continue
 					}
-					if IsLinkedCloneSupportFSSEnabled && metav1.HasAnnotation(pvc.ObjectMeta, common.AnnKeyLinkedClone) {
+					if isLinkedCloneVolumePVC(pvc) {
 						isLinkedCloneVolume = true
 					}
 					pvcCapacity := pvc.Status.Capacity[v1.ResourceStorage]
@@ -3096,4 +3096,12 @@ func reconcileKeepAfterDeleteVmFlags(ctx context.Context, metadataSyncer *metada
 		log.Infof("reconcileKeepAfterDeleteVmFlags: Restored keepAfterDeleteVm flag for %d PVCs", restoredCount)
 	}
 	log.Debugf("reconcileKeepAfterDeleteVmFlags: End")
+}
+
+// isLinkedCloneVolumePVC reports whether the volume of the supervisor PVC is a linked clone. The PVC asks for one with
+// the linked clone annotation, but when CNS cannot create the linked clone, CSI creates a full clone for the PVC
+// instead and records that on the PVC: the PVC keeps the annotation, and its volume is not a linked clone.
+func isLinkedCloneVolumePVC(pvc *v1.PersistentVolumeClaim) bool {
+	return IsLinkedCloneSupportFSSEnabled && metav1.HasAnnotation(pvc.ObjectMeta, common.AnnKeyLinkedClone) &&
+		!common.IsLinkedCloneFallback(pvc)
 }
