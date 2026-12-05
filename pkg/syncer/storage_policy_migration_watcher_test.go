@@ -43,6 +43,7 @@ import (
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -1152,14 +1153,14 @@ func TestGetMigrationCR(t *testing.T) {
 	t.Run("fetches an existing VolumeMigration CR", func(t *testing.T) {
 		scheme := runtime.NewScheme()
 		gvr := schema.GroupVersionResource{
-			Group:    common.MobilityOperatorGroup,
-			Version:  common.MobilityOperatorVersion,
-			Resource: common.MobilityOperatorVolumeResource,
+			Group:    apigate.VolumeMigrationsGVR.Group,
+			Version:  apigate.VolumeMigrationsGVR.Version,
+			Resource: apigate.VolumeMigrationsGVR.Resource,
 		}
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(schema.GroupVersionKind{
-			Group:   common.MobilityOperatorGroup,
-			Version: common.MobilityOperatorVersion,
+			Group:   apigate.VolumeMigrationsGVR.Group,
+			Version: apigate.VolumeMigrationsGVR.Version,
 			Kind:    common.MigrationCRKindVolume,
 		})
 		obj.SetNamespace("ns")
@@ -1659,9 +1660,9 @@ func TestStartMigrationWatcher(t *testing.T) {
 	// mutate mid-test to drive the watcher's state transitions.
 	scheme := runtime.NewScheme()
 	gvr := schema.GroupVersionResource{
-		Group:    common.MobilityOperatorGroup,
-		Version:  common.MobilityOperatorVersion,
-		Resource: common.MobilityOperatorVolumeResource,
+		Group:    apigate.VolumeMigrationsGVR.Group,
+		Version:  apigate.VolumeMigrationsGVR.Version,
+		Resource: apigate.VolumeMigrationsGVR.Resource,
 	}
 
 	// makeCRAt builds the VolumeMigration CR at the given generation, targeting
@@ -1669,7 +1670,7 @@ func TestStartMigrationWatcher(t *testing.T) {
 	makeCRAt := func(ready, reason string, generation, observedGeneration int64,
 		specPolicy string) *unstructured.Unstructured {
 		cr := &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": common.MobilityOperatorGroup + "/" + common.MobilityOperatorVersion,
+			"apiVersion": apigate.VolumeMigrationsGVR.Group + "/" + apigate.VolumeMigrationsGVR.Version,
 			"kind":       common.MigrationCRKindVolume,
 			"metadata": map[string]interface{}{"namespace": "ns", "name": "cr-1",
 				"generation": generation},

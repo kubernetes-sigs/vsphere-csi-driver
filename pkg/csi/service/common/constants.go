@@ -762,14 +762,6 @@ const (
 	// MigrationCRKindVolume is the value of AnnMigrationCRKind for detached PVCs.
 	// The Mobility Operator handles detached PVCs via the VolumeMigration CR.
 	MigrationCRKindVolume = "VolumeMigration"
-	// MobilityOperatorGroup is the API group used by the Mobility Operator's migration CRs.
-	MobilityOperatorGroup = "mobility-operator.vmware.com"
-	// MobilityOperatorVersion is the API version used by the Mobility Operator's migration CRs.
-	MobilityOperatorVersion = "v1alpha4"
-	// MobilityOperatorVMInfraResource is the plural name of the VirtualMachineInfraMigration CR.
-	MobilityOperatorVMInfraResource = "virtualmachineinframigrations"
-	// MobilityOperatorVolumeResource is the plural name of the VolumeMigration CR.
-	MobilityOperatorVolumeResource = "volumemigrations"
 
 	// AnnVMDeleteProtectionCleared is set on a PVC after the keepAfterDeleteVm
 	// control flag has been cleared due to VM ownerRef presence. This prevents

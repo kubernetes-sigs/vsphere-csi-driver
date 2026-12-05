@@ -28,10 +28,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	wcpcapv1alph1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -64,11 +64,7 @@ const (
 
 // configExportGVK identifies the addon framework's ConfigExport CRD. No Go types are
 // vendored for this group, so the CR is built and written as an unstructured object.
-var configExportGVK = schema.GroupVersionKind{
-	Group:   "addons.kubernetes.vmware.com",
-	Version: "v1alpha1",
-	Kind:    "ConfigExport",
-}
+var configExportGVK = apigate.ConfigExportGVK
 
 // isCoreAddonManagementActivated reports whether the core_addon_management service
 // capability is activated. A missing service or capability key yields the zero value,

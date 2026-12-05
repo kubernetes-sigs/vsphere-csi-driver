@@ -23,8 +23,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 )
 
 // PodVMPlacementGVR identifies the scheduler's placement decision for one Pod.
@@ -34,11 +35,7 @@ import (
 // controller-managers APIs (apis/private/podvm/v1alpha1), and the API group is
 // still Proposed. Replace this mirror with the published types once the CRD
 // merges.
-var PodVMPlacementGVR = schema.GroupVersionResource{
-	Group:    "private.iaas.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "podvmplacements",
-}
+var PodVMPlacementGVR = apigate.PodVMPlacementsGVR
 
 // PodVMPlacementConsumerCSI is the spec.requiredFeatures consumer value that
 // names CSI.
