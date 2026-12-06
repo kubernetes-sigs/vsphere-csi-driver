@@ -841,9 +841,10 @@ type pendingDetach struct {
 // the volume name entry for the PVC getting detached becomes unique.
 //
 // Which entries belong to a disk: those whose CnsVolumeID is the disk, plus entries of its PVC
-// that have no CnsVolumeID. If the disk's volumeID is unknown, all entries of the PVC are renamed.
-// In both cases, an entry that is the PVC's spec entry (same name and PVC as in spec) is matched
-// only by its CnsVolumeID, as without one it may belong to a recreated PVC of the same name.
+// that have no CnsVolumeID. An entry that is the PVC's spec entry (same name and PVC as in spec) is
+// matched only by its CnsVolumeID, as without one it may belong to a recreated PVC of the same name.
+// Every pending detach has its volumeID, as only disks with a known volumeID are detached. A disk
+// whose volumeID is unknown is not detached, so its entries are never renamed here.
 //
 // Entries of the same PVC name but for a different disk are not renamed. Example:
 //   - PVC data (vol-old) is attached as disk-1. data is deleted and recreated (vol-new), and
@@ -865,7 +866,7 @@ func updatePvcStatusEntryName(ctx context.Context,
 			// An entry matched by PVC name only is never the PVC's spec entry: if the PVC was
 			// recreated, that entry is the new PVC's (e.g. written while it was not bound yet).
 			return p.pvc != "" && e.PersistentVolumeClaim.ClaimName == p.pvc &&
-				(p.volumeID == "" || entryVolumeID == "") && !isSpecEntryOfPVC(instance, e.Name, p.pvc)
+				entryVolumeID == "" && !isSpecEntryOfPVC(instance, e.Name, p.pvc)
 		}
 
 		hasEntry := false
@@ -881,11 +882,18 @@ func updatePvcStatusEntryName(ctx context.Context,
 			}
 		}
 
+		// No entry belongs to this disk.
 		if !hasEntry {
-			if entryOfOtherVolume == "" || p.volumeID == "" {
+			// No entry of its PVC either (e.g. a disk attached out of band, or detached by volumeID
+			// with no PVC): there is nothing to rename and no other entry its errors could end up
+			// on. The disk is still detached; a failure only shows in Ready. No entry is added: it
+			// would have no name to base it on, and VM Operator would show a volume it never knew.
+			if entryOfOtherVolume == "" {
 				continue
 			}
-			// Give this disk its own ":detaching" entry, so its detach errors do not end up on the
+			// Another disk with the same PVC name has an entry (e.g. the live entry of a recreated
+			// PVC). Do not rename that entry. Give this disk its own ":detaching" entry with its
+			// volumeID instead, so its detach errors (matched by volumeID) do not end up on the
 			// other disk's entry.
 			name := detachingEntryName(instance, entryOfOtherVolume, p.pvc)
 			log.Infof("Adding status entry %s for volume %s of PVC %s being detached", name, p.volumeID, p.pvc)
