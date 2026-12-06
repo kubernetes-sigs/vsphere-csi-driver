@@ -1843,3 +1843,95 @@ func TestValidateGuestPVCVACChangeHostLocal(t *testing.T) {
 		assert.Equal(t, metav1.StatusReason(VACChangeCompatibilityCheckFailedErrorMessage), resp.Result.Reason)
 	})
 }
+
+// TestValidatePVCExpandLinkedClone verifies that a linked clone PVC cannot be expanded, and that a PVC that fell back
+// to a full clone can, although it keeps its linked clone annotation.
+func TestValidatePVCExpandLinkedClone(t *testing.T) {
+	origLinkedCloneEnabled := featureIsLinkedCloneSupportEnabled
+	origBlockVolumeSnapshotEnabled := featureGateBlockVolumeSnapshotEnabled
+	origK8sClient := newK8sClient
+	origSnapshotterClient := newSnapshotterClient
+	defer func() {
+		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
+		featureGateBlockVolumeSnapshotEnabled = origBlockVolumeSnapshotEnabled
+		newK8sClient = origK8sClient
+		newSnapshotterClient = origSnapshotterClient
+	}()
+	featureIsLinkedCloneSupportEnabled = true
+	featureGateBlockVolumeSnapshotEnabled = true
+	// The PVC has no snapshots.
+	newK8sClient = func(ctx context.Context) (clientset.Interface, error) {
+		return fake.NewClientset(), nil
+	}
+	newSnapshotterClient = func(ctx context.Context) (snapshotterClientSet.Interface, error) {
+		return snapshotclientfake.NewClientset(), nil
+	}
+
+	volumeMode := corev1.PersistentVolumeFilesystem
+	storageClassName := "sc"
+	expandRequest := func(t *testing.T, annotations map[string]string) *admissionv1.AdmissionRequest {
+		pvc := func(size string) []byte {
+			raw, err := json.Marshal(&corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc", Annotations: annotations},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: &storageClassName,
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					VolumeMode:       &volumeMode,
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+					},
+				},
+			})
+			assert.NoError(t, err)
+			return raw
+		}
+		return &admissionv1.AdmissionRequest{
+			Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
+			Operation: admissionv1.Update,
+			OldObject: runtime.RawExtension{Raw: pvc("5Gi")},
+			Object:    runtime.RawExtension{Raw: pvc("10Gi")},
+		}
+	}
+
+	tests := []struct {
+		name            string
+		annotations     map[string]string
+		expectedAllowed bool
+	}{
+		{
+			name:            "a PVC that is not a linked clone can be expanded",
+			annotations:     map[string]string{},
+			expectedAllowed: true,
+		},
+		{
+			name:            "a linked clone PVC cannot be expanded",
+			annotations:     map[string]string{common.AnnKeyLinkedClone: "true"},
+			expectedAllowed: false,
+		},
+		{
+			name: "a linked clone PVC that fell back to a full clone can be expanded",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			expectedAllowed: true,
+		},
+		{
+			name: "a linked clone PVC whose fallback annotation is not true cannot be expanded",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "false",
+			},
+			expectedAllowed: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resp := validatePVC(context.Background(), expandRequest(t, test.annotations))
+			assert.Equal(t, test.expectedAllowed, resp.Allowed)
+			if !test.expectedAllowed {
+				assert.Equal(t, metav1.StatusReason(ExpandLinkedCloneVolumeErrorMessage), resp.Result.Reason)
+			}
+		})
+	}
+}

@@ -473,6 +473,18 @@ const (
 	// AnnKeyLinkedClone is the linked clone annotation on the PVC
 	AnnKeyLinkedClone = "csi.vsphere.volume/fast-provisioning"
 
+	// AnnKeyLinkedCloneFallback is set to "true" on a linked clone PVC when CSI creates a full clone of the snapshot for
+	// it, because CNS rejected the linked clone as not supported. It records the decision for the retries of
+	// CreateVolume, which still ask for a linked clone. The linked clone annotation is left as it is: it cannot be
+	// changed once it is set.
+	//
+	// Whoever decides from the linked clone annotation whether a volume is a linked clone must also check this one:
+	// CreateVolume (retries), full sync (CnsVolumeInfo.IsLinkedClone), pvCSI (the linked clone attribute of the PV) and
+	// the supervisor webhook that refuses to expand a linked clone PVC do. The guest cluster webhooks, which refuse to
+	// expand a linked clone PVC or to create a linked clone from a snapshot of one, read the guest PVC: it does not have
+	// this annotation, so they still treat these full clones as linked clones: a known limitation.
+	AnnKeyLinkedCloneFallback = "csi.vsphere.volume/linked-clone-fallback"
+
 	// AnnKeyGuestCluster is the guest cluster annotation containing JSON with cluster info, PVC name and namespace
 	AnnKeyGuestClusterPvc = "csi.vsphere.volume/guest-cluster-pvc"
 
@@ -676,6 +688,12 @@ const (
 	LinkedCloneSupport = "supports_FCD_linked_clone"
 	// LinkedCloneSupportFSS is an FSS for LinkedClone support in pvcsi
 	LinkedCloneSupportFSS = "linked-clone-support"
+	// LinkedCloneFullCloneFallback is a supervisor (cns-csi) FSS that lets CSI create a full clone of the snapshot when
+	// CNS rejects a linked clone as not supported. It is off by default: the supervisor manifests set it to false, and
+	// a ConfigMap without the key has it off, like any other missing FSS. When it is off, the request fails as it did
+	// before the fallback existed. Switching it off again only stops new fallbacks: a PVC that already fell back keeps
+	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and pvCSI still honor.
+	LinkedCloneFullCloneFallback = "linked-clone-full-clone-fallback"
 	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
 	VsanFileVolumeService = "supports_vsan_fileservice"
 	// VsanFileVolumeServiceSupportFSS is the PVCSI FSS paired with VsanFileVolumeService on the supervisor.
