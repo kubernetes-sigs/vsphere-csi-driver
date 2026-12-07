@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -1084,6 +1085,20 @@ func newNFSVolume(name string, size int64, params map[string]string, defaultOnDe
 	if vol.uuid != "" {
 		if err := validateSubDir(vol.uuid); err != nil {
 			return nil, fmt.Errorf("invalid volume name %q: %v", vol.uuid, err)
+		}
+	}
+	if subDir != "" {
+		// An absolute subDir would otherwise bind and silently lose its leading "/" in the volume
+		// ID and the mount source.
+		if strings.HasPrefix(vol.subDir, "/") {
+			return nil, fmt.Errorf("invalid subDir %q: must be a relative path below the share", vol.subDir)
+		}
+		// A literal subDir is the same for every PVC of the StorageClass, so those PVCs would share
+		// one directory and DeleteVolume of any one of them would remove the others' data. Give
+		// each volume its own directory under it. A subDir that used ${...} placeholders was
+		// written to pick the directory per PVC, so it is used as expanded.
+		if vol.subDir == subDir {
+			vol.subDir = path.Join(vol.subDir, name)
 		}
 	}
 	if err := validateIDComponent(paramSubDir, vol.subDir); err != nil {

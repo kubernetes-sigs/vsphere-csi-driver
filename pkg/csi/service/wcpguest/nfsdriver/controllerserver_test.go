@@ -90,6 +90,11 @@ func TestNewNFSVolumeValidation(t *testing.T) {
 				pvcNamespaceKey: "ns", pvcNameKey: "claim",
 			}),
 		},
+		{name: "absolute subDir", volName: "pvc-1", params: withSubDir("/a14-absolute/path"),
+			errPart: "relative path"},
+		{name: "absolute subDir from a template", volName: "pvc-1",
+			params:  withSubDir("${pvc.metadata.name}", pvcNameKey, "/x"),
+			errPart: "relative path"},
 		{name: "subDir dot is the share root", volName: "pvc-1", params: withSubDir("."), errPart: "share root"},
 		{name: "subDir slash is the share root", volName: "pvc-1", params: withSubDir("/"), errPart: "share root"},
 		{name: "subDir dot-slash is the share root", volName: "pvc-1", params: withSubDir("./"), errPart: "share root"},
@@ -1080,4 +1085,52 @@ func TestWithMountHintExplainsAccessDeniedAndKeepsTheCode(t *testing.T) {
 	other := status.Error(codes.Internal, "mount failed: connection timed out")
 	require.Equal(t, other, withMountHint(other))
 	require.NoError(t, withMountHint(nil))
+}
+
+// UBMCNS-2869: PVCs of one StorageClass with a literal subDir used to share one directory, so
+// deleting one PVC removed the data of the others.
+func TestNewNFSVolumeGivesEachPVCItsOwnDirectoryUnderSubDir(t *testing.T) {
+	params := map[string]string{paramServer: "10.0.0.1", paramShare: "/export", paramSubDir: "a14-shared-dir"}
+
+	a, err := newNFSVolume("pvc-a", 0, params, "")
+	require.NoError(t, err)
+	b, err := newNFSVolume("pvc-b", 0, params, "")
+	require.NoError(t, err)
+
+	require.Equal(t, "a14-shared-dir/pvc-a", a.subDir)
+	require.Equal(t, "a14-shared-dir/pvc-b", b.subDir)
+	require.NotEqual(t, getInternalVolumePath("/work", a)[len("/work/pvc-a/"):],
+		getInternalVolumePath("/work", b)[len("/work/pvc-b/"):], "the two volumes must not share a directory")
+	require.NotEqual(t, a.id, b.id)
+
+	// The ID still decodes to the same directory, so DeleteVolume removes only that PVC's directory.
+	decoded, err := getNfsVolFromID(a.id)
+	require.NoError(t, err)
+	require.Equal(t, "a14-shared-dir/pvc-a", decoded.subDir)
+	require.Equal(t, "pvc-a", decoded.uuid)
+}
+
+func TestNewNFSVolumeDoesNotNestWhenSubDirUsesPlaceholders(t *testing.T) {
+	params := map[string]string{
+		paramServer: "10.0.0.1", paramShare: "/export",
+		paramSubDir: "tenant/${pv.metadata.name}", pvNameKey: "pvc-1",
+	}
+	vol, err := newNFSVolume("pvc-1", 0, params, "")
+	require.NoError(t, err)
+	require.Equal(t, "tenant/pvc-1", vol.subDir)
+}
+
+func TestDeleteVolumeOfOnePVCUnderSubDirKeepsTheOthers(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	// Two PVCs on subDir "shared", on one export: the second mount sees the first PVC's data.
+	a := seedVolume(t, workDir, "pvc-a", "shared/pvc-a")
+	b := filepath.Join(workDir, "pvc-a", "shared", "pvc-b")
+	require.NoError(t, os.MkdirAll(b, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(b, "data.txt"), []byte("x"), 0644))
+
+	_, err := cs.DeleteVolume(context.Background(),
+		&csi.DeleteVolumeRequest{VolumeId: "10.0.0.1#export#shared/pvc-a#pvc-a#"})
+	require.NoError(t, err)
+	require.NoDirExists(t, a)
+	require.FileExists(t, filepath.Join(b, "data.txt"), "the other PVC's data must survive")
 }
