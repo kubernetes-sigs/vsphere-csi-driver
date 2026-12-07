@@ -48,6 +48,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -122,9 +123,20 @@ var (
 )
 
 // migrationServedCacheTTL is how long a "not served" answer for a migration CRD
-// version is reused. Every watcher shares it, so N watchers waiting for
-// mobility-operator cost one discovery request per TTL, not N per poll.
+// version is reused by every watcher. Together with migrationServedGroup, N
+// watchers waiting for mobility-operator cost one discovery request per TTL,
+// not N per poll.
 var migrationServedCacheTTL = 30 * time.Second
+
+// migrationServedGroup makes concurrent checks of the same version share one
+// discovery request, e.g. when the watchers started for annotated PVCs at
+// startup all tick at once, or all find the cached answer expired.
+var migrationServedGroup singleflight.Group
+
+// migrationServedTimeout bounds one shared discovery request. The request is
+// shared, so it uses its own context rather than the context of the watcher
+// that happened to start it.
+var migrationServedTimeout = 30 * time.Second
 
 // migrationNotServedAt records when each migration CRD version was last found
 // not served. A "served" answer is never cached: once the version is served, a
@@ -191,7 +203,7 @@ func getMigrationDiscoveryClient() (discovery.DiscoveryInterface, error) {
 // CR kind at the version the watcher reads. The CSI API gate does not wait for
 // these versions: mobility-operator is installed after CSI and needs CSI's
 // CnsRegisterVolume CRD to start, so a watcher can run before they are served.
-func migrationCRResourceServed(ctx context.Context, kind string) (bool, error) {
+func migrationCRResourceServed(_ context.Context, kind string) (bool, error) {
 	gvr, err := migrationCRGVR(kind)
 	if err != nil {
 		return false, err
@@ -202,22 +214,30 @@ func migrationCRResourceServed(ctx context.Context, kind string) (bool, error) {
 	if cached && time.Since(at) < migrationServedCacheTTL {
 		return false, nil
 	}
-	disc, err := migrationDiscoveryClientGetter()
+	v, err, _ := migrationServedGroup.Do(gvr.String(), func() (interface{}, error) {
+		disc, err := migrationDiscoveryClientGetter()
+		if err != nil {
+			return false, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), migrationServedTimeout)
+		defer cancel()
+		served, err := apigate.Served(ctx, disc, gvr)
+		if err != nil {
+			return false, err
+		}
+		migrationServedMu.Lock()
+		if served {
+			delete(migrationNotServedAt, gvr)
+		} else {
+			migrationNotServedAt[gvr] = time.Now()
+		}
+		migrationServedMu.Unlock()
+		return served, nil
+	})
 	if err != nil {
 		return false, err
 	}
-	served, err := apigate.Served(ctx, disc, gvr)
-	if err != nil {
-		return false, err
-	}
-	migrationServedMu.Lock()
-	if served {
-		delete(migrationNotServedAt, gvr)
-	} else {
-		migrationNotServedAt[gvr] = time.Now()
-	}
-	migrationServedMu.Unlock()
-	return served, nil
+	return v.(bool), nil
 }
 
 // pvcUpdatedForMigration is the update callback of the PVC listener dedicated
@@ -444,33 +464,21 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 					}
 				}
 
-				cr, err := getMigrationCR(watchCtx, pvcNamespace, crKind, crName)
-				if err != nil {
-					if apierrors.IsNotFound(err) {
-						// A version that is not served also returns 404. That
-						// happens while mobility-operator is not installed or
-						// not upgraded yet, and the CR can be read once it is.
-						served, servedErr := migrationCRServed(watchCtx, crKind)
-						if servedErr != nil {
-							log.Warnf("startMigrationWatcher: cannot tell whether %s is served for PVC %s: %v",
-								crKind, key, servedErr)
-							continue
-						}
-						if !served {
-							if !waitingForCRD {
-								log.Warnf("startMigrationWatcher: %s is not served yet; PVC %s waits for "+
-									"mobility-operator to serve it", crKind, key)
-								waitingForCRD = true
-							}
-							continue
-						}
-						log.Infof("startMigrationWatcher: migration CR %s/%s for PVC %s not found, exiting watcher. "+
-							"Mobility Operator will handle cleanup.", crKind, crName, key)
-						return
-					}
-					log.Warnf("startMigrationWatcher: error fetching migration CR %s/%s for PVC %s: %v",
-						crKind, crName, key, err)
+				cr, fetched := fetchMigrationCR(watchCtx, pvcNamespace, crKind, crName, key)
+				switch fetched {
+				case migrationCRRetry:
 					continue
+				case migrationCRNotServed:
+					if !waitingForCRD {
+						log.Warnf("startMigrationWatcher: %s is not served yet; PVC %s waits for "+
+							"mobility-operator to serve it", crKind, key)
+						waitingForCRD = true
+					}
+					continue
+				case migrationCRDeleted:
+					log.Infof("startMigrationWatcher: migration CR %s/%s for PVC %s not found, exiting watcher. "+
+						"Mobility Operator will handle cleanup.", crKind, crName, key)
+					return
 				}
 				if waitingForCRD {
 					log.Infof("startMigrationWatcher: %s is served now; PVC %s resumes", crKind, key)
@@ -506,6 +514,56 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 			}
 		}
 	}()
+}
+
+// migrationCRFetch is the result of reading the migration CR on one poll.
+type migrationCRFetch int
+
+const (
+	// migrationCRFound means the CR was read.
+	migrationCRFound migrationCRFetch = iota
+	// migrationCRRetry means a transient error; the watcher tries again on the next poll.
+	migrationCRRetry
+	// migrationCRNotServed means the CR's version is not served yet.
+	migrationCRNotServed
+	// migrationCRDeleted means the version is served and the CR does not exist.
+	migrationCRDeleted
+)
+
+// fetchMigrationCR reads the migration CR. A request to a version that is not
+// served also returns 404, so a 404 is a deleted CR only when discovery serves
+// the version. The CR is then read once more: the version may have become
+// served after the first read, and exiting then would leave the migration
+// result unrecorded.
+func fetchMigrationCR(ctx context.Context, namespace, kind, name, key string) (
+	*unstructured.Unstructured, migrationCRFetch) {
+	log := logger.GetLogger(ctx)
+	cr, err := getMigrationCR(ctx, namespace, kind, name)
+	if err == nil {
+		return cr, migrationCRFound
+	}
+	if !apierrors.IsNotFound(err) {
+		log.Warnf("startMigrationWatcher: error fetching migration CR %s/%s for PVC %s: %v", kind, name, key, err)
+		return nil, migrationCRRetry
+	}
+	served, err := migrationCRServed(ctx, kind)
+	if err != nil {
+		log.Warnf("startMigrationWatcher: cannot tell whether %s is served for PVC %s: %v", kind, key, err)
+		return nil, migrationCRRetry
+	}
+	if !served {
+		return nil, migrationCRNotServed
+	}
+	cr, err = getMigrationCR(ctx, namespace, kind, name)
+	switch {
+	case err == nil:
+		return cr, migrationCRFound
+	case apierrors.IsNotFound(err):
+		return nil, migrationCRDeleted
+	default:
+		log.Warnf("startMigrationWatcher: error fetching migration CR %s/%s for PVC %s: %v", kind, name, key, err)
+		return nil, migrationCRRetry
+	}
 }
 
 // migrationOutcome enumerates the terminal-state classification of a migration CR.

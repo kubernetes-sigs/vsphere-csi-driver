@@ -2180,6 +2180,33 @@ func TestStartMigrationWatcher(t *testing.T) {
 		}
 	})
 
+	// The version becomes served between the 404 and the discovery check: the
+	// CR exists, so the watcher must read it again rather than exit.
+	t.Run("version served right after the 404 -> CR is read again and propagated", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		var once sync.Once
+		migrationCRServed = func(ctx context.Context, _ string) (bool, error) {
+			once.Do(func() {
+				dyn, err := migrationDynamicClientGetter()
+				if err != nil {
+					t.Errorf("dynamic client: %v", err)
+					return
+				}
+				if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
+					metav1.CreateOptions{}); err != nil {
+					t.Errorf("create CR failed: %v", err)
+				}
+			})
+			return true, nil
+		}
+		startWatcher(t, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
+	})
+
 	t.Run("CRD served but CR missing -> watcher exits", func(t *testing.T) {
 		setup(t)
 		startWatcher(t, nil)
@@ -2286,6 +2313,47 @@ func TestMigrationCRResourceServed(t *testing.T) {
 		}
 		if _, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err == nil {
 			t.Fatal("expected an error")
+		}
+	})
+
+	// Watchers started together for annotated PVCs at startup ask at the same
+	// moment: they must share one discovery request.
+	t.Run("concurrent checks share one discovery request", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		release := make(chan struct{})
+		disc.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+			<-release
+			return false, nil, nil
+		})
+		const callers = 20
+		var started, done sync.WaitGroup
+		results := make(chan bool, callers)
+		started.Add(callers)
+		done.Add(callers)
+		for i := 0; i < callers; i++ {
+			go func() {
+				defer done.Done()
+				started.Done()
+				served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				results <- served
+			}()
+		}
+		started.Wait()
+		// Give every caller time to reach the shared request before it returns.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		done.Wait()
+		close(results)
+		for served := range results {
+			if served {
+				t.Fatal("served=true, want false")
+			}
+		}
+		if n := len(disc.Actions()); n != 1 {
+			t.Fatalf("discovery called %d times, want 1 for concurrent callers", n)
 		}
 	})
 
