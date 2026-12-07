@@ -581,6 +581,14 @@ func (h *CSISupervisorMutationWebhook) mutateNewPVC(ctx context.Context, req adm
 				return admission.Denied(errMsg)
 			}
 			// Best-effort for a plain restore: no accessibility info available to propagate.
+		} else if sourceHost := h.sourceBackingHost(ctx, sourcePVC); sourceHost != "" {
+			// HostLocalStorage + PodVM v2 with a host-local source
+			mutated, resp := h.mutateHostLocalRestoreTopology(ctx, newPVC, sourcePVC, sourcePVCAccessibility,
+				sourceHost, isLinkedCloneReq)
+			if resp != nil {
+				return *resp
+			}
+			wasMutated = wasMutated || mutated
 		} else {
 			// Case-1: If the PVC has "csi.vsphere.volume-requested-topology" annotation:
 			// - Validate that it overlaps with the source PVC's accessible zones, fail the
