@@ -873,6 +873,29 @@ func TestUpdatePvcStatusEntryName_NoDuplicateWhenDetachingEntryExists(t *testing
 	}
 }
 
+// disk-1 was pvc-B, whose detach did not complete, so it is still disk-1:detaching. pvc-A was then
+// attached as disk-1 and is now detached too. Its entry must not also be named disk-1:detaching, as
+// status.volumes is keyed by name and the API server would reject every status update.
+func TestUpdatePvcStatusEntryName_UniqueWhenOtherPVCHasDetachingName(t *testing.T) {
+	ctx := context.TODO()
+	instance := &v1alpha1.CnsNodeVMBatchAttachment{
+		Status: v1alpha1.CnsNodeVMBatchAttachmentStatus{
+			VolumeStatus: []v1alpha1.VolumeStatus{
+				attachedVolumeStatus("disk-1"+detachSuffix, "pvc-B", "vol-B"),
+				attachedVolumeStatus("disk-1", "pvc-A", "vol-A"),
+			},
+		},
+	}
+
+	updatePvcStatusEntryName(ctx, instance, []pendingDetach{{pvc: "pvc-A", volumeID: "vol-A"}})
+
+	require.Len(t, instance.Status.VolumeStatus, 2)
+	assert.Equal(t, "disk-1"+detachSuffix, instance.Status.VolumeStatus[0].Name)
+	assert.Equal(t, "pvc-B", instance.Status.VolumeStatus[0].PersistentVolumeClaim.ClaimName)
+	assert.Equal(t, "disk-1:pvc-A"+detachSuffix, instance.Status.VolumeStatus[1].Name)
+	assert.Equal(t, "pvc-A", instance.Status.VolumeStatus[1].PersistentVolumeClaim.ClaimName)
+}
+
 func findVolumeDetachedCondition(vol v1alpha1.VolumeStatus) *metav1.Condition {
 	for i := range vol.PersistentVolumeClaim.Conditions {
 		if vol.PersistentVolumeClaim.Conditions[i].Type == v1alpha1.ConditionDetached {
@@ -3785,14 +3808,23 @@ func TestKeptEntryOfPreviousPVCOfVolumeNameIsMovedAside(t *testing.T) {
 	require.Len(t, entry.PersistentVolumeClaim.Conditions, 1)
 }
 
-// An entry moved aside gets the detaching name of its volume name, or, if that is already used, a
-// name also qualified with its PVC.
+// An entry moved aside gets the detaching name of its volume name ("<volumeName>:detaching"). If that
+// is already used, the name is also qualified with its PVC ("<volumeName>:<pvc>:detaching"). If that
+// is used as well, a number is added ("<volumeName>:<pvc>:<n>:detaching", with n = 1, 2, ...).
 func TestDetachingEntryName(t *testing.T) {
 	instance := &v1alpha1.CnsNodeVMBatchAttachment{}
 	assert.Equal(t, "disk-2"+detachSuffix, detachingEntryName(instance, "disk-2", "pvc-old"))
 
 	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{attachedVolumeStatus("disk-2"+detachSuffix, "pvc-x", "")}
 	assert.Equal(t, "disk-2:pvc-old"+detachSuffix, detachingEntryName(instance, "disk-2", "pvc-old"))
+
+	instance.Status.VolumeStatus = append(instance.Status.VolumeStatus,
+		attachedVolumeStatus("disk-2:pvc-old"+detachSuffix, "pvc-old", "vol-1"))
+	assert.Equal(t, "disk-2:pvc-old:1"+detachSuffix, detachingEntryName(instance, "disk-2", "pvc-old"))
+
+	instance.Status.VolumeStatus = append(instance.Status.VolumeStatus,
+		attachedVolumeStatus("disk-2:pvc-old:1"+detachSuffix, "pvc-old", "vol-2"))
+	assert.Equal(t, "disk-2:pvc-old:2"+detachSuffix, detachingEntryName(instance, "disk-2", "pvc-old"))
 }
 
 // Two volumes of the same PVC name are detached in the same reconcile: vol-old, of a deleted PVC
