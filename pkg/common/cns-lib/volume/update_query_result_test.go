@@ -18,6 +18,10 @@ package volume
 
 import (
 	"context"
+	"crypto/tls"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -26,10 +30,12 @@ import (
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
+	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 )
 
 func queryResultWithMetadata() *cnstypes.CnsQueryResult {
@@ -50,6 +56,61 @@ func managerWithVersion(version string) *defaultManager {
 
 func clusterIDOf(res *cnstypes.CnsQueryResult) string {
 	return res.Volumes[0].Metadata.EntityMetadata[0].(*cnstypes.CnsKubernetesEntityMetadata).ClusterID
+}
+
+// connectedVC logs in to vcsim. Disconnect then logs out and sets Client to nil, which is the
+// state the December 2 ListVolumes saw.
+func connectedVC(t *testing.T, ctx context.Context) *cnsvsphere.VirtualCenter {
+	t.Helper()
+	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
+	body := "[Global]\ncluster-id = \"update-query-result\"\n\n" +
+		"[VirtualCenter \"127.0.0.1\"]\nuser = \"user@vsphere.local\"\npassword = \"pass\"\n" +
+		"datacenters = \"DC0\"\ninsecure-flag = \"true\"\n"
+	require.NoError(t, os.WriteFile(confPath, []byte(body), 0600))
+	t.Setenv("VSPHERE_CSI_CONFIG", confPath)
+
+	model := simulator.VPX()
+	t.Cleanup(model.Remove)
+	require.NoError(t, model.Create())
+	model.Service.TLS = new(tls.Config)
+	server := model.Service.NewServer()
+	t.Cleanup(server.Close)
+
+	port, err := strconv.Atoi(server.URL.Port())
+	require.NoError(t, err)
+	vc := &cnsvsphere.VirtualCenter{
+		Config: &cnsvsphere.VirtualCenterConfig{
+			Host: commontypes.NewFQDN(server.URL.Hostname()), Port: port, Insecure: true,
+			Username: "user", Password: "pass",
+		},
+		ClientMutex: &sync.Mutex{},
+	}
+	require.NoError(t, vc.Connect(ctx))
+	return vc
+}
+
+// TestPreFixVersionReadPanicsAfterDisconnect reproduces the scale crash.
+// The query had already returned. Disconnect set Client to nil. The old first line of
+// updateQueryResult was m.virtualCenter.Client.Version, and that panics. The current
+// function reads the version through ClientVersion and returns the result unchanged.
+func TestPreFixVersionReadPanicsAfterDisconnect(t *testing.T) {
+	ctx := context.Background()
+	vc := connectedVC(t, ctx)
+	require.NotNil(t, vc.Client)
+
+	require.NoError(t, vc.Disconnect(ctx))
+	require.Nil(t, vc.Client, "Disconnect clears the client the list was still holding")
+
+	require.Panics(t, func() { _ = vc.Client.Version },
+		"the pre-fix read in updateQueryResult panics on a nil client")
+
+	res := queryResultWithMetadata()
+	var got *cnstypes.CnsQueryResult
+	require.NotPanics(t, func() {
+		got = updateQueryResult(ctx, &defaultManager{virtualCenter: vc}, res)
+	})
+	assert.Same(t, res, got)
+	assert.Equal(t, "", clusterIDOf(got), "an unknown version leaves the result unchanged")
 }
 
 // UBMCNS-2877: the vCenter client can be gone by the time a long query returns (Disconnect on
