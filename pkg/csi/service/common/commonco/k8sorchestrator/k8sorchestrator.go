@@ -178,11 +178,18 @@ func (m *pvcToVolumeIDMap) add(pvcName, volumeHandle string) {
 	m.items[pvcName] = volumeHandle
 }
 
-// Removes a pvcName from pvcToVolumeIDMap in a thread safe manner.
-func (m *pvcToVolumeIDMap) remove(pvcName string) {
+// removeIfMatches removes pvcName from pvcToVolumeIDMap only if it still maps
+// to volumeHandle. A PVC name can be reused by a new PVC bound to a different
+// volume; deleting the old PV must not erase the new PVC's mapping.
+// Returns true if the entry was removed.
+func (m *pvcToVolumeIDMap) removeIfMatches(pvcName, volumeHandle string) bool {
 	m.Lock()
 	defer m.Unlock()
-	delete(m.items, pvcName)
+	if current, ok := m.items[pvcName]; ok && current == volumeHandle {
+		delete(m.items, pvcName)
+		return true
+	}
+	return false
 }
 
 // Returns the volumeID corresponding to the pvc name.
@@ -1217,9 +1224,15 @@ func pvDeleted(obj interface{}) {
 		log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToPvcMap", pv.Spec.CSI.VolumeHandle)
 		k8sOrchestratorInstance.volumeIDToNameMap.remove(pv.Spec.CSI.VolumeHandle)
 		log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToNameMap", pv.Spec.CSI.VolumeHandle)
-		k8sOrchestratorInstance.pvcToVolumeIDMap.remove(pv.Spec.ClaimRef.Namespace + "/" + pv.Spec.ClaimRef.Name)
-		log.Debugf("k8sorchestrator: Deleted key %s from pvcToVolumeID",
-			pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name)
+		if pv.Spec.ClaimRef != nil {
+			pvcKey := pv.Spec.ClaimRef.Namespace + "/" + pv.Spec.ClaimRef.Name
+			if k8sOrchestratorInstance.pvcToVolumeIDMap.removeIfMatches(pvcKey, pv.Spec.CSI.VolumeHandle) {
+				log.Debugf("k8sorchestrator: Deleted key %s from pvcToVolumeID", pvcKey)
+			} else {
+				log.Debugf("k8sorchestrator: Skipped deleting key %s from pvcToVolumeID; "+
+					"it no longer maps to volume %s", pvcKey, pv.Spec.CSI.VolumeHandle)
+			}
+		}
 	}
 	if pv.Spec.VsphereVolume != nil {
 		k8sOrchestratorInstance.volumeIDToNameMap.remove(pv.Spec.VsphereVolume.VolumePath)

@@ -953,7 +953,7 @@ func TestUpdatePvcStatusEntryName_NoDuplicateWhenDetachingEntryComesLater(t *tes
 		},
 	}
 
-	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": ""}))
+	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": "vol-1"}))
 
 	if got := instance.Status.VolumeStatus[0].Name; got != "vol1" {
 		t.Fatalf("expected first entry to remain %q, got %q", "vol1", got)
@@ -980,7 +980,7 @@ func TestUpdatePvcStatusEntryName_SkipsNonTargetPVC(t *testing.T) {
 	}
 
 	pvcsToDetach := map[string]string{
-		"some-other-pvc": "",
+		"some-other-pvc": "vol-other",
 	}
 
 	updatePvcStatusEntryName(ctx, instance, pendingOf(pvcsToDetach))
@@ -1011,7 +1011,7 @@ func TestUpdatePvcStatusEntryName_NoDuplicateWhenDetachingEntryExists(t *testing
 		},
 	}
 
-	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": ""}))
+	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": "vol-1"}))
 
 	if got := instance.Status.VolumeStatus[0].Name; got != "vol1"+detachSuffix {
 		t.Fatalf("expected first entry %q, got %q", "vol1"+detachSuffix, got)
