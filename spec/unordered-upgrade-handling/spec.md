@@ -31,8 +31,10 @@ version we use yet. Today that causes one of these, depending on the code path:
 - a hang that never ends and that nothing restarts;
 - a workflow that fails halfway and leaves partial state.
 
-Greenfield 2.0 is fine: our operators are installed in a fixed order. The risk starts
-with 2.n upgrades.
+On greenfield 2.0 the bootstrapper installs packages in a fixed order, one at a time, and stops at
+the first one that doesn't reconcile. That order is a constraint, not a safety net: a package
+installed after CSI is never installed if CSI waits for it. mobility-operator and VKS are installed
+after CSI, so CSI must not wait for their CRDs (3.3). Otherwise the risk starts with 2.n upgrades.
 
 ### The decision
 
@@ -57,7 +59,9 @@ CRD versions are served. The main containers start only after that.
 5. **One place, enforced by code.** Every CRD version the pod uses from another package is in one
    list. Each entry is required, or required only while a named capability is activated (3.2).
    Controllers and informers don't check anything
-   themselves. The only exception is CRDs that exist only on some Supervisor types (4.2). A unit test fails if the code uses a CRD version the list doesn't declare.
+   themselves. The exceptions are CRDs that exist only on some Supervisor types, and CRDs from
+   packages that come up after CSI (4.2). A unit test fails if the code uses a CRD version the
+   list doesn't declare.
 
 ### Why not the alternatives
 
@@ -192,7 +196,7 @@ SPQ ships all six of its CRDs in its own package and depends on no other package
 
 | Rule | Detail |
 |---|---|
-| **What goes in the required list** | **Every** CRD version from another package that the pod's code uses, typed or through a dynamic client. Each entry is required, or required only while its `Capability` is activated. Not platform APIs. Not CRDs the component creates or ships itself. A CRD that exists only when a capability is on gets the `Capability` condition (3.2); until that is built, it is listed as an exception (4.2). A CRD that depends on the Supervisor type (e.g. NSX vs VPC) is never in the list; the code that uses it handles it (4.2) |
+| **What goes in the required list** | **Every** CRD version from another package that the pod's code uses, typed or through a dynamic client. Each entry is required, or required only while its `Capability` is activated. Not platform APIs. Not CRDs the component creates or ships itself. Not CRDs from a package that is installed after the component or that needs the component's CRDs to start (3.3). A CRD that exists only when a capability is on gets the `Capability` condition (3.2); until that is built, it is listed as an exception (4.2). A CRD that depends on the Supervisor type (e.g. NSX vs VPC) is never in the list; the code that uses it handles it (4.2) |
 | **How to check** | `LIST` one object at the exact version (`limit=1`). That proves the version is served, RBAC allows it, and the owner's conversion webhook answers. Use a discovery check instead if the list would depend on a peer pod that might wait on us (3.3) |
 | **Retries** | Backoff from 2s to 30s. Exit 1 after 10 minutes, and kubelet restarts the init container with backoff |
 | **Visibility** | Log every attempt. Send an Event on the pod when the failure reason for an entry changes, and at most once every 2 minutes otherwise: what is missing, why (not served, forbidden, conversion failing), and which workflow needs it. Send a Normal Event when everything passes. Write each Event before moving on, not through an asynchronous broadcaster: the process exits right after the wait, and the last Events are the ones that matter |
@@ -327,17 +331,33 @@ possible for us:
   syncer runs.
 - **SPQ serves the conversion webhook for its own CRDs.**
 
+A cycle can also go through the install order. On greenfield the bootstrapper installs one
+package at a time and stops at the first one that doesn't reconcile, so a package installed after
+CSI can't serve a CRD CSI's gate waits for.
+
 Rules:
 
 - Nothing CSI's gate waits on may wait on a CRD that CSI creates.
+- Nothing CSI's gate waits on may be installed after CSI.
 - Check a peer's CRD with discovery only, unless the list is truly needed.
 - SPQ has no gate.
+
+The first version of the gate broke both rules. It required mobility-operator's v1alpha4 CRDs and
+CAPI `Cluster` v1beta2:
+
+- mobility-operator crash-loops until the syncer creates `CnsRegisterVolume`, and the syncer runs
+  only after the gate passes;
+- both mobility-operator and VKS are installed after CSI.
+
+Greenfield deadlocked: the CSI package never reconciled, so neither package was installed. The code
+that uses these CRDs now waits for them itself (4.2).
 
 ### 3.4 CI checks
 
 | Check | What it catches |
 |---|---|
 | **Required-list test** (per component) | Code uses a CRD version from another package that isn't in the required list |
+| **After-CSI guard** (CSI) | A requirement on an API group of a package that comes up after CSI (mobility-operator, CAPI) |
 | **Version-skew tests** (envtest, as the guideline asks) | Peer CRD absent, or at the previous release's version: the component waits or degrades, doesn't crash, and converges once the CRD is installed |
 | **CRD schema diff against the previous release** (for CRDs we own) | Removed versions, removed or renamed fields, newly required fields |
 
@@ -376,13 +396,19 @@ Other teams depend on our CRDs (see section 7). As owners:
 | VirtualMachine | v1alpha2, v1alpha5 | vm-operator | syncer: VM volume attach, batch attach, register | **Discovery** (listing would need vm-operator's conversion webhook; vm-operator may wait on CSI CRDs) |
 | VirtualMachineSnapshot | v1alpha5 | vm-operator | syncer: VM snapshot controller | **Discovery** (same reason) |
 | EncryptionClass | v1alpha1 | vm-operator | syncer: BYOK PVC controller | **Discovery** (same reason) |
-| mobility CRs | v1alpha4 | mobility-operator | syncer: mobility workflows | **Discovery** (mobility-operator waits on CSI's CnsRegisterVolume) |
 | Certificate (cert-manager) | v1 | cert-manager | syncer: certificate cascade controller, no feature flag | **Discovery** (cert-manager objects ship in the CSI manifest, so it is always installed) |
-| Cluster (CAPI) | v1beta2 | VKS | syncer: namespace controller watch on guest cluster deletion, full sync PVC finalizer cleanup | **Discovery** (VKS is on every Supervisor) |
 | CBTConfig | v1alpha1 | Data Protection service | syncer: CBT enablement controller and periodic CBT sync | **Discovery** (only the CRD matters, not any CR). Required only while `supports_CSI_Backup_API` is activated |
 | SnapshotMetadataService | v1beta1 | external-snapshot-metadata Addon | syncer: snapshot metadata service CR sync | **Discovery**. Required only while `supports_CSI_Backup_API` is activated: the Addon installs the CRD only then |
 
-vm-operator and mobility-operator are installed on every Supervisor, so these are plain hard requirements.
+vm-operator is installed on every Supervisor, before CSI, so its CRDs are plain hard requirements.
+
+**Never in the list: CRDs from packages that come up after CSI.** These would deadlock the gate
+(3.3). The code that uses them waits for the version itself, without crashing or giving up:
+
+| CRD | Version | Owner | Why not required | How the code waits |
+|---|---|---|---|---|
+| VirtualMachineInfraMigration, VolumeMigration | v1alpha4 | mobility-operator | Installed after CSI, and crash-loops until the syncer creates `CnsRegisterVolume` | The migration watcher treats a 404 as "CR deleted" only when discovery serves the version and a second read still returns 404 (the version may have become served between the two). Otherwise it keeps polling, so watchers for annotated PVCs found at startup resume once mobility-operator serves the version. Concurrent discovery checks share one request, and a "not served" answer is reused by all watchers for 30s. At watcher start, if CNSVolumeInfo already records `Complete` or `Infeasible` for the target and the version is not served (or the discovery check fails), the watcher leaves the result as it is and waits; once the CR can be read it decides as usual. So the syncer restart during an upgrade neither overwrites finished results with `InProgress` nor misses a new generation of the CR |
+| Cluster (CAPI) | v1beta2 | VKS | Installed after CSI | The namespace controller adds its guest-cluster deletion watch once the kind is served, polling every 30s, then stops polling. Full sync's Cluster lookups fail and are retried on the next cycle |
 
 **Never in the list: CRDs that depend on the Supervisor type.** A CRD that exists only for one
 networking type can't be a requirement: on a Supervisor of another type it is never installed, and
@@ -418,13 +444,13 @@ built, and will be its first users:
 | NodeMapping, PodVMPlacement | PodVM v2 is on | `Capability: PodVMV2Support` |
 | ConfigExport | Core addon management is activated | `Capability: core_addon_management` |
 
-**VKS.** VKS is installed on every Supervisor, so CAPI `Cluster` (v1beta2) is a plain **Discovery**
-entry (it is in the table above). VSphereCluster is not listed: only the webhook pod reads it, and
-the webhook pod is not gated. What the webhook should do is still open (section 9).
+**VKS.** VKS is installed on every Supervisor, but after CSI, so CAPI `Cluster` (v1beta2) is not
+required (see above). VSphereCluster is not listed: only the webhook pod reads it, and the webhook
+pod is not gated. What the webhook should do is still open (section 9).
 
 The required-list test lists all of these by name, each with its reason, so it can tell "handled
-on purpose" from "forgotten". Supervisor-type entries stay there permanently. Capability entries
-move into `Requirements` as 3.2 is built.
+on purpose" from "forgotten". Supervisor-type and after-CSI entries stay there permanently.
+Capability entries move into `Requirements` as 3.2 is built.
 
 ### 4.3 Code
 
