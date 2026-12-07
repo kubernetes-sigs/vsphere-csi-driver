@@ -2229,8 +2229,51 @@ func TestStartMigrationWatcher(t *testing.T) {
 		startWatcher(t, nil)
 		keepsPolling(t)
 
+		activeMigrationsMu.Lock()
+		done := activeMigrations["ns/pvc-1"].done
+		activeMigrationsMu.Unlock()
 		RemoveMigrationWatcher(ctx, "ns/pvc-1", "PVC migration annotations removed")
+		// The entry is gone at once; wait for the goroutine itself, which may
+		// still be in a tick that reads the stubs setup's cleanup restores.
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher goroutine did not return after it was cancelled")
+		}
+	})
+
+	// The syncer restarts during an upgrade, before mobility-operator serves the
+	// version: a recorded Complete for the target must not be overwritten.
+	t.Run("CRD version not served, Complete recorded for the target -> keeps Complete", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
 		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("CRD version not served, Infeasible recorded -> waits, then propagates once served", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+
+		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
+			metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create CR failed: %v", err)
+		}
+		setServed(true, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
 	})
 }
 

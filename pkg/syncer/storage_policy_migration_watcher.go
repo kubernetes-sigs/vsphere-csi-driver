@@ -92,6 +92,9 @@ type activeMigration struct {
 	// watcher checks this flag before exiting on a terminal result and keeps
 	// polling for the new target instead.
 	recheck bool
+	// done is closed when the watcher goroutine returns. Cancelling removes the
+	// entry at once, while the goroutine may still be finishing a tick.
+	done chan struct{}
 }
 
 // activeMigrations tracks per-PVC migration watchers, keyed by "<namespace>/<name>".
@@ -372,7 +375,7 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 	key := pvcNamespace + "/" + pvcName
 
 	watchCtx, cancel := context.WithCancel(context.Background())
-	self := &activeMigration{cancel: cancel, crKind: crKind, crName: crName}
+	self := &activeMigration{cancel: cancel, crKind: crKind, crName: crName, done: make(chan struct{})}
 	activeMigrationsMu.Lock()
 	activeMigrations[key] = self
 	activeCount := len(activeMigrations)
@@ -400,6 +403,7 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 	}
 
 	go func() {
+		defer close(self.done)
 		defer func() {
 			activeMigrationsMu.Lock()
 			if activeMigrations[key] == self {
@@ -783,6 +787,15 @@ func patchMigrationConditionsType(ctx context.Context, pvcNamespace, pvcName, co
 // deletionTimestamp on a CR with a finalizer increments metadata.generation,
 // so its Ready condition is no longer current and cannot confirm the result,
 // and the Mobility Operator does not reconcile a CR it is deleting.
+//
+// A 404 because the CR's version is not served yet (CSI upgraded before
+// mobility-operator) is also treated as not found, on purpose: unlike the poll
+// loop, this check does not ask discovery. The syncer restart that comes with
+// the upgrade starts a watcher for every annotated PVC. Returning false would
+// overwrite each recorded Complete with InProgress for the whole wait, and
+// for good if the CR is deleted before the version is served. A recorded
+// Complete is kept only while CNSVolumeInfo.Spec is on targetPolicyID, so it
+// is still correct.
 // Any other lookup error returns false, so the caller falls back to polling.
 func migrationResultAlreadyRecorded(ctx context.Context, pvcNamespace, pvcName, crKind, crName,
 	targetPolicyID string, metadataSyncer *metadataSyncInformer) bool {
