@@ -34,10 +34,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
+	discoveryfake "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -394,8 +397,16 @@ func TestMigrationCRGVR(t *testing.T) {
 // resetMigrationStateForTest clears global maps and seam overrides so tests
 // don't leak state to one another. Always call via t.Cleanup so even failing
 // tests restore production defaults.
+// resetMigrationServedCache forgets every cached "not served" answer.
+func resetMigrationServedCache() {
+	migrationServedMu.Lock()
+	defer migrationServedMu.Unlock()
+	migrationNotServedAt = map[schema.GroupVersionResource]time.Time{}
+}
+
 func resetMigrationStateForTest(t *testing.T) {
 	t.Helper()
+	resetMigrationServedCache()
 	activeMigrationsMu.Lock()
 	for k, m := range activeMigrations {
 		if m != nil && m.cancel != nil {
@@ -410,6 +421,9 @@ func resetMigrationStateForTest(t *testing.T) {
 	origK8s := migrationK8sNewClient
 	origInit := migrationInitVolumeInfoService
 	origGetter := migrationDynamicClientGetter
+	origDiscGetter := migrationDiscoveryClientGetter
+	origServed := migrationCRServed
+	origServedTTL := migrationServedCacheTTL
 	origHandle := migrationHandleStoragePolicyChange
 	origResolve := migrationResolveTargetPolicyID
 	origInterval := migrationPollInterval
@@ -431,6 +445,10 @@ func resetMigrationStateForTest(t *testing.T) {
 		migrationK8sNewClient = origK8s
 		migrationInitVolumeInfoService = origInit
 		migrationDynamicClientGetter = origGetter
+		migrationDiscoveryClientGetter = origDiscGetter
+		migrationCRServed = origServed
+		migrationServedCacheTTL = origServedTTL
+		resetMigrationServedCache()
 		migrationHandleStoragePolicyChange = origHandle
 		migrationResolveTargetPolicyID = origResolve
 		migrationPollInterval = origInterval
@@ -1702,11 +1720,30 @@ func TestStartMigrationWatcher(t *testing.T) {
 		return present
 	}
 
+	// crdServed is what the stubbed migrationCRServed answers; servedErr, when
+	// set, is returned instead. setup serves the CRD by default.
+	var servedMu sync.Mutex
+	crdServed, servedErr := true, error(nil)
+	setServed := func(served bool, err error) {
+		servedMu.Lock()
+		defer servedMu.Unlock()
+		crdServed, servedErr = served, err
+	}
+
 	// setup resets global state for a subtest and returns a counter of quota
 	// transfers and a setter for the target policy the watcher resolves.
 	setup := func(t *testing.T) (quotaCalls func() int, setTarget func(string)) {
 		resetMigrationStateForTest(t)
 		migrationPollInterval = 10 * time.Millisecond
+		setServed(true, nil)
+		migrationCRServed = func(_ context.Context, kind string) (bool, error) {
+			if kind != common.MigrationCRKindVolume {
+				t.Errorf("served check for kind %q, want %q", kind, common.MigrationCRKindVolume)
+			}
+			servedMu.Lock()
+			defer servedMu.Unlock()
+			return crdServed, servedErr
+		}
 		volumeInfoService = fakeSvc
 		syncer.cnsOperatorClient = makeFakeCNSClient(watcherSeedCVI.DeepCopy())
 
@@ -1739,10 +1776,16 @@ func TestStartMigrationWatcher(t *testing.T) {
 
 	// startWatcher serves initialCR from a fake dynamic client and starts the
 	// watcher against it.
+	// A nil initialCR starts the watcher with no CR, as when its CRD version is
+	// not served yet.
 	startWatcher := func(t *testing.T, initialCR *unstructured.Unstructured) dynamic.Interface {
 		t.Helper()
+		var objects []runtime.Object
+		if initialCR != nil {
+			objects = append(objects, initialCR)
+		}
 		fakeDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
-			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"}, initialCR)
+			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"}, objects...)
 		migrationDynamicClientGetter = func() (dynamic.Interface, error) { return fakeDyn, nil }
 		startMigrationWatcher(ctx, "ns", "pvc-1", common.MigrationCRKindVolume, "cr-1", syncer)
 		return fakeDyn
@@ -2114,6 +2157,143 @@ func TestStartMigrationWatcher(t *testing.T) {
 			t.Fatalf("delete CR failed: %v", err)
 		}
 		waitForExit(t)
+	})
+
+	// An annotated PVC found at startup during an upgrade, before
+	// mobility-operator serves v1alpha4: the 404 is not a deleted CR.
+	t.Run("CRD version not served -> keeps polling, then propagates once served", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+
+		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
+			metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create CR failed: %v", err)
+		}
+		setServed(true, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
+	})
+
+	t.Run("CRD served but CR missing -> watcher exits", func(t *testing.T) {
+		setup(t)
+		startWatcher(t, nil)
+		waitForExit(t)
+	})
+
+	t.Run("served check fails -> keeps polling", func(t *testing.T) {
+		setup(t)
+		setServed(false, errors.New("connection refused"))
+		startWatcher(t, nil)
+		keepsPolling(t)
+
+		setServed(true, nil)
+		waitForExit(t)
+	})
+
+	t.Run("CRD version not served, then annotations removed -> watcher stops", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		startWatcher(t, nil)
+		keepsPolling(t)
+
+		RemoveMigrationWatcher(ctx, "ns/pvc-1", "PVC migration annotations removed")
+		waitForExit(t)
+	})
+}
+
+// TestMigrationCRResourceServed covers the discovery check the watcher uses to
+// tell a deleted CR apart from a CRD version that is not served yet.
+func TestMigrationCRResourceServed(t *testing.T) {
+	ctx := context.Background()
+	gv := apigate.VolumeMigrationsGVR.GroupVersion().String()
+	servedList := []*metav1.APIResourceList{{
+		GroupVersion: gv,
+		APIResources: []metav1.APIResource{{Name: apigate.VolumeMigrationsGVR.Resource}},
+	}}
+	newDisc := func(t *testing.T, resources []*metav1.APIResourceList) *discoveryfake.FakeDiscovery {
+		t.Helper()
+		resetMigrationStateForTest(t)
+		disc := &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{}}
+		disc.Resources = resources
+		migrationDiscoveryClientGetter = func() (discovery.DiscoveryInterface, error) { return disc, nil }
+		return disc
+	}
+
+	t.Run("not served is cached for the TTL", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		for i := 0; i < 3; i++ {
+			served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+			if err != nil || served {
+				t.Fatalf("call %d: served=%v err=%v, want false, nil", i, served, err)
+			}
+		}
+		if n := len(disc.Actions()); n != 1 {
+			t.Fatalf("discovery called %d times, want 1 while the answer is cached", n)
+		}
+	})
+
+	t.Run("not served is checked again after the TTL, and served is seen", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		migrationServedCacheTTL = 0
+		if served, _ := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); served {
+			t.Fatal("served=true, want false")
+		}
+		disc.Resources = servedList
+		served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+		if err != nil || !served {
+			t.Fatalf("served=%v err=%v, want true, nil", served, err)
+		}
+	})
+
+	t.Run("served is never cached", func(t *testing.T) {
+		disc := newDisc(t, servedList)
+		for i := 0; i < 2; i++ {
+			if served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err != nil || !served {
+				t.Fatalf("call %d: served=%v err=%v, want true, nil", i, served, err)
+			}
+		}
+		if n := len(disc.Actions()); n != 2 {
+			t.Fatalf("discovery called %d times, want 2", n)
+		}
+	})
+
+	t.Run("discovery error is returned and not cached", func(t *testing.T) {
+		disc := newDisc(t, servedList)
+		disc.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("connection refused")
+		})
+		if _, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err == nil {
+			t.Fatal("expected an error")
+		}
+		migrationServedMu.Lock()
+		n := len(migrationNotServedAt)
+		migrationServedMu.Unlock()
+		if n != 0 {
+			t.Fatalf("an error was cached as not served")
+		}
+	})
+
+	t.Run("discovery client error is returned", func(t *testing.T) {
+		resetMigrationStateForTest(t)
+		migrationDiscoveryClientGetter = func() (discovery.DiscoveryInterface, error) {
+			return nil, errors.New("no config")
+		}
+		if _, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+
+	t.Run("unsupported kind is an error", func(t *testing.T) {
+		newDisc(t, servedList)
+		if _, err := migrationCRResourceServed(ctx, "Bogus"); err == nil {
+			t.Fatal("expected an error")
+		}
 	})
 }
 

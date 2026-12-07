@@ -65,8 +65,10 @@ const CapabilityCSIBackupAPI = "supports_CSI_Backup_API"
 // skipped otherwise.
 //
 // A resource whose presence depends on the Supervisor type, or on a capability
-// that has no entry here yet, is not listed. It appears in
-// the exceptions map of requirements_test.go instead, and the code that uses it
+// that has no entry here yet, is not listed. Neither is a resource from a package
+// that is installed after CSI or that needs CSI's own CRDs to start: the gate would
+// wait on a package that cannot become ready before CSI does. Such resources appear
+// in the exceptions map of requirements_test.go instead, and the code that uses them
 // handles a missing CRD itself.
 var Requirements = []Requirement{
 	{StoragePolicyQuotasV1alpha2GVR, ListCheck, "storage policy quota webhook and usage accounting", ""},
@@ -80,10 +82,7 @@ var Requirements = []Requirement{
 	{VirtualMachinesV1alpha5GVR, DiscoveryCheck, "volume attach and detach", ""},
 	{VirtualMachineSnapshotsV1alpha5GVR, DiscoveryCheck, "virtual machine snapshot volume accounting", ""},
 	{EncryptionClassesV1alpha1GVR, DiscoveryCheck, "encrypted volume provisioning", ""},
-	{VirtualMachineInfraMigrationsGVR, DiscoveryCheck, "storage policy migration watching", ""},
-	{VolumeMigrationsGVR, DiscoveryCheck, "storage policy migration watching", ""},
 	{CertificatesV1GVR, DiscoveryCheck, "webhook and quota extension certificate cascade", ""},
-	{ClustersV1beta2GVR, DiscoveryCheck, "guest cluster deletion handling", ""},
 	{CBTConfigsGVR, DiscoveryCheck, "change block tracking enablement", CapabilityCSIBackupAPI},
 	{SnapshotMetadataServicesGVR, DiscoveryCheck, "snapshot metadata service endpoint publishing", CapabilityCSIBackupAPI},
 }

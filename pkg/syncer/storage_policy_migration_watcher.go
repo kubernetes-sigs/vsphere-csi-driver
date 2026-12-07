@@ -34,6 +34,11 @@ limitations under the License.
 //   - the PVC's migration annotations are removed (e.g. user rolled back), or
 //   - the migration CR is deleted, or
 //   - the syncer shuts down.
+//
+// The CSI API gate does not wait for the migration CRDs, so a watcher can start
+// before mobility-operator serves them, e.g. for an annotated PVC found at
+// startup during an upgrade. While the version is not served, the watcher keeps
+// polling instead of treating the 404 as a deleted CR.
 package syncer
 
 import (
@@ -49,6 +54,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -106,12 +112,36 @@ var (
 	migrationDynamicClientErr  error
 )
 
+// Shared discovery client used to tell a migration CR that was deleted apart
+// from a migration CRD version that is not served yet. Built once, like the
+// dynamic client.
+var (
+	migrationDiscoveryClient     discovery.DiscoveryInterface
+	migrationDiscoveryClientOnce = &sync.Once{}
+	migrationDiscoveryClientErr  error
+)
+
+// migrationServedCacheTTL is how long a "not served" answer for a migration CRD
+// version is reused. Every watcher shares it, so N watchers waiting for
+// mobility-operator cost one discovery request per TTL, not N per poll.
+var migrationServedCacheTTL = 30 * time.Second
+
+// migrationNotServedAt records when each migration CRD version was last found
+// not served. A "served" answer is never cached: once the version is served, a
+// 404 means the CR is gone, and that must be acted on at once.
+var (
+	migrationServedMu    sync.Mutex
+	migrationNotServedAt = map[schema.GroupVersionResource]time.Time{}
+)
+
 // Indirections through package-level function variables so unit tests can stub
 // these out without spinning up a real Kubernetes API. Production code path
 // is unchanged. The migrationXxxFn forms are the seams; the underscore-less
 // names are the real implementations.
 var (
 	migrationDynamicClientGetter       = getMigrationDynamicClient
+	migrationDiscoveryClientGetter     = getMigrationDiscoveryClient
+	migrationCRServed                  = migrationCRResourceServed
 	migrationK8sNewClient              = k8s.NewClient
 	migrationInitVolumeInfoService     = cnsvolumeinfo.InitVolumeInfoService
 	migrationStartMigrationWatcher     = startMigrationWatcher
@@ -136,6 +166,58 @@ func getMigrationDynamicClient() (dynamic.Interface, error) {
 		migrationDynamicClient = client
 	})
 	return migrationDynamicClient, migrationDynamicClientErr
+}
+
+// getMigrationDiscoveryClient returns the process-wide shared discovery client
+// used to check whether a migration CRD version is served. Safe for concurrent use.
+func getMigrationDiscoveryClient() (discovery.DiscoveryInterface, error) {
+	migrationDiscoveryClientOnce.Do(func() {
+		cfg, err := config.GetConfig()
+		if err != nil {
+			migrationDiscoveryClientErr = fmt.Errorf("failed to get k8s config: %w", err)
+			return
+		}
+		client, err := discovery.NewDiscoveryClientForConfig(cfg)
+		if err != nil {
+			migrationDiscoveryClientErr = fmt.Errorf("failed to create discovery client: %w", err)
+			return
+		}
+		migrationDiscoveryClient = client
+	})
+	return migrationDiscoveryClient, migrationDiscoveryClientErr
+}
+
+// migrationCRResourceServed reports whether the API server serves the migration
+// CR kind at the version the watcher reads. The CSI API gate does not wait for
+// these versions: mobility-operator is installed after CSI and needs CSI's
+// CnsRegisterVolume CRD to start, so a watcher can run before they are served.
+func migrationCRResourceServed(ctx context.Context, kind string) (bool, error) {
+	gvr, err := migrationCRGVR(kind)
+	if err != nil {
+		return false, err
+	}
+	migrationServedMu.Lock()
+	at, cached := migrationNotServedAt[gvr]
+	migrationServedMu.Unlock()
+	if cached && time.Since(at) < migrationServedCacheTTL {
+		return false, nil
+	}
+	disc, err := migrationDiscoveryClientGetter()
+	if err != nil {
+		return false, err
+	}
+	served, err := apigate.Served(ctx, disc, gvr)
+	if err != nil {
+		return false, err
+	}
+	migrationServedMu.Lock()
+	if served {
+		delete(migrationNotServedAt, gvr)
+	} else {
+		migrationNotServedAt[gvr] = time.Now()
+	}
+	migrationServedMu.Unlock()
+	return served, nil
 }
 
 // pvcUpdatedForMigration is the update callback of the PVC listener dedicated
@@ -311,6 +393,9 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 
 		ticker := time.NewTicker(migrationPollInterval)
 		defer ticker.Stop()
+		// waitingForCRD is set while the migration CR's version is not served,
+		// so the wait is logged once rather than on every tick.
+		waitingForCRD := false
 
 		// On observation (creation already happened by the time we see the
 		// annotation), patch InProgress once before entering the poll loop. We
@@ -362,6 +447,23 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 				cr, err := getMigrationCR(watchCtx, pvcNamespace, crKind, crName)
 				if err != nil {
 					if apierrors.IsNotFound(err) {
+						// A version that is not served also returns 404. That
+						// happens while mobility-operator is not installed or
+						// not upgraded yet, and the CR can be read once it is.
+						served, servedErr := migrationCRServed(watchCtx, crKind)
+						if servedErr != nil {
+							log.Warnf("startMigrationWatcher: cannot tell whether %s is served for PVC %s: %v",
+								crKind, key, servedErr)
+							continue
+						}
+						if !served {
+							if !waitingForCRD {
+								log.Warnf("startMigrationWatcher: %s is not served yet; PVC %s waits for "+
+									"mobility-operator to serve it", crKind, key)
+								waitingForCRD = true
+							}
+							continue
+						}
 						log.Infof("startMigrationWatcher: migration CR %s/%s for PVC %s not found, exiting watcher. "+
 							"Mobility Operator will handle cleanup.", crKind, crName, key)
 						return
@@ -369,6 +471,10 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 					log.Warnf("startMigrationWatcher: error fetching migration CR %s/%s for PVC %s: %v",
 						crKind, crName, key, err)
 					continue
+				}
+				if waitingForCRD {
+					log.Infof("startMigrationWatcher: %s is served now; PVC %s resumes", crKind, key)
+					waitingForCRD = false
 				}
 
 				outcome := classifyMigrationCR(cr, pvcName, targetPolicyID)
