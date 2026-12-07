@@ -70,7 +70,7 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -91,7 +91,7 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 		if err != nil && clusterGroupResult.Code != 0 {
 			fssh.LogResult(clusterGroupResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterGroup, masterIp, err)
+				logsafe.Cmd(clusterGroup), masterIp, err)
 		}
 		if clusterGroupResult.Stdout != "" {
 			clusterGroupRes = strings.Split(clusterGroupResult.Stdout, "\n")
@@ -117,7 +117,7 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 				if err != nil && clusterResult.Code != 0 {
 					fssh.LogResult(clusterResult)
 					return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-						cluster, masterIp, err)
+						logsafe.Cmd(cluster), masterIp, err)
 				}
 				if clusterResult.Stdout != "" {
 					clusListTemp := strings.Split(clusterResult.Stdout, "\n")
@@ -151,7 +151,7 @@ func attachTagToPreferredDatastore(masterIp string, sshClientConfig *ssh.ClientC
 		if err != nil && attachTagCatRes.Code != 0 {
 			fssh.LogResult(attachTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				attachTagCat, masterIp, err)
+				logsafe.Cmd(attachTagCat), masterIp, err)
 		}
 		return nil
 	} else {
@@ -162,7 +162,7 @@ func attachTagToPreferredDatastore(masterIp string, sshClientConfig *ssh.ClientC
 		if err != nil && attachTagCatRes.Code != 0 {
 			fssh.LogResult(attachTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				attachTagCat, masterIp, err)
+				logsafe.Cmd(attachTagCat), masterIp, err)
 		}
 		return nil
 	}
@@ -185,7 +185,7 @@ func detachTagCreatedOnPreferredDatastore(masterIp string, sshClientConfig *ssh.
 	if err != nil && detachTagCatRes.Code != 0 {
 		fssh.LogResult(detachTagCatRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			detachTagCat, masterIp, err)
+			logsafe.Cmd(detachTagCat), masterIp, err)
 	}
 	return nil
 }
@@ -206,7 +206,7 @@ func getListOfSharedDatastoresBetweenVMs(masterIp string, sshClientConfig *ssh.C
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -226,7 +226,7 @@ func getListOfSharedDatastoresBetweenVMs(masterIp string, sshClientConfig *ssh.C
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			listOfSharedDatastores, masterIp, err)
+			logsafe.Cmd(listOfSharedDatastores), masterIp, err)
 	}
 	sharedDatastoreList := strings.Split(result.Stdout, "\n")
 	for i := 0; i < len(sharedDatastoreList)-1; i = i + 2 {
@@ -259,7 +259,7 @@ func getListOfDatastoresByClusterName(masterIp string, sshClientConfig *ssh.Clie
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			datastoreListByCluster, masterIp, err)
+			logsafe.Cmd(datastoreListByCluster), masterIp, err)
 	}
 	datastoreList := strings.Split(result.Stdout, "\n")
 	for i := 0; i < len(datastoreList)-1; i = i + 2 {
@@ -525,7 +525,7 @@ func deleteTagCreatedForPreferredDatastore(masterIp string, sshClientConfig *ssh
 		if err != nil && deleteTagCatRes.Code != 0 {
 			fssh.LogResult(deleteTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteTagCat, masterIp, err)
+				logsafe.Cmd(deleteTagCat), masterIp, err)
 		}
 	}
 	return nil
@@ -549,7 +549,7 @@ func createTagForPreferredDatastore(masterIp string, sshClientConfig *ssh.Client
 		if err != nil && createTagCatRes.Code != 0 {
 			fssh.LogResult(createTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				createTagCat, masterIp, err)
+				logsafe.Cmd(createTagCat), masterIp, err)
 		}
 	}
 	return nil
@@ -682,7 +682,7 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -705,7 +705,7 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				listWokerVms, masterIp, err)
+				logsafe.Cmd(listWokerVms), masterIp, err)
 		}
 		vMList := strings.Split(result.Stdout, "\n")
 		for i := 0; i < len(vMList)-1; i++ {
@@ -721,7 +721,7 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 		if err != nil && listvCLSVmsRes.Code != 0 {
 			fssh.LogResult(listvCLSVmsRes)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				listvCLSVms, masterIp, err)
+				logsafe.Cmd(listvCLSVms), masterIp, err)
 		}
 		vCLSVMList := strings.Split(listvCLSVmsRes.Stdout, "\n")
 		for i := 0; i < len(vCLSVMList)-1; i++ {
@@ -764,7 +764,7 @@ func migrateVmsFromDatastore(masterIp string, sshClientConfig *ssh.ClientConfig,
 		if err != nil && migrateVmRes.Code != 0 {
 			fssh.LogResult(migrateVmRes)
 			return false, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				migrateVm, masterIp, err)
+				logsafe.Cmd(migrateVm), masterIp, err)
 		}
 	}
 	return true, nil
@@ -789,7 +789,7 @@ func preferredDatastoreInMaintenanceMode(masterIp string, sshClientConfig *ssh.C
 		if err != nil && enableDrsMode.Code != 0 {
 			fssh.LogResult(enableDrsMode)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				enableDrsModeCmd, masterIp, err)
+				logsafe.Cmd(enableDrsModeCmd), masterIp, err)
 		}
 		if !multivc {
 			putDatastoreInMMmodeCmd = govcLoginCmd() +
@@ -803,7 +803,7 @@ func preferredDatastoreInMaintenanceMode(masterIp string, sshClientConfig *ssh.C
 		if err != nil && putDatastoreInMMmodeRes.Code != 0 {
 			fssh.LogResult(putDatastoreInMMmodeRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				putDatastoreInMMmodeCmd, masterIp, err)
+				logsafe.Cmd(putDatastoreInMMmodeCmd), masterIp, err)
 		}
 	}
 	return nil
@@ -828,7 +828,7 @@ func exitDatastoreFromMaintenanceMode(masterIp string, sshClientConfig *ssh.Clie
 	if err != nil && exitMmModeMMmodeRes.Code != 0 {
 		fssh.LogResult(exitMmModeMMmodeRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			exitMmMode, masterIp, err)
+			logsafe.Cmd(exitMmMode), masterIp, err)
 	}
 	return nil
 }

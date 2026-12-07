@@ -936,7 +936,7 @@ var _ = ginkgo.Describe("Prevent duplicate cluster ID", func() {
 		if err != nil || result.Code != 0 {
 			fssh.LogResult(result)
 			gomega.Expect(err).To(gomega.HaveOccurred(), fmt.Sprintf("couldn't execute command: %s on host: %v , error: %s",
-				cmd, masterIP, err))
+				logsafe.Cmd(cmd), masterIP, err))
 		}
 
 		// Wait for the CSI Pods to be up and Running

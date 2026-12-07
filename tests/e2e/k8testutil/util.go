@@ -2014,7 +2014,7 @@ func PerformPasswordRotationOnSupervisor(client clientset.Interface, ctx context
 	// stopping wcp service
 	sshCmd := fmt.Sprintf("vmon-cli --stop %s", constants.WcpServiceName)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), host)
-	result, err := fssh.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
 	time.Sleep(constants.SleepTimeOut)
 	if err != nil || result.Code != 0 {
 		return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -2028,7 +2028,7 @@ func PerformPasswordRotationOnSupervisor(client clientset.Interface, ctx context
 		"where instance_id='%s'\"", twelveHoursAgoTimestamp,
 		vsphereCfg.TestInput.Global.SupervisorID)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), host)
-	result, err = fssh.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
+	result, err = logsafe.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
 	}
@@ -2036,7 +2036,7 @@ func PerformPasswordRotationOnSupervisor(client clientset.Interface, ctx context
 	// Starting wcp service
 	sshCmd = fmt.Sprintf("vmon-cli --start %s", constants.WcpServiceName)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), host)
-	result, err = fssh.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
+	result, err = logsafe.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
 	time.Sleep(constants.SleepTimeOut)
 	if err != nil || result.Code != 0 {
 		return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -3802,7 +3802,7 @@ func BringSvcK8sAPIServerDown(ctx context.Context,
 	// API and may change at any time.
 	sshCmd := fmt.Sprintf("/usr/lib/vmware-wcp/decryptK8Pwd.py > %s", file)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), vc)
-	result, err := fssh.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -3810,7 +3810,7 @@ func BringSvcK8sAPIServerDown(ctx context.Context,
 
 	sshCmd = fmt.Sprintf("(awk 'FNR == 7 {print $2}' %s) > %s", file, token)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), vc)
-	result, err = fssh.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
+	result, err = logsafe.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -3820,7 +3820,7 @@ func BringSvcK8sAPIServerDown(ctx context.Context,
 		"sshpass -f %s ssh root@$(awk 'FNR == 6 {print $2}' master.txt) -o 'StrictHostKeyChecking no' 'mv %s/%s /root'",
 		token, constants.KubeAPIPath, constants.KubeAPIfile)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), vc)
-	result, err = fssh.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
+	result, err = logsafe.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
 	time.Sleep(constants.KubeAPIRecoveryTime)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
@@ -3843,7 +3843,7 @@ func BringSvcK8sAPIServerUp(ctx context.Context,
 	sshCmd := fmt.Sprintf("sshpass -f token.txt ssh root@$(awk 'FNR == 6 {print $2}' master.txt) "+
 		"-o 'StrictHostKeyChecking no' 'mv /root/%s %s'", constants.KubeAPIfile, constants.KubeAPIPath)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), vc)
-	result, err := fssh.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, vc, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -4121,10 +4121,11 @@ func SshExec(sshClientConfig *ssh.ClientConfig,
 	result.Stderr = bytesStderr.String()
 	result.Code = code
 	if bytesStderr.String() != "" {
-		err = fmt.Errorf("failed running `%s` on %s@%s: '%v'", logsafe.Cmd(cmd), sshClientConfig.User, host, bytesStderr.String())
+		err = fmt.Errorf("failed running `%s` on %s@%s: '%v'",
+			logsafe.Cmd(cmd), sshClientConfig.User, host, logsafe.Cmd(bytesStderr.String()))
 	}
 	framework.Logf("host: %v, command: %v, return code: %v, stdout: %v, stderr: %v",
-		host, cmd, code, bytesStdout.String(), bytesStderr.String())
+		host, logsafe.Cmd(cmd), code, logsafe.Cmd(bytesStdout.String()), logsafe.Cmd(bytesStderr.String()))
 	return result, err
 }
 
@@ -4531,7 +4532,7 @@ func ToggleCSIMigrationFeatureGatesOnkublet(ctx context.Context,
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
-			fmt.Sprintf("command failed/couldn't execute command: %s on host: %v", sshCmd, nodeIP))
+			fmt.Sprintf("command failed/couldn't execute command: %s on host: %v", logsafe.Cmd(sshCmd), nodeIP))
 	}
 	restartKubeletCmd := "systemctl daemon-reload && systemctl restart kubelet"
 	framework.Logf("Invoking command '%v' on host %v", restartKubeletCmd, nodeIP)
@@ -5699,7 +5700,7 @@ func GetK8sMasterNodeIPWhereContainerLeaderIsRunning(ctx context.Context,
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return "", "", fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, k8sMasterIP, err)
+			logsafe.Cmd(cmd), k8sMasterIP, err)
 	}
 	csiControllerPodName = result.Stdout
 
@@ -5712,7 +5713,7 @@ func GetK8sMasterNodeIPWhereContainerLeaderIsRunning(ctx context.Context,
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return "", "", fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, k8sMasterIP, err)
+			logsafe.Cmd(cmd), k8sMasterIP, err)
 	}
 
 	if csiControllerPodName == "" {
@@ -6215,7 +6216,7 @@ func AssignPolicyToWcpNamespace(client clientset.Interface, vs *config.E2eTestCo
 		`'{"storage_specs": [ %s ]}'`, httpCodeStr, vcIp, namespace, sessionId, curlStr)
 
 	framework.Logf("Running command: %s", curlCmd)
-	result, err := fssh.SSH(ctx, curlCmd, vcAddress, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, curlCmd, vcAddress, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
 			"couldn't execute command: %v due to err %v", curlCmd, err)
@@ -6241,7 +6242,7 @@ func CreateVcSession4RestApis(ctx context.Context, vs *config.E2eTestConfig) str
 	curlCmd := fmt.Sprintf("curl -k -X POST https://%s/rest/com/vmware/cis/session"+
 		" -u 'Administrator@vsphere.local:%s'", vcIp, nimbusGeneratedVcPwd)
 	framework.Logf("Running command: %s", curlCmd)
-	result, err := fssh.SSH(ctx, curlCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, curlCmd, addr, framework.TestContext.Provider)
 	fssh.LogResult(result)
 	if err != nil || result.Code != 0 {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
@@ -6345,7 +6346,7 @@ func GetCSIPodWhereListVolumeResponseIsPresent(ctx context.Context, vs *config.E
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return "", "", fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, k8sMasterIP, err)
+			logsafe.Cmd(cmd), k8sMasterIP, err)
 	}
 
 	return csiControllerPodName, k8sMasterIP, nil
@@ -6524,7 +6525,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -r "+
@@ -6536,7 +6537,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -r"+
@@ -6548,7 +6549,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -r"+
@@ -6560,7 +6561,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -r -i "+
@@ -6573,7 +6574,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -r -i "+
@@ -6586,7 +6587,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = "kubectl apply -f pvc.yaml"
@@ -6597,7 +6598,7 @@ func ApplyVsanDirectPvcYaml(sshClientConfig *ssh.ClientConfig, vs *config.E2eTes
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 	return nil
 }
@@ -6616,7 +6617,7 @@ func ApplyVsanDirectPodYaml(sshClientConfig *ssh.ClientConfig,
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -i -e "+
@@ -6628,7 +6629,7 @@ func ApplyVsanDirectPodYaml(sshClientConfig *ssh.ClientConfig,
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = fmt.Sprintf("sed -i -e "+
@@ -6640,7 +6641,7 @@ func ApplyVsanDirectPodYaml(sshClientConfig *ssh.ClientConfig,
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 
 	cmd = "kubectl apply -f pod.yaml"
@@ -6651,7 +6652,7 @@ func ApplyVsanDirectPodYaml(sshClientConfig *ssh.ClientConfig,
 	if err != nil || cmdResult.Code != 0 {
 		fssh.LogResult(cmdResult)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 	return nil
 

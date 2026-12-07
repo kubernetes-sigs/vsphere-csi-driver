@@ -344,7 +344,7 @@ func deleteStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	if err != nil && removeStoragePolicytRes.Code != 0 {
 		fssh.LogResult(removeStoragePolicytRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			removeStoragePolicy, masterIp, err)
+			logsafe.Cmd(removeStoragePolicy), masterIp, err)
 	}
 	return nil
 }
@@ -360,7 +360,7 @@ func createStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	if err != nil && attachTagCatRes.Code != 0 {
 		fssh.LogResult(attachTagCatRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			attachTagCat, masterIp, err)
+			logsafe.Cmd(attachTagCat), masterIp, err)
 	}
 	createStoragePolicy := govcLoginCmdForMultiVC(clientIndex) +
 		"govc storage.policy.create -category=shared-cat-todelete1 -tag=shared-tag-todelete1 " + storagePolicyName
@@ -369,7 +369,7 @@ func createStorageProfile(masterIp string, sshClientConfig *ssh.ClientConfig,
 	if err != nil && createStoragePolicytRes.Code != 0 {
 		fssh.LogResult(createStoragePolicytRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			createStoragePolicy, masterIp, err)
+			logsafe.Cmd(createStoragePolicy), masterIp, err)
 	}
 	return nil
 }
@@ -666,7 +666,7 @@ func getDatastoresListFromMultiVCs(masterIp string, sshClientConfig *ssh.ClientC
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return nil, nil, nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				datastoreListByVC, masterIp, err)
+				logsafe.Cmd(datastoreListByVC), masterIp, err)
 		}
 
 		datastoreList := strings.Split(result.Stdout, "\n")

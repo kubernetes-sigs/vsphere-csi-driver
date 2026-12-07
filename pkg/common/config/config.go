@@ -902,7 +902,13 @@ func (vc VirtualCenterConfig) String() string {
 		value := val.Field(i)
 
 		if field.Tag.Get("sensitive") == "true" {
-			fields = append(fields, fmt.Sprintf("%s:%s", field.Name, redactedValue))
+			// An empty credential is shown as empty, so a log can still tell an unset credential
+			// (for example with a VSphereServiceAccount) from a present one. Only a value is masked.
+			masked := ""
+			if value.Len() > 0 {
+				masked = redactedValue
+			}
+			fields = append(fields, fmt.Sprintf("%s:%s", field.Name, masked))
 		} else {
 			fields = append(fields, fmt.Sprintf("%s:%v", field.Name, value.Interface()))
 		}
@@ -931,37 +937,22 @@ func (c Config) String() string {
 // gcfg reports a value that does not fit its field's type (a bool, an int, a duration, ...) by
 // quoting the value, for example: failed to parse bool `abc` at section "Global", variable
 // "insecure-flag". The config file also holds the vCenter password, so a value misplaced into a
-// typed field would be written to the log in clear text. Syntax errors carry only a "line:column:"
-// position and fixed text, so those are returned unchanged.
+// typed field would be written to the log in clear text. Only the " at section ..." location is
+// kept. Every other error is returned unchanged and so keeps its real cause: syntax errors carry a
+// "line:column:" position and fixed text, "can't store data at section ..." names an unknown key,
+// and I/O errors from reading the file carry the path. None of those quote a value.
 func redactConfigParseError(err error) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	if isPositionedSyntaxError(msg) {
+	if !strings.Contains(msg, "failed to parse") {
 		return err
 	}
-	// The location gcfg appends after the value names only the section, subsection and variable.
 	if i := strings.LastIndex(msg, " at section "); i >= 0 {
 		return fmt.Errorf("invalid value in config file%s", msg[i:])
 	}
 	return fmt.Errorf("failed to parse config file")
-}
-
-// isPositionedSyntaxError reports whether msg starts with a "line:column: " prefix.
-func isPositionedSyntaxError(msg string) bool {
-	i := 0
-	for part := 0; part < 2; part++ {
-		start := i
-		for i < len(msg) && msg[i] >= '0' && msg[i] <= '9' {
-			i++
-		}
-		if i == start || i >= len(msg) || msg[i] != ':' {
-			return false
-		}
-		i++
-	}
-	return i < len(msg) && msg[i] == ' '
 }
 
 // GetCSINamespace returns the namespace in which CSI driver is installed

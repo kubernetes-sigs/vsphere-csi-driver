@@ -158,6 +158,7 @@ func readConfig(config io.Reader) (e2eTestConfig, error) {
 		return e2eTestConfig{}, err
 	}
 	var cfg e2eTestConfig
-	err := gcfg.ReadInto(&cfg, config)
+	// gcfg quotes a value it cannot parse, and this file holds the vCenter password.
+	err := logsafe.ParseError(gcfg.ReadInto(&cfg, config))
 	return cfg, err
 }

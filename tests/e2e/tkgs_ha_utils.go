@@ -675,7 +675,7 @@ func execStopContainerOnGc(sshClientConfig *ssh.ClientConfig, svcMasterIP string
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			cmd, svcMasterIP, err)
+			logsafe.Cmd(cmd), svcMasterIP, err)
 	}
 	return nil
 }
@@ -719,7 +719,7 @@ func getClusterNameFromZone(ctx context.Context, availabilityZone string) string
 	addr := ip + ":" + portNum
 
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(cmd), addr)
-	result, err := fssh.SSH(ctx, cmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, cmd, addr, framework.TestContext.Provider)
 	framework.Logf("result: %v", result)
 	clusterId := strings.Split(result.Stdout, "- ")[1]
 	clusterID := strings.TrimSpace(clusterId)
@@ -763,7 +763,7 @@ func waitForPodsToBeInTerminatingPhase(sshClientConfig *ssh.ClientConfig, svcMas
 			if err != nil || cmdResult.Code != 0 {
 				fssh.LogResult(cmdResult)
 				return false, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-					cmd, svcMasterIP, err)
+					logsafe.Cmd(cmd), svcMasterIP, err)
 			}
 
 			framework.Logf("result %v", cmdResult)

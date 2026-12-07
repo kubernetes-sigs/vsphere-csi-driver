@@ -1900,7 +1900,7 @@ func createDir(ctx context.Context, path string, host string) error {
 	sshCmd := fmt.Sprintf("mkdir -p %s", path)
 	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
 
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)
@@ -1932,7 +1932,7 @@ func createVmdk(ctx context.Context, host string, size string, objType string, d
 	vmdkPath := fmt.Sprintf("%s/test-%v-%v.vmdk", dir, time.Now().UnixNano(), rand.Intn(1000))
 	sshCmd := fmt.Sprintf("vmkfstools -c %s -d %s -W %s %s", size, diskFormat, objType, vmdkPath)
 	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return vmdkPath, fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)
@@ -1948,7 +1948,7 @@ func deleteVmdk(ctx context.Context, host string, vmdkPath string) error {
 	addr := ip + ":" + portNum
 	sshCmd := fmt.Sprintf("rm -f %s", vmdkPath)
 	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)

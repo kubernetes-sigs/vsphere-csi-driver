@@ -47,7 +47,7 @@ func GetSvcCountAndComputeClusterPath(e2eTestConfig *config.E2eTestConfig) (int,
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
 		return 0, []string{}, fmt.Errorf("couldn't execute command: %s, error: %s",
-			computeClusterPath, err)
+			logsafe.Cmd(computeClusterPath), err)
 	}
 	listPath := strings.Split(strings.TrimSpace(string(result)), "\n")
 	sort.Strings(listPath)
@@ -64,7 +64,7 @@ func MountNfsDatastoreOnClusterOrHost(e2eTestConfig *config.E2eTestConfig, datas
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
 		return fmt.Errorf("couldn't execute command: %s, error: %s",
-			mountDsOnCluster, err)
+			logsafe.Cmd(mountDsOnCluster), err)
 	}
 	return nil
 }
@@ -79,7 +79,7 @@ func UnMountNfsDatastoreFromClusterOrHost(e2eTestConfig *config.E2eTestConfig, d
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
 		return fmt.Errorf("couldn't execute command: %s, error: %s",
-			UnMountDsOnCluster, err)
+			logsafe.Cmd(UnMountDsOnCluster), err)
 	}
 	return nil
 }
@@ -102,7 +102,8 @@ func VerifyPermissionForWcpStorageUser(ctx context.Context, e2eTestConfig *confi
 		return false, errors.New("enter a valid entity")
 	}
 
-	framework.Logf("Check permission of service account user on %s - command : %s", entity, permissionCheckSvcUser)
+	framework.Logf("Check permission of service account user on %s - command : %s",
+		entity, logsafe.Cmd(permissionCheckSvcUser))
 	var permission string
 	waitErr := wait.PollUntilContextTimeout(ctx, constants.HealthStatusPollInterval, constants.PollTimeoutSixMin, true,
 		func(ctx context.Context) (bool, error) {
@@ -177,7 +178,7 @@ func RemoveEsxiHostFromCluster(e2eTestConfig *config.E2eTestConfig, datacenter s
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
 		return false, fmt.Errorf("couldn't execute command: %s, error: %s",
-			removeHostFromCluster, err)
+			logsafe.Cmd(removeHostFromCluster), err)
 	}
 	return true, nil
 }
@@ -190,7 +191,7 @@ func MoveHostToCluster(e2eTestConfig *config.E2eTestConfig, clusterPath string, 
 	if err != nil {
 		framework.Logf("Error: %v\n", err)
 		return fmt.Errorf("couldn't execute command: %s, error: %s",
-			moveHostToCluster, err)
+			logsafe.Cmd(moveHostToCluster), err)
 	}
 	return nil
 }
@@ -203,7 +204,7 @@ func GetVcSessionIDsforSupervisor(e2eTestConfig *config.E2eTestConfig, superviso
 	result, err := exec.Command("/bin/sh", "-c", getSessionId).Output()
 	if err != nil {
 		return []string{}, fmt.Errorf("couldn't execute command: %s, error: %s",
-			getSessionId, err)
+			logsafe.Cmd(getSessionId), err)
 	}
 	sessionIds := strings.Split(strings.TrimSpace(string(result)), "\n")
 	return sessionIds, nil
@@ -214,12 +215,12 @@ func KillVcSessionIDs(e2eTestConfig *config.E2eTestConfig, sessionIds []string) 
 	var govcLogin string = vcutil.GovcLoginCmd(e2eTestConfig)
 	for _, sessionId := range sessionIds {
 		removeSessionIdCmd := govcLogin + "govc session.rm " + sessionId
-		framework.Logf("Remove vc session id from cluster - command : %s", removeSessionIdCmd)
+		framework.Logf("Remove vc session id from cluster - command : %s", logsafe.Cmd(removeSessionIdCmd))
 		_, err := exec.Command("/bin/sh", "-c", removeSessionIdCmd).Output()
 		if err != nil {
 			framework.Logf("Error: %v\n", err)
 			return fmt.Errorf("couldn't execute command: %s, error: %s",
-				removeSessionIdCmd, err)
+				logsafe.Cmd(removeSessionIdCmd), err)
 		}
 	}
 	return nil
@@ -254,7 +255,7 @@ func GetDatastoreNamesFromDCs(sshClientConfig *ssh.ClientConfig, e2eTestConfig *
 		if err != nil {
 			framework.Logf("dsResult %s", string(dsResult))
 			return nil, fmt.Errorf("couldn't execute command: %s , error: %s",
-				ds, err)
+				logsafe.Cmd(ds), err)
 		}
 		if string(dsResult) != "" {
 			dsListTemp := strings.Split(string(dsResult), "\n")

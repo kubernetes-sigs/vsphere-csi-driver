@@ -14,48 +14,43 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package logsafe masks credentials before test code writes them to logs.
+// Package logsafe masks credentials before the e2e suite writes them to logs.
 //
 // The e2e suite runs shell commands on remote hosts, and many of those commands carry a vCenter
 // password inline (for example export GOVC_URL='https://user:password@host:443'). Test output is
 // captured by CI and retained, so any command, or any error that quotes a command, must go through
-// Cmd before it is logged.
+// Cmd or Error before it is logged, and commands must be run through SSH.
+//
+// The masking itself lives in pkg/common/utils/logsafe so that its unit tests run with make unit.
+// This package adds SSH, which needs the e2e framework.
 package logsafe
 
-import "regexp"
+import (
+	"context"
 
-// Mask is the fixed placeholder written in place of a secret. It does not depend on the length of
-// the secret it replaces.
-const Mask = "****"
+	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 
-type rule struct {
-	re   *regexp.Regexp
-	repl string
-}
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/logsafe"
+)
 
-var rules = []rule{
-	// user:password@host in a URL. Both the user (administrator@vsphere.local) and the password may
-	// contain '@', so the userinfo is taken to end at the last '@' of the token; a host never
-	// contains one. Only the password is replaced, so the user and host stay available for debugging.
-	{regexp.MustCompile(`((?:https?|ftp|ssh)://[^:'"\s]*:)[^'"\s]*@([^@'"\s]*)`), "${1}" + Mask + "@${2}"},
-	// Environment-style assignments: GOVC_PASSWORD=..., VSPHERE_PASSWORD='...', TOKEN="..."
-	{regexp.MustCompile(`(?i)(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY)[A-Z0-9_]*=)('[^']*'|"[^"]*"|\S+)`),
-		"${1}" + Mask},
-	// INI-style config lines such as password = "..." or cloudadminpassword = "..." (including
-	// vmc-devopspassword), as written into the generated vSphere config secret.
-	{regexp.MustCompile(`(?i)(\b[a-z0-9_-]*(?:password|passwd)\s*=\s*)("[^"]*"|'[^']*'|[^\s"']+)`), "${1}" + Mask},
-	// dcli-style option: +password X
-	{regexp.MustCompile(`(?i)(\+password\s+)('[^']*'|"[^"]*"|\S+)`), "${1}" + Mask},
-	// Command-line flags: sshpass -p X, --password X, --password=X
-	{regexp.MustCompile(`(?i)(\bsshpass\s+-p\s+)('[^']*'|"[^"]*"|\S+)`), "${1}" + Mask},
-	{regexp.MustCompile(`(?i)(--(?:password|passwd|token)(?:=|\s+))('[^']*'|"[^"]*"|\S+)`), "${1}" + Mask},
-}
+// Mask is the fixed placeholder written in place of a secret.
+const Mask = logsafe.Mask
 
-// Cmd returns cmd with credentials replaced by Mask. Text that holds no credential is returned
-// unchanged.
-func Cmd(cmd string) string {
-	for _, r := range rules {
-		cmd = r.re.ReplaceAllString(cmd, r.repl)
-	}
-	return cmd
+// Cmd returns cmd with credentials replaced by Mask.
+func Cmd(cmd string) string { return logsafe.Cmd(cmd) }
+
+// Error returns err with credentials masked in its message, keeping the original as its cause.
+func Error(err error) error { return logsafe.Error(err) }
+
+// ParseError returns a gcfg error with any quoted configuration value removed.
+func ParseError(err error) error { return logsafe.ParseError(err) }
+
+// SSH runs cmd on host through the e2e framework, like fssh.SSH, and returns a result and an error
+// that are safe to log. fssh.SSH records the raw command in Result.Cmd, which fssh.LogResult and a
+// %v of the result print, and quotes it in the errors it returns ("failed running `<cmd>` on ..."),
+// so a command that carries a password would otherwise reach the test output through either.
+func SSH(ctx context.Context, cmd, host, provider string) (fssh.Result, error) {
+	result, err := fssh.SSH(ctx, cmd, host, provider)
+	result.Cmd = Cmd(result.Cmd)
+	return result, Error(err)
 }

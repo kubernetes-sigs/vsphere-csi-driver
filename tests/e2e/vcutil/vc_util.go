@@ -1064,7 +1064,7 @@ func InvokeVCenterReboot(ctx context.Context, vs *config.E2eTestConfig, host str
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	addr := ip + ":" + portNum
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -1255,7 +1255,7 @@ func GetVCversion(ctx context.Context, vs *config.E2eTestConfig, vcAddress strin
 
 		sshCmd := "vpxd -v"
 		framework.Logf("Checking if fss is enabled on vCenter host %v", addr)
-		result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+		result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 		fssh.LogResult(result)
 		if err == nil && result.Code == 0 {
 			vs.TestInput.TestBedInfo.VcVersion = strings.TrimSpace(result.Stdout)
@@ -1636,10 +1636,11 @@ func sshExec(vs *config.E2eTestConfig,
 	result.Stderr = bytesStderr.String()
 	result.Code = code
 	if bytesStderr.String() != "" {
-		err = fmt.Errorf("failed running `%s` on %s@%s: '%v'", logsafe.Cmd(cmd), sshClientConfig.User, host, bytesStderr.String())
+		err = fmt.Errorf("failed running `%s` on %s@%s: '%v'",
+			logsafe.Cmd(cmd), sshClientConfig.User, host, logsafe.Cmd(bytesStderr.String()))
 	}
 	framework.Logf("host: %v, command: %v, return code: %v, stdout: %v, stderr: %v",
-		host, cmd, code, bytesStdout.String(), bytesStderr.String())
+		host, logsafe.Cmd(cmd), code, logsafe.Cmd(bytesStdout.String()), logsafe.Cmd(bytesStderr.String()))
 	return result, err
 }
 
@@ -2254,7 +2255,7 @@ func InvokeVCenterChangePassword(ctx context.Context,
 	sshCmd :=
 		fmt.Sprintf("/usr/bin/cat input_copy.txt | /usr/lib/vmware-vmafd/bin/dir-cli password reset --account %s", user)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host: %v, err: %v", logsafe.Cmd(sshCmd), addr, err)
@@ -2312,7 +2313,7 @@ func InvokeVCenterServiceControl(testConfig *config.TestBedConfig,
 
 	sshCmd := fmt.Sprintf("service-control --%s %s", command, service)
 	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on vCenter host %v: %v", logsafe.Cmd(sshCmd), addr, err)
@@ -2344,7 +2345,7 @@ func CheckVcServicesHealthPostReboot(ctx context.Context,
 			var noAdditionalServiceStopped = false
 			sshCmd := fmt.Sprintf("service-control --%s", constants.StatusOperation)
 			framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-			result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+			result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 			if err != nil || result.Code != 0 {
 				fssh.LogResult(result)
 				return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -2381,7 +2382,7 @@ func CheckVcServicesHealthPostReboot(ctx context.Context,
 				framework.Logf("Checking status for additional service %s in StartPending state", service)
 				sshCmd := fmt.Sprintf("service-control --%s %s", constants.StatusOperation, service)
 				framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-				result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+				result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 				if err != nil || result.Code != 0 {
 					fssh.LogResult(result)
 					return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)
@@ -2422,7 +2423,7 @@ func WaitVCenterServiceToBeInState(ctx context.Context,
 		func(ctx context.Context) (bool, error) {
 			sshCmd := fmt.Sprintf("service-control --%s %s", "status", serviceName)
 			framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-			result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+			result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 
 			if err != nil || result.Code != 0 {
 				fssh.LogResult(result)
@@ -2465,7 +2466,7 @@ func CheckVcenterServicesRunning(
 			allServicesRunning := true
 			sshCmd := fmt.Sprintf("service-control --%s", constants.StatusOperation)
 			framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(sshCmd), addr)
-			result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+			result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 			if err != nil || result.Code != 0 {
 				fssh.LogResult(result)
 				return false, fmt.Errorf("couldn't execute command: %s on vCenter host: %v", logsafe.Cmd(sshCmd), err)

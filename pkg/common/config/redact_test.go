@@ -1,8 +1,26 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"testing"
 )
@@ -77,12 +95,40 @@ func TestRedactConfigParseError(t *testing.T) {
 	if got := redactConfigParseError(syntax); got != syntax {
 		t.Errorf("positioned syntax errors should pass through, got %v", got)
 	}
-	tricky := fmt.Errorf("failed to parse \"x at section y\" as bool: boom at section \"Global\", variable \"insecure-flag\"")
+	tricky := fmt.Errorf("failed to parse \"x at section y\" as bool: boom at section \"Global\", " +
+		"variable \"insecure-flag\"")
 	got := redactConfigParseError(tricky).Error()
 	if strings.Contains(got, "boom") || strings.Contains(got, "x at section y") {
 		t.Errorf("value text survived redaction: %s", got)
 	}
-	if got := redactConfigParseError(fmt.Errorf("something unexpected")).Error(); strings.Contains(got, "unexpected") {
-		t.Errorf("unknown error shapes must be replaced by a generic message, got %s", got)
+	if !strings.Contains(got, "insecure-flag") {
+		t.Errorf("the offending variable should remain, got %s", got)
+	}
+	noLocation := fmt.Errorf("failed to parse int `Pa55w0rd!`")
+	if got := redactConfigParseError(noLocation).Error(); strings.Contains(got, "Pa55w0rd") {
+		t.Errorf("value survived redaction: %s", got)
+	}
+}
+
+// Errors that do not quote a value keep their real cause, so a misconfigured secret mount or a
+// typo in a key name is still diagnosable from the log.
+func TestRedactConfigParseErrorKeepsRealCauseOfOtherErrors(t *testing.T) {
+	pathErr := &fs.PathError{Op: "read", Path: "/etc/cloud/csi-vsphere.conf", Err: errors.New("is a directory")}
+	unknownKey := fmt.Errorf("can't store data at section \"Global\", variable \"passwrd\"")
+	other := fmt.Errorf("unexpected EOF")
+	for _, err := range []error{pathErr, unknownKey, other} {
+		if got := redactConfigParseError(err); got != err {
+			t.Errorf("error without a quoted value should pass through unchanged, got %v for %v", got, err)
+		}
+	}
+}
+
+func TestVirtualCenterConfigStringShowsUnsetCredentialsAsEmpty(t *testing.T) {
+	out := VirtualCenterConfig{}.String()
+	if !strings.Contains(out, "User: ") || !strings.Contains(out, "Password: ") {
+		t.Errorf("unset credentials should be shown empty, not masked, got %s", out)
+	}
+	if strings.Contains(out, redactedValue) {
+		t.Errorf("nothing to mask in an empty config, got %s", out)
 	}
 }

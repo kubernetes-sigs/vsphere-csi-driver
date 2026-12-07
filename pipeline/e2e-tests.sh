@@ -16,9 +16,13 @@
 
 set +x
 
-# These scripts write credentials (testbed passwords, kubeconfig) to files that
-# the CI system passes between stages. Create them readable by the owner only.
-umask 077
+# These scripts write credentials (testbed passwords, kubeconfig) to files that the CI system passes
+# between stages. secure_file makes a file owner-only before anything is written to it. The umask
+# applies only to creating it, and chmod covers a file an earlier job left behind with a looser
+# mode, which writing to it would not change. Existing content is kept.
+secure_file() {
+	( umask 077 && touch "$1" ) && chmod 600 "$1"
+}
 
 vcIp=$(grep vcIp ./env.json | cut -d = -f2)
 vimUsername=$(grep vimUsername ./env.json | cut -d = -f2)
@@ -26,10 +30,12 @@ vimPassword=$(grep vimPassword ./env.json | cut -d = -f2)
 vcRootPassword=$(grep vcRootPassword ./env.json | cut -d = -f2)
 
 kubeconfigContent=$(cat ./sv_kubeconfig_content.yaml)
+secure_file sv_kubeconfig_content.yaml
 echo "$kubeconfigContent" > sv_kubeconfig_content.yaml
 kubeconfigPath="$(pwd)/sv_kubeconfig_content.yaml"
 
 echo "$vcIp"
+secure_file vc_pwd
 echo "$vcRootPassword" > vc_pwd
 
 export GOVC_INSECURE=1
@@ -48,6 +54,7 @@ echo "$DATACENTER"
 echo "$COMPUTE_CLUSTER_NAME"
 echo "$E2E_TEST_CONF_FILE"
 
+secure_file "$E2E_TEST_CONF_FILE"
 tee "$E2E_TEST_CONF_FILE" >/dev/null <<EOF
 [Global]
 insecure-flag = "true"
