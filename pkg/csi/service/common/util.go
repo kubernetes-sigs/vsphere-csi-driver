@@ -722,10 +722,6 @@ func IsValidChangeId(changeID string) bool {
 	return changeIDPattern.MatchString(changeID)
 }
 
-// GetStoragePolicyIDFromParams returns the storage policy ID from StorageClass or
-// VolumeAttributesClass parameters. vSphere CSI treats parameter keys as case
-// insensitive, so "storagePolicyID" and "storagepolicyid" name the same parameter.
-// An exact-case key wins if several spellings are present.
 // CanonicalVolumeID returns the canonical spelling of a CNS volume ID. CNS
 // treats volume IDs (UUID text, optionally prefixed with "file:") as case
 // insensitive and always returns them in lower case, so an ID taken from a PV
@@ -735,6 +731,17 @@ func CanonicalVolumeID(id string) string {
 	return strings.ToLower(id)
 }
 
+// SameVolumeID returns true if a and b name the same CNS volume, i.e. they are
+// equal ignoring case (see CanonicalVolumeID). Use it for every comparison of
+// two volume IDs, as a stored ID may have been written in either spelling.
+func SameVolumeID(a, b string) bool {
+	return strings.EqualFold(a, b)
+}
+
+// GetStoragePolicyIDFromParams returns the storage policy ID from StorageClass or
+// VolumeAttributesClass parameters. vSphere CSI treats parameter keys as case
+// insensitive, so "storagePolicyID" and "storagepolicyid" name the same parameter.
+// An exact-case key wins if several spellings are present.
 func GetStoragePolicyIDFromParams(params map[string]string) string {
 	if v, ok := params[AttributeStoragePolicyID]; ok {
 		return v

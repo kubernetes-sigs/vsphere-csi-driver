@@ -515,15 +515,17 @@ func (r *Reconciler) skipAttachesBlockedByFailedDetaches(ctx context.Context,
 		return
 	}
 
+	// failedDetaches is keyed by the VM's IDs; volumesToAttach has the IDs as the PV handles spell
+	// them. Both are compared in canonical form.
 	failedIDs := make(map[string]bool, len(failedDetaches))
 	for volumeID := range failedDetaches {
-		failedIDs[volumeID] = true
+		failedIDs[common.CanonicalVolumeID(volumeID)] = true
 	}
 	for _, pvc := range slices.Sorted(maps.Keys(volumesToAttach)) {
 		volumeID := volumesToAttach[pvc]
 		blocking := ""
-		if failedIDs[volumeID] {
-			blocking = volumeID
+		if canonicalID := common.CanonicalVolumeID(volumeID); failedIDs[canonicalID] {
+			blocking = canonicalID
 		} else if target, ok := specBackingOfPVC(instance, pvc); ok {
 			blocking = failedDiskInSlot(target, failedIDs, attachedFCDs)
 		}
@@ -769,7 +771,7 @@ func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 
 	found := false
 	for _, entry := range instance.Status.VolumeStatus {
-		if entry.PersistentVolumeClaim.CnsVolumeID != volumeID {
+		if !common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID) {
 			continue
 		}
 		found = true
@@ -919,7 +921,8 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	var wg sync.WaitGroup
 
 	for _, result := range batchAttachResult {
-		pvcName, ok := volumeIdsInAttachList[result.VolumeID]
+		// volumeIdsInAttachList is keyed canonically; CNS may return the ID in the spelling it was sent.
+		pvcName, ok := volumeIdsInAttachList[common.CanonicalVolumeID(result.VolumeID)]
 		if !ok {
 			log.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 			return fmt.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)

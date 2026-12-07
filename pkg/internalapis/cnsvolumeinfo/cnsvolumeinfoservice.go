@@ -524,6 +524,9 @@ func snapshotDetailsPatch(ctx context.Context, volumeID, resourceVersion string,
 // It replaces the "file:" prefix with "file-" because Kubernetes object names
 // only allow alphanumeric characters and "-".
 func GetCnsVolumeInfoCrName(volumeID string) string {
+	// Kubernetes object names are lowercase, so the name of the CR of a volume is its lowercase ID.
+	// Looking it up with a capital-letter spelling of the ID must find the same CR.
+	volumeID = common.CanonicalVolumeID(volumeID)
 	if strings.HasPrefix(volumeID, FileVolumePrefix) {
 		return strings.Replace(volumeID, ":", "-", 1)
 	}

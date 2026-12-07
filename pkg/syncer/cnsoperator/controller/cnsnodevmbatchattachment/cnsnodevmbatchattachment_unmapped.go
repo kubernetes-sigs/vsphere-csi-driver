@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
@@ -151,7 +152,7 @@ func classifyStaleVolumeWithoutPV(ctx context.Context, k8sClient kubernetes.Inte
 		return staleVolumeWait, fmt.Errorf("%w: failed to get PV %s of PVC %s: %w", waitErr,
 			pvcObj.Spec.VolumeName, pvc, err)
 	}
-	if otherPV.Spec.CSI != nil && otherPV.Spec.CSI.VolumeHandle == volumeID {
+	if otherPV.Spec.CSI != nil && common.SameVolumeID(otherPV.Spec.CSI.VolumeHandle, volumeID) {
 		// The list missed the PV, but it exists and is bound to the entry's PVC: still in use.
 		return staleVolumeWait, waitErr
 	}
@@ -173,7 +174,8 @@ func classifyStaleVolumeWithoutPV(ctx context.Context, k8sClient kubernetes.Inte
 // most once per reconcile. The list is served from the API server's watch cache, not from etcd.
 type pvLookup struct {
 	k8sClient kubernetes.Interface
-	// byVolumeID: volume handle -> all PVs of that volume, filled by the first list.
+	// byVolumeID: canonical volume ID -> all PVs of that volume, filled by the first list. Handles
+	// that differ only in case are one volume.
 	byVolumeID map[string][]*v1.PersistentVolume
 	// listErr is the error of the first list, returned to every later lookup.
 	listErr error
@@ -200,7 +202,8 @@ func (l *pvLookup) get(ctx context.Context, volumeID string) ([]*v1.PersistentVo
 			l.byVolumeID = make(map[string][]*v1.PersistentVolume, len(pvList.Items))
 			for i := range pvList.Items {
 				if csi := pvList.Items[i].Spec.CSI; csi != nil {
-					l.byVolumeID[csi.VolumeHandle] = append(l.byVolumeID[csi.VolumeHandle], &pvList.Items[i])
+					key := common.CanonicalVolumeID(csi.VolumeHandle)
+					l.byVolumeID[key] = append(l.byVolumeID[key], &pvList.Items[i])
 				}
 			}
 		}
@@ -208,7 +211,7 @@ func (l *pvLookup) get(ctx context.Context, volumeID string) ([]*v1.PersistentVo
 	if l.listErr != nil {
 		return nil, l.listErr
 	}
-	return l.byVolumeID[volumeID], nil
+	return l.byVolumeID[common.CanonicalVolumeID(volumeID)], nil
 }
 
 // pvNames returns the names of pvs, for log and error messages.
@@ -265,14 +268,14 @@ func isUnmappedVolumeOfInstance(ctx context.Context, pvs *pvLookup,
 	}
 
 	for _, entry := range instance.Status.VolumeStatus {
-		if entry.PersistentVolumeClaim.CnsVolumeID == volumeID {
+		if common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID) {
 			return true, nil
 		}
 	}
 	for _, volume := range instance.Spec.Volumes {
 		specVolumeID, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(instance.Namespace,
 			volume.PersistentVolumeClaim.ClaimName)
-		if ok && specVolumeID == volumeID {
+		if ok && common.SameVolumeID(specVolumeID, volumeID) {
 			return true, nil
 		}
 	}
