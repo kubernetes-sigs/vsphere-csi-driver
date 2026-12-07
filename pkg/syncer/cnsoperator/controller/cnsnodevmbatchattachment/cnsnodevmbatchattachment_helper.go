@@ -910,7 +910,10 @@ func updatePvcStatusEntryName(ctx context.Context,
 			if !isEntryOfVolume(e) {
 				continue
 			}
-			newVolumeName := e.Name + detachSuffix
+			// The name must be unique: another disk may already have "<name>:detaching", e.g. an
+			// earlier PVC of this volume name whose detach has not completed. status.volumes is
+			// keyed by name, so a duplicate would make every status update fail.
+			newVolumeName := detachingEntryName(instance, e.Name, e.PersistentVolumeClaim.ClaimName)
 			instance.Status.VolumeStatus[i].Name = newVolumeName
 			log.Infof("Updating status name entry to %s for detaching volume %s of PVC %s",
 				newVolumeName, p.volumeID, e.PersistentVolumeClaim.ClaimName)
@@ -1831,8 +1834,22 @@ func updateInstanceVolumeStatusByVolumeName(
 
 }
 
-// detachingEntryName returns a name for an entry that is being moved out of the way:
-// "<volumeName>:detaching", or "<volumeName>:<pvc>:detaching" if that name is already used.
+// detachingEntryName returns a new, unused name for a status entry whose disk is being detached.
+// volumeName is the entry's current name (the volume name in the VM spec, e.g. disk-1), and pvc is
+// the PVC the entry is for (e.g. pvc-A).
+//
+// The name must not be used by any other entry: status.volumes is keyed by name, so the API
+// server rejects every status update of the instance while two entries share a name. A name can
+// already be taken when an earlier disk of the same volume name has not finished detaching (e.g.
+// disk-1 was changed from pvc-B to pvc-A, and pvc-B's detach is blocked by a VM snapshot).
+//
+// The first name not in use is returned, in this order:
+//   - "<volumeName>:detaching"            e.g. disk-1:detaching
+//   - "<volumeName>:<pvc>:detaching"      e.g. disk-1:pvc-A:detaching
+//   - "<volumeName>:<pvc>:<n>:detaching"  e.g. disk-1:pvc-A:1:detaching, then :2:, and so on
+//
+// Every name ends with detachSuffix. VM Operator shows an entry that is not for a spec volume as a
+// detaching volume, and appends detachSuffix only if the name does not already end with it.
 func detachingEntryName(instance *v1alpha1.CnsNodeVMBatchAttachment, volumeName, pvc string) string {
 	inUse := func(name string) bool {
 		return slices.ContainsFunc(instance.Status.VolumeStatus, func(e v1alpha1.VolumeStatus) bool {
@@ -1842,7 +1859,15 @@ func detachingEntryName(instance *v1alpha1.CnsNodeVMBatchAttachment, volumeName,
 	if name := volumeName + detachSuffix; !inUse(name) {
 		return name
 	}
-	return volumeName + ":" + pvc + detachSuffix
+	prefix := volumeName + ":" + pvc
+	if name := prefix + detachSuffix; !inUse(name) {
+		return name
+	}
+	for n := 1; ; n++ {
+		if name := fmt.Sprintf("%s:%d%s", prefix, n, detachSuffix); !inUse(name) {
+			return name
+		}
+	}
 }
 
 // updateInstanceVolumeStatus updates the status for a given volume in the instance.
