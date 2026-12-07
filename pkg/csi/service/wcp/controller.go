@@ -1443,7 +1443,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			return c.createBlockVolume(ctx, fullCloneRequest(req), isWorkloadDomainIsolationEnabled, clusterMoIds)
 		}
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to create volume %q: %+v", req.Name, err)
+			"failed to create volume. Error: %+v", err)
 	}
 
 	// CreateVolume response.
