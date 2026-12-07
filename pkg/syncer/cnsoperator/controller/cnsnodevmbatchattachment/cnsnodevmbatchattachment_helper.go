@@ -28,6 +28,7 @@ import (
 
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,7 +54,30 @@ import (
 )
 
 var (
-	GetVMFromVcenter = cnsoperatorutil.GetVMFromVcenter
+	GetVMFromVcenter        = cnsoperatorutil.GetVMFromVcenter
+	GetVMFromVcenterByMoRef = func(ctx context.Context, instanceUUID string, vmMoRef string,
+		configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		vcconfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
+		if err != nil {
+			return nil, err
+		}
+		vc, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := vc.Connect(ctx); err != nil {
+			return nil, err
+		}
+		vm, err := common.GetSavedAttachmentVM(ctx, vc, map[string]string{
+			common.AttributeVmMoRef:             vmMoRef,
+			common.AttributeVmUUID:              instanceUUID,
+			common.AttributeVCenterInstanceUUID: vc.Client.ServiceContent.About.InstanceUuid,
+		}, true)
+		if err != nil {
+			return nil, errors.New(status.Convert(err).Message())
+		}
+		return vm, nil
+	}
 
 	// removePvcFinalizerFn is a package-level function variable so tests can
 	// inject a fake implementation without architecture-specific monkey patching.
@@ -1269,11 +1293,26 @@ func isPvcEncrypted(pvcAnnotations map[string]string) bool {
 // getVmObject find the VM object on vCenter.
 // If VM retrieval from vCenter fails with NotFound error,
 // then it is not considered an error because VM CR is probably being deleted.
-func getVmObject(ctx context.Context, client client.Client, configInfo *config.ConfigurationInfo,
+func getVmObject(ctx context.Context, vmOperatorClient client.Client, configInfo *config.ConfigurationInfo,
 	instance *v1alpha1.CnsNodeVMBatchAttachment) (*cnsvsphere.VirtualMachine, error) {
 	log := logger.GetLogger(ctx)
 
-	// Get vm from vCenter.
+	vmCr, err := getOwnerVmCr(ctx, vmOperatorClient, instance)
+	if err != nil {
+		return nil, err
+	}
+	if vmCr != nil && vmCr.Status.UniqueID != "" {
+		vm, err := GetVMFromVcenterByMoRef(ctx, instance.Spec.InstanceUUID, vmCr.Status.UniqueID, configInfo)
+		if err != nil {
+			return nil, err
+		}
+		if vm != nil {
+			log.Infof("Obtained VM object for VM %s from VM reference %s", vm.UUID, vmCr.Status.UniqueID)
+			return vm, nil
+		}
+		log.Infof("VM reference %s recorded on VM CR %s no longer exists on VC", vmCr.Status.UniqueID, vmCr.Name)
+	}
+
 	vm, err := GetVMFromVcenter(ctx, instance.Spec.InstanceUUID, configInfo)
 	if err != nil {
 		if err == cnsvsphere.ErrVMNotFound {
@@ -1287,14 +1326,43 @@ func getVmObject(ctx context.Context, client client.Client, configInfo *config.C
 	return vm, nil
 }
 
-// getVolumesToAttachAndDetach returns what to attach (PVC -> volumeID) and what to detach
-// (volumeID -> disk).
-//
-// A PVC that cannot be handled now (for example it does not exist or is not bound) is left out of
-// both, so the rest still go ahead. Its error is recorded in its status and returned in volumeErr,
-// so the reconcile retries it.
-//
-// err is only returned when the lists cannot be built at all.
+func getOwnerVmCr(ctx context.Context, vmOperatorClient client.Client,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (*vmoperatortypes.VirtualMachine, error) {
+	log := logger.GetLogger(ctx)
+	vmName := instance.Name
+	var ownerUID types.UID
+	for _, owner := range instance.OwnerReferences {
+		if owner.Kind == "VirtualMachine" {
+			vmName, ownerUID = owner.Name, owner.UID
+			break
+		}
+	}
+	vm := &vmoperatortypes.VirtualMachine{}
+	err := vmOperatorClient.Get(ctx, types.NamespacedName{Name: vmName, Namespace: instance.Namespace}, vm)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Infof("VM CR %s not found in namespace %s", vmName, instance.Namespace)
+			return nil, nil
+		}
+		log.Errorf("failed to get VM CR %s in namespace %s: %+v", vmName, instance.Namespace, err)
+		return nil, err
+	}
+	if ownerUID != "" {
+		if vm.UID != ownerUID {
+			log.Infof("VM CR %s in namespace %s is not the owner of CnsNodeVMBatchAttachment %s",
+				vmName, instance.Namespace, instance.Name)
+			return nil, nil
+		}
+		return vm, nil
+	}
+	if vm.Status.InstanceUUID != instance.Spec.InstanceUUID {
+		log.Infof("VM CR %s found in namespace %s but InstanceUUID %s does not match expected %s",
+			vmName, instance.Namespace, vm.Status.InstanceUUID, instance.Spec.InstanceUUID)
+		return nil, nil
+	}
+	return vm, nil
+}
+
 func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
 	vm *cnsvsphere.VirtualMachine, client client.Client, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client) (pvcsToAttach map[string]string,

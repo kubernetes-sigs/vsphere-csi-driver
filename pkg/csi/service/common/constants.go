@@ -158,6 +158,11 @@ const (
 	// AttributeVmUUID is the vmUUID to which volume is attached to.
 	AttributeVmUUID = "vmUUID"
 
+	// AttributeVmMoRef and AttributeVCenterInstanceUUID identify the VM used at
+	// attach time even when vCenter can no longer find it by UUID.
+	AttributeVmMoRef             = "vmMoRef"
+	AttributeVCenterInstanceUUID = "vCenterInstanceUUID"
+
 	// AttributeFakeAttached is the flag that indicates if a volume is fake
 	// attached.
 	AttributeFakeAttached = "fake-attach"

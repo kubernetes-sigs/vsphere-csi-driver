@@ -303,7 +303,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	}
 
 	// Get the VM object for the given UUID.
-	vm, err := getVmObject(batchAttachCtx, r.client, r.configInfo, instance)
+	vm, err := getVmObject(batchAttachCtx, r.vmOperatorClient, r.configInfo, instance)
 	if err != nil {
 		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 	}
