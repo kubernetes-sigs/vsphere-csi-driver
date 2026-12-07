@@ -45,6 +45,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -426,15 +427,40 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 		// best-effort patch and continue regardless of the result. The patch
 		// records the target policy so ControllerModifyVolume ignores any
 		// terminal condition left over from a previous modify.
-		_, lastPatchedTargetPolicyID, err := migrationResolveTargetPolicyID(watchCtx, pvcNamespace, pvcName,
-			metadataSyncer)
-		if err != nil {
-			log.Warnf("startMigrationWatcher: failed to resolve target storage policy for PVC %s: %v", key, err)
-		} else if migrationResultAlreadyRecorded(watchCtx, pvcNamespace, pvcName, crKind, crName,
-			lastPatchedTargetPolicyID, metadataSyncer) && finish() {
-			log.Infof("startMigrationWatcher: CNSVolumeInfo for PVC %s already records the final result "+
-				"of %s/%s for target policy %q, exiting watcher", key, crKind, crName, lastPatchedTargetPolicyID)
-			return
+		//
+		// A result CNSVolumeInfo already records is left alone while the CR
+		// cannot be read because its version is not served: the watcher waits
+		// here, re-resolving the target, and decides once the CR can be read.
+		var lastPatchedTargetPolicyID string
+		for {
+			var err error
+			_, lastPatchedTargetPolicyID, err = migrationResolveTargetPolicyID(watchCtx, pvcNamespace, pvcName,
+				metadataSyncer)
+			if err != nil {
+				log.Warnf("startMigrationWatcher: failed to resolve target storage policy for PVC %s: %v", key, err)
+				break
+			}
+			recorded := migrationResultAlreadyRecorded(watchCtx, pvcNamespace, pvcName, crKind, crName, key,
+				lastPatchedTargetPolicyID, metadataSyncer)
+			if recorded == migrationResultRecorded && finish() {
+				log.Infof("startMigrationWatcher: CNSVolumeInfo for PVC %s already records the final result "+
+					"of %s/%s for target policy %q, exiting watcher", key, crKind, crName, lastPatchedTargetPolicyID)
+				return
+			}
+			if recorded != migrationResultUnconfirmed {
+				break
+			}
+			if !waitingForCRD {
+				log.Infof("startMigrationWatcher: CNSVolumeInfo for PVC %s records a result for target policy %q, "+
+					"but %s/%s cannot be read yet; leaving the result as it is until it can",
+					key, lastPatchedTargetPolicyID, crKind, crName)
+				waitingForCRD = true
+			}
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 		if err := patchMigrationConditionsInProgress(watchCtx, pvcNamespace, pvcName, lastPatchedTargetPolicyID,
 			metadataSyncer); err != nil {
@@ -470,7 +496,7 @@ func startMigrationWatcher(parentCtx context.Context, pvcNamespace, pvcName, crK
 
 				cr, fetched := fetchMigrationCR(watchCtx, pvcNamespace, crKind, crName, key)
 				switch fetched {
-				case migrationCRRetry:
+				case migrationCRRetry, migrationCRServedUnknown:
 					continue
 				case migrationCRNotServed:
 					if !waitingForCRD {
@@ -532,6 +558,9 @@ const (
 	migrationCRNotServed
 	// migrationCRDeleted means the version is served and the CR does not exist.
 	migrationCRDeleted
+	// migrationCRServedUnknown means the CR returned 404 and the discovery check
+	// failed, so the CR may be deleted or its version not served yet.
+	migrationCRServedUnknown
 )
 
 // fetchMigrationCR reads the migration CR. A request to a version that is not
@@ -553,7 +582,7 @@ func fetchMigrationCR(ctx context.Context, namespace, kind, name, key string) (
 	served, err := migrationCRServed(ctx, kind)
 	if err != nil {
 		log.Warnf("startMigrationWatcher: cannot tell whether %s is served for PVC %s: %v", kind, key, err)
-		return nil, migrationCRRetry
+		return nil, migrationCRServedUnknown
 	}
 	if !served {
 		return nil, migrationCRNotServed
@@ -767,6 +796,19 @@ func patchMigrationConditionsType(ctx context.Context, pvcNamespace, pvcName, co
 		migrationPatchRetries)
 }
 
+// migrationRecordedResult is the answer of migrationResultAlreadyRecorded.
+type migrationRecordedResult int
+
+const (
+	// migrationResultNotRecorded means the watcher patches InProgress and polls.
+	migrationResultNotRecorded migrationRecordedResult = iota
+	// migrationResultRecorded means CNSVolumeInfo holds the CR's final result.
+	migrationResultRecorded
+	// migrationResultUnconfirmed means CNSVolumeInfo holds a final result for
+	// the target but the CR cannot be read to confirm it.
+	migrationResultUnconfirmed
+)
+
 // migrationResultAlreadyRecorded reports whether the PVC's CNSVolumeInfo
 // already holds the final result that the migration CR currently reports for
 // targetPolicyID. The Mobility Operator keeps the PVC migration annotations
@@ -788,63 +830,71 @@ func patchMigrationConditionsType(ctx context.Context, pvcNamespace, pvcName, co
 // so its Ready condition is no longer current and cannot confirm the result,
 // and the Mobility Operator does not reconcile a CR it is deleting.
 //
-// A 404 because the CR's version is not served yet (CSI upgraded before
-// mobility-operator) is also treated as not found, on purpose: unlike the poll
-// loop, this check does not ask discovery. The syncer restart that comes with
-// the upgrade starts a watcher for every annotated PVC. Returning false would
-// overwrite each recorded Complete with InProgress for the whole wait, and
+// A 404 can also mean that the CR's version is not served yet (CSI upgraded
+// before mobility-operator), and then the CR cannot say whether a recorded
+// result is still current: the Mobility Operator may be running a new
+// generation for the same target. The syncer restart that comes with the
+// upgrade starts a watcher for every annotated PVC, so overwriting the result
+// would show InProgress for every finished migration during the wait, and
 // for good if the CR is deleted before the version is served. A recorded
-// Complete is kept only while CNSVolumeInfo.Spec is on targetPolicyID, so it
-// is still correct.
-// Any other lookup error returns false, so the caller falls back to polling.
-func migrationResultAlreadyRecorded(ctx context.Context, pvcNamespace, pvcName, crKind, crName,
-	targetPolicyID string, metadataSyncer *metadataSyncInformer) bool {
+// Complete or Infeasible is therefore reported as unconfirmed, and the caller
+// waits without writing until the CR can be read. The same applies when the
+// discovery check after the 404 fails.
+// Any other lookup error reports the result as not recorded, so the caller
+// falls back to polling.
+func migrationResultAlreadyRecorded(ctx context.Context, pvcNamespace, pvcName, crKind, crName, key,
+	targetPolicyID string, metadataSyncer *metadataSyncInformer) migrationRecordedResult {
 	if targetPolicyID == "" || metadataSyncer.cnsOperatorClient == nil {
-		return false
+		return migrationResultNotRecorded
 	}
-	var conditionType string
-	cr, err := getMigrationCR(ctx, pvcNamespace, crKind, crName)
+	complete := cnsvolumeinfov1alpha1.MigrationConditionComplete
+	infeasible := cnsvolumeinfov1alpha1.MigrationConditionInfeasible
+	var conditionTypes []string
+	cr, fetched := fetchMigrationCR(ctx, pvcNamespace, crKind, crName, key)
 	switch {
-	case apierrors.IsNotFound(err):
-		conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
-	case err != nil:
-		return false
-	case cr.GetDeletionTimestamp() != nil:
-		conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
+	case fetched == migrationCRRetry:
+		return migrationResultNotRecorded
+	case fetched == migrationCRNotServed, fetched == migrationCRServedUnknown:
+		conditionTypes = []string{complete, infeasible}
+	case fetched == migrationCRDeleted, cr.GetDeletionTimestamp() != nil:
+		conditionTypes = []string{complete}
 	default:
 		switch classifyMigrationCR(cr, pvcName, targetPolicyID) {
 		case migrationOutcomeComplete:
-			conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
+			conditionTypes = []string{complete}
 		case migrationOutcomeInfeasible:
-			conditionType = cnsvolumeinfov1alpha1.MigrationConditionInfeasible
+			conditionTypes = []string{infeasible}
 		default:
-			return false
+			return migrationResultNotRecorded
 		}
 	}
 	volumeID, err := volumeIDForPVC(ctx, pvcNamespace, pvcName, metadataSyncer)
 	if err != nil {
-		return false
+		return migrationResultNotRecorded
 	}
 	cvi := &cnsvolumeinfov1alpha1.CNSVolumeInfo{}
 	if err := metadataSyncer.cnsOperatorClient.Get(ctx, client.ObjectKeyFromObject(cnsVolumeInfoObj(volumeID)),
 		cvi); err != nil {
-		return false
+		return migrationResultNotRecorded
 	}
 	if cvi.Status.MigrationTargetStoragePolicyID != targetPolicyID {
-		return false
-	}
-	// Complete is written after the spec patch, so also require the spec to
-	// match before treating the success as fully propagated.
-	if conditionType == cnsvolumeinfov1alpha1.MigrationConditionComplete &&
-		cvi.Spec.StoragePolicyID != targetPolicyID {
-		return false
+		return migrationResultNotRecorded
 	}
 	for _, c := range cvi.Status.MigrationConditions {
-		if c.Type == conditionType && c.Status == metav1.ConditionTrue {
-			return true
+		if c.Status != metav1.ConditionTrue || !slices.Contains(conditionTypes, c.Type) {
+			continue
 		}
+		// Complete is written after the spec patch, so also require the spec
+		// to match before treating the success as fully propagated.
+		if c.Type == complete && cvi.Spec.StoragePolicyID != targetPolicyID {
+			continue
+		}
+		if fetched == migrationCRNotServed || fetched == migrationCRServedUnknown {
+			return migrationResultUnconfirmed
+		}
+		return migrationResultRecorded
 	}
-	return false
+	return migrationResultNotRecorded
 }
 
 // propagateMigrationSuccess performs the single-handler PATCH + quota update

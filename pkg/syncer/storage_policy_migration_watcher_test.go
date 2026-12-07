@@ -1813,6 +1813,28 @@ func TestStartMigrationWatcher(t *testing.T) {
 		t.Fatalf("watcher did not exit in time")
 	}
 
+	// createCR creates cr in the fake dynamic client the watcher reads.
+	createCR := func(t *testing.T, dyn dynamic.Interface, cr *unstructured.Unstructured) {
+		t.Helper()
+		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, cr, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create CR failed: %v", err)
+		}
+	}
+	// stopWatcher cancels the watcher as removing the annotations does and waits
+	// for its goroutine to return.
+	stopWatcher := func(t *testing.T) {
+		t.Helper()
+		activeMigrationsMu.Lock()
+		done := activeMigrations["ns/pvc-1"].done
+		activeMigrationsMu.Unlock()
+		RemoveMigrationWatcher(ctx, "ns/pvc-1", "PVC migration annotations removed")
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher goroutine did not return after it was cancelled")
+		}
+	}
+
 	cviStatus := func(t *testing.T) cnsvolumeinfov1alpha1.CNSVolumeInfoStatus {
 		t.Helper()
 		return getCNSVolumeInfoFromClient(t, syncer.cnsOperatorClient, "csi-handle-1").Status
@@ -2228,27 +2250,22 @@ func TestStartMigrationWatcher(t *testing.T) {
 		setServed(false, nil)
 		startWatcher(t, nil)
 		keepsPolling(t)
-
-		activeMigrationsMu.Lock()
-		done := activeMigrations["ns/pvc-1"].done
-		activeMigrationsMu.Unlock()
-		RemoveMigrationWatcher(ctx, "ns/pvc-1", "PVC migration annotations removed")
-		// The entry is gone at once; wait for the goroutine itself, which may
-		// still be in a tick that reads the stubs setup's cleanup restores.
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("watcher goroutine did not return after it was cancelled")
-		}
+		stopWatcher(t)
 	})
 
 	// The syncer restarts during an upgrade, before mobility-operator serves the
-	// version: a recorded Complete for the target must not be overwritten.
-	t.Run("CRD version not served, Complete recorded for the target -> keeps Complete", func(t *testing.T) {
+	// version. The CR cannot confirm the recorded results, so they are left as
+	// they are until it can.
+	t.Run("not served, Complete recorded -> left as is, then confirmed once served", func(t *testing.T) {
 		quotaCalls, _ := setup(t)
 		setServed(false, nil)
 		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
-		startWatcher(t, nil)
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCR("True", "Succeeded"))
+		setServed(true, nil)
 		waitForExit(t)
 		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
 		if quotaCalls() != 0 {
@@ -2256,24 +2273,96 @@ func TestStartMigrationWatcher(t *testing.T) {
 		}
 	})
 
-	t.Run("CRD version not served, Infeasible recorded -> waits, then propagates once served", func(t *testing.T) {
+	t.Run("not served, Complete recorded, new generation once served -> InProgress and polls", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCRAt("True", "Succeeded", 2, 1, "policy-uuid-gold"))
+		setServed(true, nil)
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+
+		updateCR(t, dyn, makeCRAt("True", "Succeeded", 2, 2, "policy-uuid-gold"))
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+	})
+
+	t.Run("not served, Complete recorded, CR deleted before served -> keeps Complete", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+
+		setServed(true, nil)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("not served, Infeasible recorded -> left as is, then propagates once served", func(t *testing.T) {
 		quotaCalls, _ := setup(t)
 		setServed(false, nil)
 		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
 		dyn := startWatcher(t, nil)
 		keepsPolling(t)
-		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionInfeasible)
 
-		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
-			metav1.CreateOptions{}); err != nil {
-			t.Fatalf("create CR failed: %v", err)
-		}
+		createCR(t, dyn, makeCR("True", "Succeeded"))
 		setServed(true, nil)
 		waitForExit(t)
 		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
 		if quotaCalls() != 1 {
 			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
 		}
+	})
+
+	// A failed discovery check after the 404 cannot tell a deleted CR from an
+	// unserved version either.
+	t.Run("served check fails, Complete recorded -> left as is", func(t *testing.T) {
+		setup(t)
+		setServed(false, errors.New("connection refused"))
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCR("True", "Succeeded"))
+		setServed(true, nil)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+	})
+
+	// The target is resolved again while waiting: a recorded result for the old
+	// target no longer applies.
+	t.Run("not served, target changes while waiting -> InProgress for the new target", func(t *testing.T) {
+		_, setTarget := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		setTarget("policy-uuid-silver")
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-silver")
+		stopWatcher(t)
+	})
+
+	t.Run("not served, Complete recorded, annotations removed while waiting -> stops", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+		stopWatcher(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
 	})
 }
 
