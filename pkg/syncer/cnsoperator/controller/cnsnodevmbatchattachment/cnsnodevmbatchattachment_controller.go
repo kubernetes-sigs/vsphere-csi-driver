@@ -326,9 +326,8 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		// If VM is nil, it means it is deleted from the vCenter.
 		if instance.DeletionTimestamp == nil {
 			// If VM is deleted from the VC but CnsNodeVMBatchAttachment is not being deleted, it is an error.
-			err := fmt.Errorf("virtual Machine with UUID %s on vCenter does not exist. "+
-				"Vm is CR is deleted or is being deleted but"+
-				"CnsNodeVMBatchAttachmentInstance %s is not being deleted", instance.Spec.InstanceUUID, instance.Name)
+			err := fmt.Errorf("VM with instance UUID %s was not found in vCenter, "+
+				"but CnsNodeVMBatchAttachment %s is not being deleted", instance.Spec.InstanceUUID, instance.Name)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
 		// If CnsNodeVMBatchAttachment is also being deleted, then all volumes on the instance can be considered detached.
@@ -909,7 +908,8 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		pvcName, ok := volumeIdsInAttachList[result.VolumeID]
 		if !ok {
 			log.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
-			return fmt.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
+			return fmt.Errorf("CNS returned a result for volume %s that does not map to a PVC in spec.volumes",
+				result.VolumeID)
 		}
 		volumeName, ok := pvcsInAttachList[pvcName]
 		if !ok {
@@ -1013,8 +1013,8 @@ func (r *Reconciler) completeReconciliationWithSuccess(ctx context.Context, inst
 	delete(backOffDuration, namespaceName)
 	backOffDurationMapMutex.Unlock()
 
-	msg := fmt.Sprintf("ReconcileCnsNodeVMBatchAttachment: Successfully processed instance %s "+
-		"in namespace %q.", namespaceName, namespaceName)
+	msg := fmt.Sprintf("ReconcileCnsNodeVMBatchAttachment: Successfully processed CnsNodeVMBatchAttachment %s "+
+		"in namespace %q.", instance.Name, instance.Namespace)
 	recordEvent(ctx, r, instance, v1.EventTypeNormal, msg)
 	return reconcile.Result{}, nil
 }
