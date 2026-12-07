@@ -605,24 +605,44 @@ func patchMigrationConditionsType(ctx context.Context, pvcNamespace, pvcName, co
 // until it deletes the CR, so a finished migration starts a new watcher on
 // every PVC update and on syncer restart. Without this check that watcher
 // would overwrite the final result with InProgress until its first poll.
-// Any lookup error returns false, so the caller falls back to polling.
+//
+// When the PVC is patched directly, the Mobility Operator deletes the CR as
+// soon as the modify completes, and a PVC update that still carries the
+// annotations can start a watcher after that. The CR can then no longer
+// confirm the result, and that watcher never records one: it is cancelled
+// when the annotations are removed, or exits on its first poll. A recorded
+// Complete for targetPolicyID is therefore kept when the CR is not found,
+// because CNSVolumeInfo.Spec shows the volume is on that policy. A recorded
+// Infeasible is not kept, since a retry of the same target is a new migration.
+//
+// A CR that is being deleted is treated like one that is not found. Setting
+// deletionTimestamp on a CR with a finalizer increments metadata.generation,
+// so its Ready condition is no longer current and cannot confirm the result,
+// and the Mobility Operator does not reconcile a CR it is deleting.
+// Any other lookup error returns false, so the caller falls back to polling.
 func migrationResultAlreadyRecorded(ctx context.Context, pvcNamespace, pvcName, crKind, crName,
 	targetPolicyID string, metadataSyncer *metadataSyncInformer) bool {
 	if targetPolicyID == "" || metadataSyncer.cnsOperatorClient == nil {
 		return false
 	}
-	cr, err := getMigrationCR(ctx, pvcNamespace, crKind, crName)
-	if err != nil {
-		return false
-	}
 	var conditionType string
-	switch classifyMigrationCR(cr, pvcName, targetPolicyID) {
-	case migrationOutcomeComplete:
+	cr, err := getMigrationCR(ctx, pvcNamespace, crKind, crName)
+	switch {
+	case apierrors.IsNotFound(err):
 		conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
-	case migrationOutcomeInfeasible:
-		conditionType = cnsvolumeinfov1alpha1.MigrationConditionInfeasible
-	default:
+	case err != nil:
 		return false
+	case cr.GetDeletionTimestamp() != nil:
+		conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
+	default:
+		switch classifyMigrationCR(cr, pvcName, targetPolicyID) {
+		case migrationOutcomeComplete:
+			conditionType = cnsvolumeinfov1alpha1.MigrationConditionComplete
+		case migrationOutcomeInfeasible:
+			conditionType = cnsvolumeinfov1alpha1.MigrationConditionInfeasible
+		default:
+			return false
+		}
 	}
 	volumeID, err := volumeIDForPVC(ctx, pvcNamespace, pvcName, metadataSyncer)
 	if err != nil {
