@@ -19,6 +19,7 @@ package admissionhandler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,27 +86,23 @@ func TestValidatePVCRequestForCrypto(t *testing.T) {
 			expectedResult: false,
 		},
 		{
-			name:           "Update adding encryption class with non-encrypted storage class is denied",
+			name:           "Create without encryption class is allowed without validation",
+			operation:      admissionv1.Create,
+			newObject:      newCryptoTestPVC(t, "", nil),
+			expectedResult: true,
+		},
+		{
+			name:           "Update adding encryption class is allowed without validation",
 			operation:      admissionv1.Update,
 			oldObject:      newCryptoTestPVC(t, "", nil),
 			newObject:      newCryptoTestPVC(t, "enc-class", nil),
-			encryptedSC:    ptr.To(false),
-			expectedResult: false,
+			expectedResult: true,
 		},
 		{
-			name:           "Update changing encryption class with non-encrypted storage class is denied",
+			name:           "Update changing encryption class is allowed without validation",
 			operation:      admissionv1.Update,
 			oldObject:      newCryptoTestPVC(t, "enc-class-1", nil),
 			newObject:      newCryptoTestPVC(t, "enc-class-2", nil),
-			encryptedSC:    ptr.To(false),
-			expectedResult: false,
-		},
-		{
-			name:           "Update changing encryption class with encrypted storage class is allowed",
-			operation:      admissionv1.Update,
-			oldObject:      newCryptoTestPVC(t, "enc-class-1", nil),
-			newObject:      newCryptoTestPVC(t, "enc-class-2", nil),
-			encryptedSC:    ptr.To(true),
 			expectedResult: true,
 		},
 		{
@@ -179,11 +176,14 @@ func newCryptoTestPVCWithVAC(t *testing.T, encClassName, vacName string, effecti
 
 // newCryptoTestPVCWithRejectedVAC returns a PVC with the given encryption class whose change
 // from currentVAC to rejectedVAC was rejected as Infeasible, so currentVAC still backs the volume.
+// An empty currentVAC means no VolumeAttributesClass has ever taken effect.
 func newCryptoTestPVCWithRejectedVAC(t *testing.T, encClassName, currentVAC, rejectedVAC string) []byte {
 	pvc := &corev1.PersistentVolumeClaim{}
 	assert.NoError(t, json.Unmarshal(newCryptoTestPVC(t, encClassName, nil), pvc))
 	pvc.Spec.VolumeAttributesClassName = &rejectedVAC
-	pvc.Status.CurrentVolumeAttributesClassName = &currentVAC
+	if currentVAC != "" {
+		pvc.Status.CurrentVolumeAttributesClassName = &currentVAC
+	}
 	pvc.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
 		TargetVolumeAttributesClassName: rejectedVAC,
 		Status:                          corev1.PersistentVolumeClaimModifyVolumeInfeasible,
@@ -223,7 +223,10 @@ func newCryptoTestMockClient(vacAPINotServed bool, vacs ...client.Object) *MockC
 	return &MockCryptoClient{Client: builder.Build()}
 }
 
-func TestValidatePVCRequestForCryptoWithVAC(t *testing.T) {
+// TestValidatePVCRequestForCryptoAnnotationUpdate verifies that adding or changing the
+// EncryptionClass annotation on an existing PVC is allowed without consulting any storage
+// policy, whatever VolumeAttributesClass state the PVC is in.
+func TestValidatePVCRequestForCryptoAnnotationUpdate(t *testing.T) {
 	ctx := context.Background()
 
 	origVACPolicyMutabilityEnabled := featureIsVACPolicyMutabilityEnabled
@@ -232,71 +235,46 @@ func TestValidatePVCRequestForCryptoWithVAC(t *testing.T) {
 	})
 
 	tests := []struct {
-		name               string
-		vacFeatureEnabled  bool
-		vacMissing         bool
-		vacAPINotServed    bool
-		newObject          []byte
-		encryptedSC        *bool // nil means IsEncryptedStorageClass must not be called
-		encryptedVACPolicy *bool // nil means IsEncryptedStorageProfile must not be called
-		expectedResult     bool
-		expectedReason     string // substring of the denial reason
+		name              string
+		vacFeatureEnabled bool
+		oldObject         []byte
+		newObject         []byte
 	}{
 		{
-			name:               "Effective encrypted VAC with non-encrypted storage class is allowed",
-			vacFeatureEnabled:  true,
-			newObject:          newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			encryptedVACPolicy: ptr.To(true),
-			expectedResult:     true,
-		},
-		{
-			name:               "Effective non-encrypted VAC with encrypted storage class is denied",
-			vacFeatureEnabled:  true,
-			newObject:          newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			encryptedVACPolicy: ptr.To(false),
-			expectedResult:     false,
-			expectedReason:     `effective spec.volumeAttributesClassName "test-vac"`,
-		},
-		{
-			name:              "Missing effective VAC is denied as not found",
+			name:              "Adding annotation to a PVC without a VAC",
 			vacFeatureEnabled: true,
-			vacMissing:        true,
+			oldObject:         newCryptoTestPVC(t, "", nil),
+			newObject:         newCryptoTestPVC(t, "enc-class", nil),
+		},
+		{
+			name:              "Adding annotation to a PVC with an effective VAC",
+			vacFeatureEnabled: true,
+			oldObject:         newCryptoTestPVCWithVAC(t, "", "test-vac", true),
+			newObject:         newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
+		},
+		{
+			name:              "Changing annotation on a PVC with an effective VAC",
+			vacFeatureEnabled: true,
+			oldObject:         newCryptoTestPVCWithVAC(t, "enc-class-1", "test-vac", true),
 			newObject:         newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			expectedResult:    false,
-			expectedReason:    `spec.volumeAttributesClassName: Not found: "test-vac"`,
 		},
 		{
-			name:              "VAC API not served falls back to non-encrypted storage class and is denied",
+			name:              "Adding annotation while a VAC change is in progress",
 			vacFeatureEnabled: true,
-			vacAPINotServed:   true,
-			newObject:         newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			encryptedSC:       ptr.To(false),
-			expectedResult:    false,
-			expectedReason:    "requires spec.storageClassName specify an encryption storage class",
+			oldObject:         newCryptoTestPVCWithVAC(t, "", "test-vac", false),
+			newObject:         newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", false),
 		},
 		{
-			name:              "VAC API not served falls back to encrypted storage class and is allowed",
+			name:              "Adding annotation after a VAC change was rejected as Infeasible",
 			vacFeatureEnabled: true,
-			vacAPINotServed:   true,
-			newObject:         newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			encryptedSC:       ptr.To(true),
-			expectedResult:    true,
+			oldObject:         newCryptoTestPVCWithRejectedVAC(t, "", "test-vac", "target-vac"),
+			newObject:         newCryptoTestPVCWithRejectedVAC(t, "enc-class", "test-vac", "target-vac"),
 		},
 		{
-			name:              "VAC not yet effective falls back to non-encrypted storage class and is denied",
-			vacFeatureEnabled: true,
-			newObject:         newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", false),
-			encryptedSC:       ptr.To(false),
-			expectedResult:    false,
-			expectedReason:    "requires spec.storageClassName specify an encryption storage class",
-		},
-		{
-			name:              "VAC policy mutability disabled falls back to non-encrypted storage class and is denied",
+			name:              "Adding annotation when VAC policy mutability is disabled",
 			vacFeatureEnabled: false,
-			newObject:         newCryptoTestPVCWithVAC(t, "enc-class-2", "test-vac", true),
-			encryptedSC:       ptr.To(false),
-			expectedResult:    false,
-			expectedReason:    "requires spec.storageClassName specify an encryption storage class",
+			oldObject:         newCryptoTestPVCWithVAC(t, "", "test-vac", true),
+			newObject:         newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
 		},
 	}
 
@@ -304,120 +282,30 @@ func TestValidatePVCRequestForCryptoWithVAC(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			featureIsVACPolicyMutabilityEnabled = tt.vacFeatureEnabled
 
-			var vacs []client.Object
-			if !tt.vacMissing {
-				vacs = append(vacs, newCryptoTestVAC("test-vac", "vac-profile-id"))
-			}
-			mockCryptoClient := newCryptoTestMockClient(tt.vacAPINotServed, vacs...)
-			if tt.encryptedSC != nil {
-				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "test-sc").
-					Return(*tt.encryptedSC, "", nil)
-			}
-			if tt.encryptedVACPolicy != nil {
-				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "vac-profile-id").
-					Return(*tt.encryptedVACPolicy, nil)
-			}
+			mockCryptoClient := newCryptoTestMockClient(false,
+				newCryptoTestVAC("test-vac", "vac-profile-id"),
+				newCryptoTestVAC("target-vac", "target-profile-id"))
 
 			req := admission.Request{
 				AdmissionRequest: admissionv1.AdmissionRequest{
 					Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
 					Operation: admissionv1.Update,
 					Object:    runtime.RawExtension{Raw: tt.newObject},
-					OldObject: runtime.RawExtension{Raw: newCryptoTestPVCWithVAC(t, "enc-class-1", "test-vac", true)},
+					OldObject: runtime.RawExtension{Raw: tt.oldObject},
 				},
 			}
 
 			resp := validatePVCRequestForCrypto(ctx, mockCryptoClient, req)
-			assert.Equal(t, tt.expectedResult, resp.Allowed)
-			if tt.expectedReason != "" {
-				assert.Contains(t, string(resp.Result.Reason), tt.expectedReason)
-			}
-			mockCryptoClient.AssertExpectations(t)
-			if tt.encryptedSC == nil {
-				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageClass", mock.Anything, mock.Anything)
-			}
-			if tt.encryptedVACPolicy == nil {
-				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, mock.Anything)
-			}
-		})
-	}
-}
-
-// TestValidatePVCRequestForCryptoInfeasibleVAC verifies that when a VAC change was rejected as
-// Infeasible, the EncryptionClass is validated against the policy of the VAC still backing the
-// volume (status.currentVolumeAttributesClassName), not the StorageClass's or the rejected VAC's.
-func TestValidatePVCRequestForCryptoInfeasibleVAC(t *testing.T) {
-	ctx := context.Background()
-
-	origVACPolicyMutabilityEnabled := featureIsVACPolicyMutabilityEnabled
-	t.Cleanup(func() {
-		featureIsVACPolicyMutabilityEnabled = origVACPolicyMutabilityEnabled
-	})
-	featureIsVACPolicyMutabilityEnabled = true
-
-	tests := []struct {
-		name               string
-		vacMissing         bool
-		encryptedVACPolicy *bool // nil means IsEncryptedStorageProfile must not be called
-		expectedResult     bool
-		expectedReason     string // substring of the denial reason
-	}{
-		{
-			name:               "Encrypted current VAC is allowed",
-			encryptedVACPolicy: ptr.To(true),
-			expectedResult:     true,
-		},
-		{
-			name:               "Non-encrypted current VAC is denied",
-			encryptedVACPolicy: ptr.To(false),
-			expectedResult:     false,
-			expectedReason:     `effective status.currentVolumeAttributesClassName "test-vac"`,
-		},
-		{
-			name:           "Missing current VAC is denied as not found",
-			vacMissing:     true,
-			expectedResult: false,
-			expectedReason: `status.currentVolumeAttributesClassName: Not found: "test-vac"`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var vacs []client.Object
-			if !tt.vacMissing {
-				vacs = append(vacs, newCryptoTestVAC("test-vac", "vac-profile-id"))
-			}
-			mockCryptoClient := newCryptoTestMockClient(false, vacs...)
-			if tt.encryptedVACPolicy != nil {
-				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "vac-profile-id").
-					Return(*tt.encryptedVACPolicy, nil)
-			}
-
-			req := admission.Request{
-				AdmissionRequest: admissionv1.AdmissionRequest{
-					Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
-					Operation: admissionv1.Update,
-					Object: runtime.RawExtension{
-						Raw: newCryptoTestPVCWithRejectedVAC(t, "enc-class-2", "test-vac", "rejected-vac")},
-					OldObject: runtime.RawExtension{
-						Raw: newCryptoTestPVCWithRejectedVAC(t, "enc-class-1", "test-vac", "rejected-vac")},
-				},
-			}
-
-			resp := validatePVCRequestForCrypto(ctx, mockCryptoClient, req)
-			assert.Equal(t, tt.expectedResult, resp.Allowed)
-			if tt.expectedReason != "" {
-				assert.Contains(t, string(resp.Result.Reason), tt.expectedReason)
-			}
-			mockCryptoClient.AssertExpectations(t)
+			assert.True(t, resp.Allowed)
 			mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageClass", mock.Anything, mock.Anything)
-			if tt.encryptedVACPolicy == nil {
-				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, mock.Anything)
-			}
+			mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, mock.Anything)
 		})
 	}
 }
 
+// TestValidatePVCRequestForCryptoVACChange verifies that switching an annotated PVC to a VAC
+// whose policy doesn't support encryption is denied only if the policy currently backing the
+// volume does.
 func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 	ctx := context.Background()
 
@@ -426,6 +314,9 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 		featureIsVACPolicyMutabilityEnabled = origVACPolicyMutabilityEnabled
 	})
 
+	const deniedReason = `spec.volumeAttributesClassName: Invalid value: "target-vac": ` +
+		`must specify an encryption storage policy while annotation csi.vsphere.encryption-class is set to "enc-class"`
+
 	tests := []struct {
 		name                string
 		vacFeatureEnabled   bool
@@ -433,30 +324,68 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 		oldObject           []byte
 		newObject           []byte
 		encryptedSC         *bool // nil means IsEncryptedStorageClass must not be called
-		encryptedTargetVAC  *bool // nil means IsEncryptedStorageProfile must not be called
+		encryptedCurrentVAC *bool // policy of test-vac; nil means it must not be looked up
+		encryptedTargetVAC  *bool // policy of target-vac; nil means it must not be looked up
+		targetVACErr        error // returned when looking up the policy of target-vac
 		expectedResult      bool
 		expectedReasonMatch string // substring of the denial reason
 	}{
 		{
-			name:                "Annotated PVC switching to non-encrypted VAC is denied",
+			name:                "Annotated PVC on encrypted storage class switching to non-encrypted VAC is denied",
 			vacFeatureEnabled:   true,
 			oldObject:           newCryptoTestPVC(t, "enc-class", nil),
 			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
+			encryptedSC:         ptr.To(true),
 			encryptedTargetVAC:  ptr.To(false),
 			expectedResult:      false,
-			expectedReasonMatch: `spec.volumeAttributesClassName: Invalid value: "target-vac"`,
+			expectedReasonMatch: deniedReason,
 		},
 		{
-			name:                "Annotated PVC switching between VACs to non-encrypted VAC is denied",
+			name:               "Annotated PVC on non-encrypted storage class switching to non-encrypted VAC is allowed",
+			vacFeatureEnabled:  true,
+			oldObject:          newCryptoTestPVC(t, "enc-class", nil),
+			newObject:          newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
+			encryptedSC:        ptr.To(false),
+			encryptedTargetVAC: ptr.To(false),
+			expectedResult:     true,
+		},
+		{
+			name:                "Annotated PVC on encrypted VAC switching to non-encrypted VAC is denied",
 			vacFeatureEnabled:   true,
 			oldObject:           newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
-			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", true),
+			newObject:           newCryptoTestPVCWithRejectedVAC(t, "enc-class", "test-vac", "target-vac"),
+			encryptedCurrentVAC: ptr.To(true),
 			encryptedTargetVAC:  ptr.To(false),
 			expectedResult:      false,
-			expectedReasonMatch: `spec.volumeAttributesClassName: Invalid value: "target-vac"`,
+			expectedReasonMatch: deniedReason,
 		},
 		{
-			name:               "Annotated PVC switching to encrypted VAC is allowed",
+			name:                "Annotated PVC on non-encrypted VAC switching to non-encrypted VAC is allowed",
+			vacFeatureEnabled:   true,
+			oldObject:           newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
+			newObject:           newCryptoTestPVCWithRejectedVAC(t, "enc-class", "test-vac", "target-vac"),
+			encryptedCurrentVAC: ptr.To(false),
+			encryptedTargetVAC:  ptr.To(false),
+			expectedResult:      true,
+		},
+		{
+			name:                "Annotated PVC going back to its non-encrypted VAC after an Infeasible change is allowed",
+			vacFeatureEnabled:   true,
+			oldObject:           newCryptoTestPVCWithRejectedVAC(t, "enc-class", "test-vac", "target-vac"),
+			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
+			encryptedCurrentVAC: ptr.To(false),
+			expectedResult:      true,
+		},
+		{
+			name:               "Annotated PVC whose current VAC no longer exists switching to non-encrypted VAC is allowed",
+			vacFeatureEnabled:  true,
+			oldObject:          newCryptoTestPVCWithVAC(t, "enc-class", "deleted-vac", true),
+			newObject:          newCryptoTestPVCWithRejectedVAC(t, "enc-class", "deleted-vac", "target-vac"),
+			encryptedTargetVAC: ptr.To(false),
+			expectedResult:     true,
+		},
+		{
+			name:               "Annotated PVC switching to encrypted VAC is allowed without checking the current policy",
 			vacFeatureEnabled:  true,
 			oldObject:          newCryptoTestPVC(t, "enc-class", nil),
 			newObject:          newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
@@ -479,6 +408,16 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 			expectedResult:    true,
 		},
 		{
+			name:                "Annotated PVC switching VAC is denied when the target policy lookup fails",
+			vacFeatureEnabled:   true,
+			oldObject:           newCryptoTestPVC(t, "enc-class", nil),
+			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
+			encryptedTargetVAC:  ptr.To(false),
+			targetVACErr:        errors.New("pbm unavailable"),
+			expectedResult:      false,
+			expectedReasonMatch: "spec.volumeAttributesClassName: Internal error: pbm unavailable",
+		},
+		{
 			name:              "Unannotated PVC switching to non-encrypted VAC is allowed",
 			vacFeatureEnabled: true,
 			oldObject:         newCryptoTestPVC(t, "", nil),
@@ -493,14 +432,22 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 			expectedResult:    true,
 		},
 		{
-			name:                "Adding annotation and switching to non-encrypted VAC is denied",
+			name:                "Adding annotation and switching from encrypted storage class to non-encrypted VAC is denied",
 			vacFeatureEnabled:   true,
 			oldObject:           newCryptoTestPVC(t, "", nil),
 			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
 			encryptedSC:         ptr.To(true),
 			encryptedTargetVAC:  ptr.To(false),
 			expectedResult:      false,
-			expectedReasonMatch: `spec.volumeAttributesClassName: Invalid value: "target-vac"`,
+			expectedReasonMatch: deniedReason,
+		},
+		{
+			name:               "Adding annotation and switching from non-encrypted storage class to encrypted VAC is allowed",
+			vacFeatureEnabled:  true,
+			oldObject:          newCryptoTestPVC(t, "", nil),
+			newObject:          newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
+			encryptedTargetVAC: ptr.To(true),
+			expectedResult:     true,
 		},
 	}
 
@@ -515,9 +462,13 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "test-sc").
 					Return(*tt.encryptedSC, "", nil)
 			}
+			if tt.encryptedCurrentVAC != nil {
+				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "vac-profile-id").
+					Return(*tt.encryptedCurrentVAC, nil)
+			}
 			if tt.encryptedTargetVAC != nil {
 				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "target-profile-id").
-					Return(*tt.encryptedTargetVAC, nil)
+					Return(*tt.encryptedTargetVAC, tt.targetVACErr)
 			}
 
 			req := admission.Request{
@@ -533,6 +484,181 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 			assert.Equal(t, tt.expectedResult, resp.Allowed)
 			if tt.expectedReasonMatch != "" {
 				assert.Contains(t, string(resp.Result.Reason), tt.expectedReasonMatch)
+			}
+			mockCryptoClient.AssertExpectations(t)
+			if tt.encryptedSC == nil {
+				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageClass", mock.Anything, mock.Anything)
+			}
+			if tt.encryptedCurrentVAC == nil {
+				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, "vac-profile-id")
+			}
+			if tt.encryptedTargetVAC == nil {
+				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, "target-profile-id")
+			}
+		})
+	}
+}
+
+// TestValidatePVCRequestForCryptoCreateWithVAC verifies that on Create the EncryptionClass is
+// validated against the policy of the requested VAC, which CreateVolume provisions the volume
+// with in place of the StorageClass's.
+func TestValidatePVCRequestForCryptoCreateWithVAC(t *testing.T) {
+	origVACPolicyMutabilityEnabled := featureIsVACPolicyMutabilityEnabled
+	t.Cleanup(func() {
+		featureIsVACPolicyMutabilityEnabled = origVACPolicyMutabilityEnabled
+	})
+
+	const (
+		scReason  = "requires spec.storageClassName specify an encryption storage class"
+		vacReason = `spec.volumeAttributesClassName: Invalid value: "target-vac": ` +
+			`must specify an encryption storage policy while annotation csi.vsphere.encryption-class is set to "enc-class"`
+	)
+
+	tests := []struct {
+		name               string
+		vacFeatureEnabled  bool
+		vacAPINotServed    bool
+		encClassName       string
+		vacName            string
+		encryptedSC        *bool // nil means IsEncryptedStorageClass must not be called
+		encryptedTargetVAC *bool // nil means IsEncryptedStorageProfile must not be called
+		targetVACErr       error // returned when looking up the policy of target-vac
+		expectedResult     bool
+		expectedReasons    []string // substrings of the denial reason
+		unexpectedReason   string   // must not be part of the denial reason
+	}{
+		{
+			name:               "Non-encrypted storage class with encrypted VAC is allowed",
+			vacFeatureEnabled:  true,
+			encClassName:       "enc-class",
+			vacName:            "target-vac",
+			encryptedTargetVAC: ptr.To(true),
+			expectedResult:     true,
+		},
+		{
+			name:               "Storage class with non-encrypted VAC is denied on the VAC only",
+			vacFeatureEnabled:  true,
+			encClassName:       "enc-class",
+			vacName:            "target-vac",
+			encryptedTargetVAC: ptr.To(false),
+			expectedResult:     false,
+			expectedReasons:    []string{vacReason},
+			unexpectedReason:   scReason,
+		},
+		{
+			name:              "Non-encrypted storage class with a VAC that doesn't exist yet is denied",
+			vacFeatureEnabled: true,
+			encClassName:      "enc-class",
+			vacName:           "missing-vac",
+			encryptedSC:       ptr.To(false),
+			expectedResult:    false,
+			expectedReasons:   []string{scReason, `spec.volumeAttributesClassName: Not found: "missing-vac"`},
+		},
+		{
+			name:              "Encrypted storage class with a VAC that doesn't exist yet is allowed",
+			vacFeatureEnabled: true,
+			encClassName:      "enc-class",
+			vacName:           "missing-vac",
+			encryptedSC:       ptr.To(true),
+			expectedResult:    true,
+		},
+		{
+			name:              "Non-encrypted storage class is denied when VAC API not served",
+			vacFeatureEnabled: true,
+			vacAPINotServed:   true,
+			encClassName:      "enc-class",
+			vacName:           "target-vac",
+			encryptedSC:       ptr.To(false),
+			expectedResult:    false,
+			expectedReasons:   []string{scReason},
+			unexpectedReason:  "spec.volumeAttributesClassName",
+		},
+		{
+			name:              "Encrypted storage class is allowed when VAC API not served",
+			vacFeatureEnabled: true,
+			vacAPINotServed:   true,
+			encClassName:      "enc-class",
+			vacName:           "target-vac",
+			encryptedSC:       ptr.To(true),
+			expectedResult:    true,
+		},
+		{
+			name:               "VAC policy lookup failure is denied as an internal error",
+			vacFeatureEnabled:  true,
+			encClassName:       "enc-class",
+			vacName:            "target-vac",
+			encryptedTargetVAC: ptr.To(false),
+			targetVACErr:       errors.New("pbm unavailable"),
+			expectedResult:     false,
+			expectedReasons:    []string{"spec.volumeAttributesClassName: Internal error: pbm unavailable"},
+		},
+		{
+			name:              "Encrypted VAC is not consulted when VAC policy mutability is disabled",
+			vacFeatureEnabled: false,
+			encClassName:      "enc-class",
+			vacName:           "target-vac",
+			encryptedSC:       ptr.To(false),
+			expectedResult:    false,
+			expectedReasons:   []string{scReason},
+		},
+		{
+			name:              "Non-encrypted VAC is not consulted when VAC policy mutability is disabled",
+			vacFeatureEnabled: false,
+			encClassName:      "enc-class",
+			vacName:           "target-vac",
+			encryptedSC:       ptr.To(true),
+			expectedResult:    true,
+		},
+		{
+			name:              "Encrypted storage class with an empty VAC name is allowed",
+			vacFeatureEnabled: true,
+			encClassName:      "enc-class",
+			vacName:           "",
+			encryptedSC:       ptr.To(true),
+			expectedResult:    true,
+		},
+		{
+			name:              "Unannotated PVC with non-encrypted VAC is allowed without validation",
+			vacFeatureEnabled: true,
+			vacName:           "target-vac",
+			expectedResult:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featureIsVACPolicyMutabilityEnabled = tt.vacFeatureEnabled
+
+			pvc := &corev1.PersistentVolumeClaim{}
+			assert.NoError(t, json.Unmarshal(newCryptoTestPVC(t, tt.encClassName, nil), pvc))
+			pvc.Spec.VolumeAttributesClassName = ptr.To(tt.vacName)
+			raw, err := json.Marshal(pvc)
+			assert.NoError(t, err)
+
+			mockCryptoClient := newCryptoTestMockClient(tt.vacAPINotServed,
+				newCryptoTestVAC("target-vac", "target-profile-id"))
+			if tt.encryptedSC != nil {
+				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "test-sc").
+					Return(*tt.encryptedSC, "", nil)
+			}
+			if tt.encryptedTargetVAC != nil {
+				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "target-profile-id").
+					Return(*tt.encryptedTargetVAC, tt.targetVACErr)
+			}
+
+			resp := validatePVCRequestForCrypto(context.Background(), mockCryptoClient, admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
+					Operation: admissionv1.Create,
+					Object:    runtime.RawExtension{Raw: raw},
+				},
+			})
+			assert.Equal(t, tt.expectedResult, resp.Allowed)
+			for _, reason := range tt.expectedReasons {
+				assert.Contains(t, string(resp.Result.Reason), reason)
+			}
+			if tt.unexpectedReason != "" {
+				assert.NotContains(t, string(resp.Result.Reason), tt.unexpectedReason)
 			}
 			mockCryptoClient.AssertExpectations(t)
 			if tt.encryptedSC == nil {

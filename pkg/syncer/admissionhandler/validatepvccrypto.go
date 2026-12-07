@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -39,7 +40,7 @@ func validatePVCRequestForCrypto(
 
 	var fieldErrs field.ErrorList
 	if request.Operation == admissionv1.Create {
-		fieldErrs = validatePVCCrypto(ctx, cryptoClient, newPVC)
+		fieldErrs = validatePVCCreateCrypto(ctx, cryptoClient, newPVC)
 	} else {
 		oldPVC := &corev1.PersistentVolumeClaim{}
 		if err := json.Unmarshal(request.OldObject.Raw, oldPVC); err != nil {
@@ -48,14 +49,16 @@ func validatePVCRequestForCrypto(
 			log.Warn(reason)
 			return admission.Allowed(reason)
 		}
-		// Only validate updates that add or change the EncryptionClass annotation, or that
-		// switch an annotated PVC to a different VolumeAttributesClass, so that unrelated
+		// Adding or changing the EncryptionClass annotation on an existing PVC is not validated.
+		// The storage policy of a volume can change after it is provisioned, so the annotation
+		// may name the EncryptionClass to use once a policy that supports encryption takes
+		// effect, e.g. before a StoragePolicyChange moves the PVC to such a policy. Until then
+		// the BYOK PVC controller ignores it.
+		//
+		// Only a switch to a different VolumeAttributesClass is validated, so that unrelated
 		// updates (e.g. finalizer or label changes) on existing PVCs are not blocked.
-		if crypto.GetEncryptionClassNameForPVC(newPVC) != crypto.GetEncryptionClassNameForPVC(oldPVC) {
-			fieldErrs = append(fieldErrs, validatePVCCrypto(ctx, cryptoClient, newPVC)...)
-		}
 		if featureIsVACPolicyMutabilityEnabled && isVACChanged(oldPVC, newPVC) {
-			fieldErrs = append(fieldErrs, validatePVCTargetVACCrypto(ctx, cryptoClient, newPVC)...)
+			fieldErrs = validatePVCVACChangeCrypto(ctx, cryptoClient, newPVC)
 		}
 	}
 
@@ -81,7 +84,11 @@ func validatePVCRequestForCrypto(
 	return admission.Allowed("")
 }
 
-func validatePVCCrypto(
+// validatePVCCreateCrypto verifies that a new PVC with an EncryptionClass annotation is
+// provisioned with a storage policy that supports encryption. CreateVolume passes the
+// EncryptionClass's key to CNS along with the policy of the requested VolumeAttributesClass,
+// if any, in place of the StorageClass's, so that is the policy validated.
+func validatePVCCreateCrypto(
 	ctx context.Context,
 	cryptoClient crypto.Client,
 	pvc *corev1.PersistentVolumeClaim) field.ErrorList {
@@ -98,47 +105,43 @@ func validatePVCCrypto(
 	var (
 		allErrs          field.ErrorList
 		encClassNamePath = field.NewPath("annotations", crypto.PVCEncryptionClassAnnotationName)
+		vacPath          = field.NewPath("spec", "volumeAttributesClassName")
 	)
 
-	// Use the storage policy currently backing the volume, which is the policy of
-	// status.currentVolumeAttributesClassName if set, consistent with the BYOK PVC controller.
-	ok, _, source, err := crypto.IsEncryptedStoragePolicyForPVC(
-		ctx, cryptoClient, cryptoClient, pvc, featureIsVACPolicyMutabilityEnabled)
-
-	// A VolumeAttributesClass policy comes from status.currentVolumeAttributesClassName, which
-	// differs from spec.volumeAttributesClassName until a change to the latter completes (e.g.
-	// after it was rejected as Infeasible). Report whichever field names the VAC actually used.
-	var (
-		vacPath *field.Path
-		vacName string
-	)
-	if source == crypto.StoragePolicySourceVAC {
-		vacPath = field.NewPath("spec", "volumeAttributesClassName")
-		vacName = *pvc.Status.CurrentVolumeAttributesClassName
-		if vacName != *pvc.Spec.VolumeAttributesClassName {
-			vacPath = field.NewPath("status", "currentVolumeAttributesClassName")
+	// An empty name explicitly requests no VolumeAttributesClass.
+	if vacName := ptr.Deref(pvc.Spec.VolumeAttributesClassName, ""); featureIsVACPolicyMutabilityEnabled &&
+		vacName != "" {
+		ok, _, err := crypto.IsEncryptedVAC(ctx, cryptoClient, cryptoClient, vacName)
+		switch {
+		case meta.IsNoMatchError(err):
+			// Clusters older than 1.34 don't serve the VolumeAttributesClass v1 API; keep the
+			// StorageClass-only behavior there.
+		case apierrors.IsNotFound(err):
+			// The VolumeAttributesClass doesn't exist yet, so its policy is unknown. Only the
+			// StorageClass can vouch for the annotation; name the VolumeAttributesClass too if
+			// it doesn't.
+			allErrs = append(allErrs, field.NotFound(vacPath, vacName))
+		case err != nil:
+			return field.ErrorList{field.InternalError(vacPath, err)}
+		case !ok:
+			return field.ErrorList{invalidVACForEncryptionClass(vacPath, vacName, encClassName)}
+		default:
+			return nil
 		}
 	}
 
+	ok, _, err := cryptoClient.IsEncryptedStorageClass(ctx, *pvc.Spec.StorageClassName)
 	switch {
-	case err != nil && source == crypto.StoragePolicySourceVAC && apierrors.IsNotFound(err):
-		allErrs = append(allErrs, field.NotFound(vacPath, vacName))
 	case err != nil:
-		allErrs = append(allErrs, field.InternalError(encClassNamePath, err))
-	case !ok && source == crypto.StoragePolicySourceVAC:
-		allErrs = append(allErrs, field.Invalid(
-			encClassNamePath,
-			encClassName,
-			fmt.Sprintf("requires the effective %s %q to specify an encryption storage policy",
-				vacPath, vacName)))
+		return field.ErrorList{field.InternalError(encClassNamePath, err)}
 	case !ok:
-		allErrs = append(allErrs, field.Invalid(
+		return append(field.ErrorList{field.Invalid(
 			encClassNamePath,
 			encClassName,
-			"requires spec.storageClassName specify an encryption storage class"))
+			"requires spec.storageClassName specify an encryption storage class")}, allErrs...)
 	}
 
-	return allErrs
+	return nil
 }
 
 // isVACChanged returns true if newPVC references a VolumeAttributesClass that differs from
@@ -151,11 +154,12 @@ func isVACChanged(oldPVC, newPVC *corev1.PersistentVolumeClaim) bool {
 		*oldPVC.Spec.VolumeAttributesClassName != *newPVC.Spec.VolumeAttributesClassName
 }
 
-// validatePVCTargetVACCrypto verifies that a PVC with an EncryptionClass annotation is not
-// switched to a VolumeAttributesClass whose storage policy doesn't support encryption. Once
-// the ModifyVolume completes, that policy would back the volume and conflict with the
-// annotation.
-func validatePVCTargetVACCrypto(
+// validatePVCVACChangeCrypto verifies that a PVC with an EncryptionClass annotation whose
+// volume is backed by a storage policy that supports encryption is not switched to a
+// VolumeAttributesClass whose policy doesn't. A PVC whose current policy doesn't support
+// encryption may be switched freely, since its annotation has no effect yet; this includes
+// going back to the previous VolumeAttributesClass after a change was rejected as Infeasible.
+func validatePVCVACChangeCrypto(
 	ctx context.Context,
 	cryptoClient crypto.Client,
 	pvc *corev1.PersistentVolumeClaim) field.ErrorList {
@@ -165,7 +169,11 @@ func validatePVCTargetVACCrypto(
 		return nil
 	}
 
+	// An empty name explicitly requests no VolumeAttributesClass.
 	vacName := *pvc.Spec.VolumeAttributesClassName
+	if vacName == "" {
+		return nil
+	}
 	vacPath := field.NewPath("spec", "volumeAttributesClassName")
 
 	ok, _, err := crypto.IsEncryptedVAC(ctx, cryptoClient, cryptoClient, vacName)
@@ -177,13 +185,32 @@ func validatePVCTargetVACCrypto(
 		return nil
 	case err != nil:
 		return field.ErrorList{field.InternalError(vacPath, err)}
-	case !ok:
-		return field.ErrorList{field.Invalid(
-			vacPath,
-			vacName,
-			fmt.Sprintf("must specify an encryption storage policy while annotation %s is set to %q",
-				crypto.PVCEncryptionClassAnnotationName, encClassName))}
+	case ok:
+		return nil
+	}
+
+	// The requested policy doesn't support encryption. Deny it only if the policy currently
+	// backing the volume does: the policy of status.currentVolumeAttributesClassName if set,
+	// otherwise the StorageClass's, consistent with the BYOK PVC controller.
+	encrypted, _, _, err := crypto.IsEncryptedStoragePolicyForPVC(ctx, cryptoClient, cryptoClient, pvc, true)
+	switch {
+	case apierrors.IsNotFound(err):
+		// The VolumeAttributesClass backing the volume no longer exists, so there is no policy
+		// to compare against. The BYOK PVC controller doesn't encrypt such a volume either.
+		return nil
+	case err != nil:
+		return field.ErrorList{field.InternalError(vacPath, err)}
+	case encrypted:
+		return field.ErrorList{invalidVACForEncryptionClass(vacPath, vacName, encClassName)}
 	}
 
 	return nil
+}
+
+func invalidVACForEncryptionClass(vacPath *field.Path, vacName, encClassName string) *field.Error {
+	return field.Invalid(
+		vacPath,
+		vacName,
+		fmt.Sprintf("must specify an encryption storage policy while annotation %s is set to %q",
+			crypto.PVCEncryptionClassAnnotationName, encClassName))
 }

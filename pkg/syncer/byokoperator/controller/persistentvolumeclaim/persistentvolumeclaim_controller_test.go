@@ -30,6 +30,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
@@ -935,4 +936,66 @@ func TestReconcileNormal_VACChangeInfeasibleForEarlierVAC(t *testing.T) {
 	require.NoError(t, r.reconcileNormal(context.Background(), pvc))
 	assert.Empty(t, fakeVolMgr.updateSpecs, "must not re-key until the change to the edited VAC settles")
 	assert.Equal(t, 0, fakeVolMgr.queryCount, "must return before querying the volume")
+}
+
+// TestReconcileNormal_EncryptionClassNotAppliedEvent verifies that an event is recorded on a
+// PVC that has the encryption-class annotation while its volume's storage policy does not
+// encrypt, and only then.
+func TestReconcileNormal_EncryptionClassNotAppliedEvent(t *testing.T) {
+	tests := []struct {
+		name            string
+		annotated       bool
+		policyEncrypts  bool
+		wantEventReason string
+	}{
+		{
+			name:            "annotation on a policy that does not encrypt",
+			annotated:       true,
+			wantEventReason: eventReasonEncryptionClassNotApplied,
+		},
+		{
+			name: "no annotation on a policy that does not encrypt",
+		},
+		{
+			name:           "annotation on an encryption policy",
+			annotated:      true,
+			policyEncrypts: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pvc, r, fakeVolMgr := newReconcileNormalFixture(
+				byokv1.EncryptionClassSpec{KeyProvider: "nkp"},
+				&vimtypes.CryptoKeyId{KeyId: "generated-key", ProviderId: &vimtypes.KeyProviderId{Id: "nkp"}})
+			if !tt.annotated {
+				pvc.Annotations = nil
+			}
+			r.cryptoClient.(*fakeCryptoClient).isEncryptedStorageClassResult = tt.policyEncrypts
+			recorder := record.NewFakeRecorder(1)
+			r.recorder = recorder
+
+			require.NoError(t, r.reconcileNormal(context.Background(), pvc))
+			assert.Empty(t, fakeVolMgr.updateSpecs)
+
+			if tt.wantEventReason == "" {
+				assert.Empty(t, recorder.Events)
+				return
+			}
+			require.Len(t, recorder.Events, 1)
+			event := <-recorder.Events
+			assert.Contains(t, event, corev1.EventTypeNormal+" "+tt.wantEventReason)
+			assert.Contains(t, event, `EncryptionClass "ec"`)
+		})
+	}
+}
+
+// TestReconcileNormal_NoRecorder verifies that a reconciler without an event recorder still
+// reconciles a PVC whose annotation is not applied.
+func TestReconcileNormal_NoRecorder(t *testing.T) {
+	pvc, r, fakeVolMgr := newReconcileNormalFixture(byokv1.EncryptionClassSpec{KeyProvider: "nkp"}, nil)
+	r.cryptoClient.(*fakeCryptoClient).isEncryptedStorageClassResult = false
+
+	require.NoError(t, r.reconcileNormal(context.Background(), pvc))
+	assert.Empty(t, fakeVolMgr.updateSpecs)
 }

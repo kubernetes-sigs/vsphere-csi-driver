@@ -56,6 +56,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -169,15 +170,24 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		}
 	}
 
+	// cryptoClient reads from the apiserver directly, so that it does not depend on the
+	// manager's cache having informers for the objects it looks up.
+	cryptoClient, err := crypto.NewClientWithConfig(ctx, restClientConfig)
+	if err != nil {
+		log.Errorf("Creating crypto client failed. Err: %v", err)
+		return err
+	}
+
 	recorder := eventBroadcaster.NewRecorder(mgr.GetScheme(), v1.EventSource{Component: cnsoperatorapis.GroupName})
 	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, cnsOperatorClient,
-		recorder, cbtClient))
+		recorder, cbtClient, cryptoClient))
 }
 
 func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 	volumeManager volumes.Manager, vmOperatorClient client.Client,
 	cnsOperatorClient client.Client,
-	recorder record.EventRecorder, cbtClient client.Client) reconcile.Reconciler {
+	recorder record.EventRecorder, cbtClient client.Client,
+	cryptoClient crypto.Client) reconcile.Reconciler {
 	return &Reconciler{client: mgr.GetClient(),
 		scheme:     mgr.GetScheme(),
 		configInfo: configInfo, volumeManager: volumeManager,
@@ -185,6 +195,7 @@ func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 		cnsOperatorClient: cnsOperatorClient,
 		recorder:          recorder,
 		cbtClient:         cbtClient,
+		cryptoClient:      cryptoClient,
 		instanceLock:      sync.Map{}}
 }
 
@@ -227,6 +238,8 @@ type Reconciler struct {
 	// cbtClient is set when isCSIBackupAPIEnabled (CSI_Backup_API FSS on); used for
 	// namespace-scoped CBTConfig lookups before batch attach.
 	cbtClient client.Client
+	// cryptoClient is used to tell whether the storage policy backing a PVC's volume encrypts.
+	cryptoClient crypto.Client
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
 	instanceLock sync.Map
@@ -851,7 +864,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 
 	// Build the batch attach request. A PVC that cannot be found is left out, with its error recorded
 	// in its status, so the other volumes are still attached.
-	batch := constructBatchAttachRequest(ctx, volumesToAttach, instance)
+	batch := constructBatchAttachRequest(ctx, r.cryptoClient, volumesToAttach, instance)
 	pvcsInAttachList, volumeIdsInAttachList, batchAttachRequest, unresolvedPVCs := batch.pvcsInSpec,
 		batch.volumeIdsInSpec, batch.batchAttachRequest, batch.unresolvedPVCs
 	var unresolvedErr error

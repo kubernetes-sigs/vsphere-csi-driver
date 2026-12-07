@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	cnsopv1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -1177,15 +1178,17 @@ type attachBatch struct {
 	volumeIdsInSpec map[string]string
 	// batchAttachRequest: one attach request per volume.
 	batchAttachRequest []volumes.BatchAttachRequest
-	// unresolvedPVCs: PVC -> error, for PVCs left out because they could not be found.
+	// unresolvedPVCs: PVC -> error, for PVCs left out because they could not be found or their
+	// encryption state could not be determined.
 	unresolvedPVCs map[string]error
 }
 
 // constructBatchAttachRequest goes through all volumes in volumes to attach list and
 // constructs the batchAttach request for each of them.
-// A PVC that cannot be found is left out (and returned in unresolvedPVCs), so the others are still
-// attached.
+// A PVC that cannot be found, or whose encryption state cannot be determined, is left out (and
+// returned in unresolvedPVCs), so the others are still attached.
 func constructBatchAttachRequest(ctx context.Context,
+	cryptoClient crypto.Client,
 	volumesToAttach map[string]string,
 	instance *v1alpha1.CnsNodeVMBatchAttachment) attachBatch {
 	log := logger.GetLogger(ctx)
@@ -1217,12 +1220,20 @@ func constructBatchAttachRequest(ctx context.Context,
 				continue
 			}
 
+			isPvcEncrypted, err := isPvcEncrypted(ctx, cryptoClient, pvcObj)
+			if err != nil {
+				err := fmt.Errorf("failed to determine whether PVC %q in namespace %q is encrypted: %w",
+					pvcName, instance.Namespace, err)
+				log.With("pvc", pvcName).With("namespace", instance.Namespace).
+					Error(err)
+				unresolvedPVCs[pvcName] = err
+				continue
+			}
+			log.Infof("PVC %s has encryption enabled: %t", pvcName, isPvcEncrypted)
+
 			// Needed later to map the batch attach results back to the spec.
 			pvcsInSpec[volume.PersistentVolumeClaim.ClaimName] = volume.Name
 			volumeIdsInSpec[volumeID] = volume.PersistentVolumeClaim.ClaimName
-
-			isPvcEncrypted := isPvcEncrypted(pvcObj.Annotations)
-			log.Infof("PVC %s has encryption enabled: %t", pvcName, isPvcEncrypted)
 
 			diskBackingType := pvcObj.GetAnnotations()[common.AnnKeyBackingDiskType]
 			if diskBackingType == "" {
@@ -1262,18 +1273,26 @@ func getPvcsFromSpecAndStatus(ctx context.Context,
 	return listOfPvcsToRemoveFinalzer
 }
 
-// isPvcEncrypted returns true if annotation csi.vsphere.encryption-class
-// is present on the PVC.
-func isPvcEncrypted(pvcAnnotations map[string]string) bool {
-	if pvcAnnotations == nil {
-		return false
+// isPvcEncrypted returns true if the PVC has the csi.vsphere.encryption-class annotation and
+// the storage policy backing its volume supports encryption.
+//
+// The annotation alone does not mean the volume is encrypted: it can be set on a PVC whose
+// storage policy does not encrypt, ahead of a change to one that does, and has no effect
+// until then. See crypto.IsEncryptedStoragePolicyForPVC for which policy is used.
+func isPvcEncrypted(ctx context.Context, cryptoClient crypto.Client,
+	pvc *v1.PersistentVolumeClaim) (bool, error) {
+	if crypto.GetEncryptionClassNameForPVC(pvc) == "" {
+		return false, nil
 	}
 
-	if _, exists := pvcAnnotations[PVCEncryptionClassAnnotationName]; exists {
-		return true
-	}
+	// The capability is only consulted for PVCs that have a VolumeAttributesClass set.
+	vacPolicyMutabilityEnabled := pvc.Spec.VolumeAttributesClassName != nil &&
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.VMPVCStoragePolicyMutability)
 
-	return false
+	encrypted, _, _, err := crypto.IsEncryptedStoragePolicyForPVC(
+		ctx, cryptoClient, cryptoClient, pvc, vacPolicyMutabilityEnabled)
+	// A missing VolumeAttributesClass means there is no encryption policy on the volume.
+	return encrypted, client.IgnoreNotFound(err)
 }
 
 // getVmObject find the VM object on vCenter.
