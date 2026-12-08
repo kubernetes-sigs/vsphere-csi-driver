@@ -775,6 +775,35 @@ func TestUnregisterVolume(t *testing.T) {
 			assert.EqualError(tt, err, expErr, "Expected error to match")
 		})
 	})
+	t.Run("WhenOperationNotSupported", func(tt *testing.T) {
+		// Setup
+		newK8sClient = func(ctx context.Context) (clientset.Interface, error) {
+			return &clientset.Clientset{}, nil
+		}
+		protectPVC = func(ctx context.Context, k8sClient clientset.Interface, pvcName, pvcNamespace,
+			finalizer string) error {
+			return nil
+		}
+		deletePVC = func(ctx context.Context, k8sClient clientset.Interface, pvcName, pvcNamespace string) error {
+			return nil
+		}
+		calls := 0
+		removeFinalizerFromPVC = func(ctx context.Context, k8sClient clientset.Interface,
+			pvcName, pvcNamespace, finalizer string) error {
+			calls++
+			return nil
+		}
+		mockMgr := volume.NewMockManager(true, errors.New("not supported"), fault.VimFaultNotSupported)
+		params := params{pvcName: "mock-pvc", namespace: "mock-namespace", volumeID: "mock-volume-id"}
+
+		// Execute
+		faultType, err := unregisterVolume(context.Background(), mockMgr, request, params)
+
+		// Assert
+		assert.Equal(tt, 1, calls, "Expected finalizer to be removed since reconcileDelete gives up")
+		assert.Equal(tt, fault.VimFaultNotSupported, faultType, "Expected NotSupported fault")
+		assert.NotNil(tt, err, "Expected the NotSupported error to be returned")
+	})
 	t.Run("WhenUnregisteringVolumeFailsWithOtherFault", func(tt *testing.T) {
 		// Setup
 		newK8sClient = func(ctx context.Context) (clientset.Interface, error) {

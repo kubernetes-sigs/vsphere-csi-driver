@@ -346,8 +346,7 @@ func (r *Reconciler) reconcileDelete(ctx context.Context,
 	// reconciliation.
 	faultType, err := unregisterVolume(ctx, r.volumeManager, request, params)
 	if err != nil {
-		if faultType == fault.VimFaultNotFound ||
-			faultType == fault.VimFaultNotSupported {
+		if isTerminalFault(faultType) {
 			// Since the state of the system won't change by retrying,
 			// the instance can be deleted.
 			log.With("fault", faultType).With("error", err).
@@ -452,10 +451,10 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 	}
 
 	if params.pvcName != "" {
-		// Remove the PVC finalizer on success or NotFound, so it isn't orphaned
-		// when a retry finds the volume already gone (UBMCNS-2659).
+		// Remove the PVC finalizer on success or a terminal fault, so it isn't
+		// orphaned when reconcileDelete gives up on the instance (UBMCNS-2659).
 		defer func() {
-			if err != nil && faultType != fault.VimFaultNotFound {
+			if err != nil && !isTerminalFault(faultType) {
 				return
 			}
 
@@ -486,6 +485,12 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 
 	log.Info("successfully unregistered CNS volume ", params.volumeID)
 	return "", nil
+}
+
+// isTerminalFault reports whether reconcileDelete gives up on an instance after
+// this unregistration fault, so nothing retries it.
+func isTerminalFault(faultType string) bool {
+	return faultType == fault.VimFaultNotFound || faultType == fault.VimFaultNotSupported
 }
 
 // setInstanceError sets error and records an event on the CnsUnregisterVolume

@@ -736,14 +736,15 @@ func RetainPersistentVolume(ctx context.Context, k8sClient clientset.Interface, 
 		return logger.LogNewError(log, "PV name is empty")
 	}
 
-	pv, err := k8sClient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+	// Merge patch: sets only the reclaim policy, no update conflicts.
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{"persistentVolumeReclaimPolicy": v1.PersistentVolumeReclaimRetain},
+	})
 	if err != nil {
-		log.Errorf("Failed to get PV. Error: %s", err.Error())
 		return err
 	}
-
-	pv.Spec.PersistentVolumeReclaimPolicy = v1.PersistentVolumeReclaimRetain
-	_, err = k8sClient.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{})
+	_, err = k8sClient.CoreV1().PersistentVolumes().Patch(ctx, pvName, apitypes.MergePatchType, patch,
+		metav1.PatchOptions{})
 	if err != nil {
 		log.Errorf("Failed to set the reclaim policy to retain. Error: %s", err.Error())
 		return err
@@ -869,6 +870,16 @@ func AddFinalizerOnPVC(ctx context.Context, k8sClient clientset.Interface, pvcNa
 	_, err = k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Patch(ctx, pvcName,
 		apitypes.StrategicMergePatchType, patch, metav1.PatchOptions{})
 	if err != nil {
+		// The API server rejects (Forbidden) a new finalizer on a PVC that is being
+		// deleted. There is nothing left to protect, so carry on.
+		// Forbidden also covers RBAC denials, so confirm the PVC is being deleted.
+		if apierrors.IsForbidden(err) {
+			if pvc, getErr := k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName,
+				metav1.GetOptions{}); getErr == nil && pvc.DeletionTimestamp != nil {
+				log.Info("PVC is being deleted. Skipping adding finalizer.")
+				return nil
+			}
+		}
 		log.Errorf("Failed to add finalizer on PVC. Error: %s", err.Error())
 		return err
 	}
