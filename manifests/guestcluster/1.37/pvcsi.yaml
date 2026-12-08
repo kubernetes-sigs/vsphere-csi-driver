@@ -272,9 +272,10 @@ spec:
               value: 3m
           # Guest NFS volumes (guest-nfs-volume feature state): CreateVolume and DeleteVolume mount the NFS
           # export inside this container to create or remove a volume's directory. mount(2) needs
-          # CAP_SYS_ADMIN, and a capability only takes effect for a process running as root, so all three
+          # CAP_SYS_ADMIN, and a capability only takes effect for a process running as root, so all four
           # settings below are required together. Nothing else in this container needs them.
           securityContext:
+            privileged: true
             runAsNonRoot: false
             runAsUser: 0
             runAsGroup: 0
