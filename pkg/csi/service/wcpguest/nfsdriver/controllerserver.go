@@ -646,8 +646,26 @@ func (cs *ControllerServer) internalMount(ctx context.Context, vol *nfsVolume, v
 	if err == nil {
 		m.users = 1
 		m.server, m.share = vol.server, sharePath
+		return nil
 	}
-	return err
+	return withMountHint(err)
+}
+
+// mountDeniedMessage is what mount.nfs prints when mount(2) fails with EACCES.
+const mountDeniedMessage = "access denied by server"
+
+// withMountHint adds to an "access denied by server" mount failure that it can also come from this
+// container rather than the server. The controller mounts the export from inside its own container,
+// where the runtime's default AppArmor profile denies mount and mount.nfs reports the same message, so
+// an administrator who sees only the message looks at the export rules, which are not the problem. The
+// status code is kept, since callers retry on Aborted.
+func withMountHint(err error) error {
+	if err == nil || !strings.Contains(err.Error(), mountDeniedMessage) {
+		return err
+	}
+	return status.Errorf(status.Code(err), "%s. If the export allows this client, the controller container "+
+		"may be unable to mount: the vsphere-csi-controller container needs root, SYS_ADMIN and an unconfined "+
+		"AppArmor profile (see the guest NFS note in docs/book/troubleshooting.md)", status.Convert(err).Message())
 }
 
 // mountErrorCode is the code to fail an operation with when internalMount returned err: Aborted, which

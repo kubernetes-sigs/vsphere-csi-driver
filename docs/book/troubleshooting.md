@@ -41,3 +41,31 @@ kubectl logs -f <pod-name> -c <container-name> -n <namespace>
 <container-name> is the name of the container - one of: [csi-provisioner csi-attacher csi-resizer vsphere-csi-controller liveness-probe vsphere-syncer]
 <namespace> is where the CSI driver is deployed
 ```
+
+## Guest cluster NFS volumes: "mount.nfs: access denied by server"
+
+For guest cluster NFS volumes (the `guest-nfs-volume` feature state), the `vsphere-csi-controller` container mounts the
+NFS export itself to create and delete each volume's directory. If a PVC stays `Pending` with an event like
+
+``` text
+failed to mount nfs server: ... mount.nfs: access denied by server while mounting <server>:/<share>
+```
+
+the message can come from the container instead of the NFS server. A container that is not allowed to mount makes
+`mount.nfs` report the same text, and the server then logs no mount request from the cluster.
+
+1. Check the controller container's security settings. It must run as root with the `SYS_ADMIN` capability and an
+   unconfined AppArmor profile (it is not privileged):
+
+   ``` sh
+   kubectl get deployment vsphere-csi-controller -n vmware-system-csi \
+     -o jsonpath='{.spec.template.spec.containers[?(@.name=="vsphere-csi-controller")].securityContext}'
+   ```
+
+   `"appArmorProfile":{"type":"Unconfined"}` must be present. Root with `SYS_ADMIN` under the runtime's default AppArmor
+   profile has been observed to fail every mount, with no `apparmor="DENIED"` line in the node's `dmesg` or audit log.
+2. If it is missing, use a driver manifest that sets it (the guest `pvcsi.yaml` for Kubernetes 1.34 and later does).
+   A guest cluster whose CSI package is managed by the Supervisor reverts a manual edit of the Deployment unless the
+   package's reconciler is paused.
+3. If the profile is unconfined, look at the export rules and the network path from the controller pod to the
+   NFS server.
