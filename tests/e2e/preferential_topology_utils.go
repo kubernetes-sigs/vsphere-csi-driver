@@ -37,6 +37,7 @@ import (
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 	fss "k8s.io/kubernetes/test/e2e/framework/statefulset"
 	"k8s.io/utils/strings/slices"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // govc login cmd
@@ -64,12 +65,12 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 		} else {
 			clusterFolder = govcLoginCmdForMultiVC(clientIndex) + "govc ls " + dataCenter[i].InventoryPath
 		}
-		framework.Logf("cmd: %s ", clusterFolder)
+		framework.Logf("cmd: %s ", logsafe.Cmd(clusterFolder))
 		clusterFolderNameResult, err := sshExec(sshClientConfig, masterIp, clusterFolder)
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -85,12 +86,12 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 		} else {
 			clusterGroup = govcLoginCmdForMultiVC(clientIndex) + "govc ls " + clusterFolderName
 		}
-		framework.Logf("cmd: %s ", clusterGroup)
+		framework.Logf("cmd: %s ", logsafe.Cmd(clusterGroup))
 		clusterGroupResult, err := sshExec(sshClientConfig, masterIp, clusterGroup)
 		if err != nil && clusterGroupResult.Code != 0 {
 			fssh.LogResult(clusterGroupResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterGroup, masterIp, err)
+				logsafe.Cmd(clusterGroup), masterIp, err)
 		}
 		if clusterGroupResult.Stdout != "" {
 			clusterGroupRes = strings.Split(clusterGroupResult.Stdout, "\n")
@@ -111,12 +112,12 @@ func getTopologyLevel5ClusterGroupNames(masterIp string, sshClientConfig *ssh.Cl
 				return clusterRes, nil
 			} else if topologySetupType == "Level5" {
 				cluster = govcLoginCmd() + "govc ls " + clusterGroupRes[0] + " | sort"
-				framework.Logf("cmd: %s ", cluster)
+				framework.Logf("cmd: %s ", logsafe.Cmd(cluster))
 				clusterResult, err := sshExec(sshClientConfig, masterIp, cluster)
 				if err != nil && clusterResult.Code != 0 {
 					fssh.LogResult(clusterResult)
 					return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-						cluster, masterIp, err)
+						logsafe.Cmd(cluster), masterIp, err)
 				}
 				if clusterResult.Stdout != "" {
 					clusListTemp := strings.Split(clusterResult.Stdout, "\n")
@@ -145,23 +146,23 @@ func attachTagToPreferredDatastore(masterIp string, sshClientConfig *ssh.ClientC
 	if !multivc {
 		attachTagCat = govcLoginCmd() +
 			"govc tags.attach -c " + preferredDSCat + " " + tagName + " " + "'" + datastore + "'"
-		framework.Logf("cmd to attach tag to preferred datastore: %s ", attachTagCat)
+		framework.Logf("cmd to attach tag to preferred datastore: %s ", logsafe.Cmd(attachTagCat))
 		attachTagCatRes, err := sshExec(sshClientConfig, masterIp, attachTagCat)
 		if err != nil && attachTagCatRes.Code != 0 {
 			fssh.LogResult(attachTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				attachTagCat, masterIp, err)
+				logsafe.Cmd(attachTagCat), masterIp, err)
 		}
 		return nil
 	} else {
 		attachTagCat = govcLoginCmdForMultiVC(clientIndexForMultiVC) +
 			"govc tags.attach -c " + preferredDSCat + " " + tagName + " " + "'" + datastore + "'"
-		framework.Logf("cmd to attach tag to preferred datastore: %s ", attachTagCat)
+		framework.Logf("cmd to attach tag to preferred datastore: %s ", logsafe.Cmd(attachTagCat))
 		attachTagCatRes, err := sshExec(sshClientConfig, masterIp, attachTagCat)
 		if err != nil && attachTagCatRes.Code != 0 {
 			fssh.LogResult(attachTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				attachTagCat, masterIp, err)
+				logsafe.Cmd(attachTagCat), masterIp, err)
 		}
 		return nil
 	}
@@ -179,12 +180,12 @@ func detachTagCreatedOnPreferredDatastore(masterIp string, sshClientConfig *ssh.
 		detachTagCat = govcLoginCmdForMultiVC(clientIndex) +
 			"govc tags.detach -c " + preferredDSCat + " " + tagName + " " + "'" + datastore + "'"
 	}
-	framework.Logf("cmd to detach the tag assigned to preferred datastore: %s ", detachTagCat)
+	framework.Logf("cmd to detach the tag assigned to preferred datastore: %s ", logsafe.Cmd(detachTagCat))
 	detachTagCatRes, err := sshExec(sshClientConfig, masterIp, detachTagCat)
 	if err != nil && detachTagCatRes.Code != 0 {
 		fssh.LogResult(detachTagCatRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			detachTagCat, masterIp, err)
+			logsafe.Cmd(detachTagCat), masterIp, err)
 	}
 	return nil
 }
@@ -200,12 +201,12 @@ func getListOfSharedDatastoresBetweenVMs(masterIp string, sshClientConfig *ssh.C
 	shareddatastoreListMap := make(map[string]string)
 	for i := 0; i < len(dataCenter); i++ {
 		clusterFolder := govcLoginCmd() + "govc ls " + dataCenter[i].InventoryPath
-		framework.Logf("cmd: %s ", clusterFolder)
+		framework.Logf("cmd: %s ", logsafe.Cmd(clusterFolder))
 		clusterFolderNameResult, err := sshExec(sshClientConfig, masterIp, clusterFolder)
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -220,12 +221,12 @@ func getListOfSharedDatastoresBetweenVMs(masterIp string, sshClientConfig *ssh.C
 	listOfSharedDatastores := govcLoginCmd() +
 		"govc ls " + clusterFolderName + " | xargs -n1 -I% govc object.collect -s % summary.runtime.host | " +
 		"xargs govc datastore.info -H | grep 'Path\\|URL' | tr -s [:space:]"
-	framework.Logf("cmd for fetching list of shared datastores: %s ", listOfSharedDatastores)
+	framework.Logf("cmd for fetching list of shared datastores: %s ", logsafe.Cmd(listOfSharedDatastores))
 	result, err := sshExec(sshClientConfig, masterIp, listOfSharedDatastores)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			listOfSharedDatastores, masterIp, err)
+			logsafe.Cmd(listOfSharedDatastores), masterIp, err)
 	}
 	sharedDatastoreList := strings.Split(result.Stdout, "\n")
 	for i := 0; i < len(sharedDatastoreList)-1; i = i + 2 {
@@ -253,12 +254,12 @@ func getListOfDatastoresByClusterName(masterIp string, sshClientConfig *ssh.Clie
 			"govc object.collect -s -d ' ' " + cluster + " host | xargs govc datastore.info -H | " +
 			"grep 'Path\\|URL' | tr -s [:space:]"
 	}
-	framework.Logf("cmd : %s ", datastoreListByCluster)
+	framework.Logf("cmd : %s ", logsafe.Cmd(datastoreListByCluster))
 	result, err := sshExec(sshClientConfig, masterIp, datastoreListByCluster)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			datastoreListByCluster, masterIp, err)
+			logsafe.Cmd(datastoreListByCluster), masterIp, err)
 	}
 	datastoreList := strings.Split(result.Stdout, "\n")
 	for i := 0; i < len(datastoreList)-1; i = i + 2 {
@@ -519,12 +520,12 @@ func deleteTagCreatedForPreferredDatastore(masterIp string, sshClientConfig *ssh
 		} else {
 			deleteTagCat = govcLoginCmdForMultiVC(i) + "govc tags.rm -f -c " + preferredDSCat + " " + tagName[i]
 		}
-		framework.Logf("Deleting tag created for preferred datastore: %s ", deleteTagCat)
+		framework.Logf("Deleting tag created for preferred datastore: %s ", logsafe.Cmd(deleteTagCat))
 		deleteTagCatRes, err := sshExec(sshClientConfig, masterIp, deleteTagCat)
 		if err != nil && deleteTagCatRes.Code != 0 {
 			fssh.LogResult(deleteTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteTagCat, masterIp, err)
+				logsafe.Cmd(deleteTagCat), masterIp, err)
 		}
 	}
 	return nil
@@ -541,14 +542,14 @@ func createTagForPreferredDatastore(masterIp string, sshClientConfig *ssh.Client
 		} else {
 			createTagCat = govcLoginCmdForMultiVC(i) +
 				"govc tags.create -d '" + preferredTagDesc + "' -c " + preferredDSCat + " " + tagName[i]
-			framework.Logf("%q", createTagCat)
+			framework.Logf("%q", logsafe.Cmd(createTagCat))
 		}
-		framework.Logf("Creating tag for preferred datastore: %s ", createTagCat)
+		framework.Logf("Creating tag for preferred datastore: %s ", logsafe.Cmd(createTagCat))
 		createTagCatRes, err := sshExec(sshClientConfig, masterIp, createTagCat)
 		if err != nil && createTagCatRes.Code != 0 {
 			fssh.LogResult(createTagCatRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				createTagCat, masterIp, err)
+				logsafe.Cmd(createTagCat), masterIp, err)
 		}
 	}
 	return nil
@@ -681,7 +682,7 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusFolderTemp = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -699,12 +700,12 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 			listWokerVms = govcLoginCmdForMultiVC(itr) + "govc ls " + clusterFolderName + " | grep " +
 				workerNodeAlias + "-.*worker"
 		}
-		framework.Logf("cmd : %s ", listWokerVms)
+		framework.Logf("cmd : %s ", logsafe.Cmd(listWokerVms))
 		result, err := sshExec(sshClientConfig, masterIp, listWokerVms)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				listWokerVms, masterIp, err)
+				logsafe.Cmd(listWokerVms), masterIp, err)
 		}
 		vMList := strings.Split(result.Stdout, "\n")
 		for i := 0; i < len(vMList)-1; i++ {
@@ -715,12 +716,12 @@ func fetchWorkerNodeVms(masterIp string, sshClientConfig *ssh.ClientConfig, data
 		} else {
 			listvCLSVms = govcLoginCmdForMultiVC(itr) + "govc ls " + clusterFolderName + "/vCLS"
 		}
-		framework.Logf("cmd : %s ", listvCLSVms)
+		framework.Logf("cmd : %s ", logsafe.Cmd(listvCLSVms))
 		listvCLSVmsRes, err := sshExec(sshClientConfig, masterIp, listvCLSVms)
 		if err != nil && listvCLSVmsRes.Code != 0 {
 			fssh.LogResult(listvCLSVmsRes)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				listvCLSVms, masterIp, err)
+				logsafe.Cmd(listvCLSVms), masterIp, err)
 		}
 		vCLSVMList := strings.Split(listvCLSVmsRes.Stdout, "\n")
 		for i := 0; i < len(vCLSVMList)-1; i++ {
@@ -758,12 +759,12 @@ func migrateVmsFromDatastore(masterIp string, sshClientConfig *ssh.ClientConfig,
 			migrateVm = govcLoginCmdForMultiVC(itr) + "govc vm.migrate -ds " + destDatastore + " " +
 				vMsToMigrate[i]
 		}
-		framework.Logf("cmd : %s ", migrateVm)
+		framework.Logf("cmd : %s ", logsafe.Cmd(migrateVm))
 		migrateVmRes, err := sshExec(sshClientConfig, masterIp, migrateVm)
 		if err != nil && migrateVmRes.Code != 0 {
 			fssh.LogResult(migrateVmRes)
 			return false, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				migrateVm, masterIp, err)
+				logsafe.Cmd(migrateVm), masterIp, err)
 		}
 	}
 	return true, nil
@@ -783,12 +784,12 @@ func preferredDatastoreInMaintenanceMode(masterIp string, sshClientConfig *ssh.C
 		} else {
 			enableDrsModeCmd = govcLoginCmdForMultiVC(itr) + "govc datastore.cluster.change -drs-mode automated"
 		}
-		framework.Logf("Enable drs mode: %s ", enableDrsModeCmd)
+		framework.Logf("Enable drs mode: %s ", logsafe.Cmd(enableDrsModeCmd))
 		enableDrsMode, err := sshExec(sshClientConfig, masterIp, enableDrsModeCmd)
 		if err != nil && enableDrsMode.Code != 0 {
 			fssh.LogResult(enableDrsMode)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				enableDrsModeCmd, masterIp, err)
+				logsafe.Cmd(enableDrsModeCmd), masterIp, err)
 		}
 		if !multivc {
 			putDatastoreInMMmodeCmd = govcLoginCmd() +
@@ -797,12 +798,12 @@ func preferredDatastoreInMaintenanceMode(masterIp string, sshClientConfig *ssh.C
 			putDatastoreInMMmodeCmd = govcLoginCmdForMultiVC(itr) +
 				"govc datastore.maintenance.enter -ds " + datastoreName
 		}
-		framework.Logf("Enable drs mode: %s ", putDatastoreInMMmodeCmd)
+		framework.Logf("Enable drs mode: %s ", logsafe.Cmd(putDatastoreInMMmodeCmd))
 		putDatastoreInMMmodeRes, err := sshExec(sshClientConfig, masterIp, putDatastoreInMMmodeCmd)
 		if err != nil && putDatastoreInMMmodeRes.Code != 0 {
 			fssh.LogResult(putDatastoreInMMmodeRes)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				putDatastoreInMMmodeCmd, masterIp, err)
+				logsafe.Cmd(putDatastoreInMMmodeCmd), masterIp, err)
 		}
 	}
 	return nil
@@ -822,12 +823,12 @@ func exitDatastoreFromMaintenanceMode(masterIp string, sshClientConfig *ssh.Clie
 		exitMmMode = govcLoginCmdForMultiVC(itr) +
 			" govc datastore.maintenance.exit -ds " + datastoreName
 	}
-	framework.Logf("Exit maintenance mode: %s ", exitMmMode)
+	framework.Logf("Exit maintenance mode: %s ", logsafe.Cmd(exitMmMode))
 	exitMmModeMMmodeRes, err := sshExec(sshClientConfig, masterIp, exitMmMode)
 	if err != nil && exitMmModeMMmodeRes.Code != 0 {
 		fssh.LogResult(exitMmModeMMmodeRes)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			exitMmMode, masterIp, err)
+			logsafe.Cmd(exitMmMode), masterIp, err)
 	}
 	return nil
 }

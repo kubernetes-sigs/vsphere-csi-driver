@@ -554,6 +554,7 @@ func ReadConfig(ctx context.Context, config io.Reader) (*Config, error) {
 	}
 	cfg := &Config{}
 	if err := gcfg.FatalOnly(gcfg.ReadInto(cfg, config)); err != nil {
+		err = redactConfigParseError(err)
 		log.Errorf("error while reading config file: %+v", err)
 		return nil, err
 	}
@@ -662,7 +663,7 @@ func ReadGCConfig(ctx context.Context, config io.Reader) (*Config, error) {
 	}
 	cfg := &Config{}
 	if err := gcfg.FatalOnly(gcfg.ReadInto(cfg, config)); err != nil {
-		return nil, err
+		return nil, redactConfigParseError(err)
 	}
 	if err := buildVirtualCenterMap(ctx, cfg); err != nil {
 		return nil, err
@@ -886,6 +887,10 @@ func GetSessionUserAgent(ctx context.Context) (string, error) {
 	return useragent, nil
 }
 
+// redactedValue is the fixed placeholder written in place of sensitive fields. It is deliberately
+// independent of the secret's length so that logs do not reveal how long a credential is.
+const redactedValue = "****"
+
 // String returns a string representation of VirtualCenterConfig with sensitive fields redacted
 func (vc VirtualCenterConfig) String() string {
 	val := reflect.ValueOf(vc)
@@ -897,13 +902,57 @@ func (vc VirtualCenterConfig) String() string {
 		value := val.Field(i)
 
 		if field.Tag.Get("sensitive") == "true" {
-			fields = append(fields, fmt.Sprintf("%s:%s", field.Name, strings.Repeat("*", value.Len())))
+			// An empty credential is shown as empty, so a log can still tell an unset credential
+			// (for example with a VSphereServiceAccount) from a present one. Only a value is masked.
+			masked := ""
+			if value.Len() > 0 {
+				masked = redactedValue
+			}
+			fields = append(fields, fmt.Sprintf("%s:%s", field.Name, masked))
 		} else {
 			fields = append(fields, fmt.Sprintf("%s:%v", field.Name, value.Interface()))
 		}
 	}
 
 	return fmt.Sprintf("{%s}", strings.Join(fields, " "))
+}
+
+// String returns a string representation of Config with the vCenter credentials in the Global
+// section redacted, so that logging a whole Config (for example with %v or %+v) cannot leak them.
+// Per-vCenter credentials live in VirtualCenterConfig, which redacts itself.
+func (c Config) String() string {
+	// plain has Config's fields but none of its methods, which avoids recursing into String.
+	type plain Config
+	if c.Global.User != "" {
+		c.Global.User = redactedValue
+	}
+	if c.Global.Password != "" {
+		c.Global.Password = redactedValue
+	}
+	return fmt.Sprintf("%+v", plain(c))
+}
+
+// redactConfigParseError returns err with any configuration value removed from its message.
+//
+// gcfg reports a value that does not fit its field's type (a bool, an int, a duration, ...) by
+// quoting the value, for example: failed to parse bool `abc` at section "Global", variable
+// "insecure-flag". The config file also holds the vCenter password, so a value misplaced into a
+// typed field would be written to the log in clear text. Only the " at section ..." location is
+// kept. Every other error is returned unchanged and so keeps its real cause: syntax errors carry a
+// "line:column:" position and fixed text, "can't store data at section ..." names an unknown key,
+// and I/O errors from reading the file carry the path. None of those quote a value.
+func redactConfigParseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "failed to parse") {
+		return err
+	}
+	if i := strings.LastIndex(msg, " at section "); i >= 0 {
+		return fmt.Errorf("invalid value in config file%s", msg[i:])
+	}
+	return fmt.Errorf("failed to parse config file")
 }
 
 // GetCSINamespace returns the namespace in which CSI driver is installed

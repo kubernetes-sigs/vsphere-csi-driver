@@ -7,6 +7,7 @@ import (
 
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/stretchr/testify/assert"
+	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sinformers "k8s.io/client-go/informers"
 	testclient "k8s.io/client-go/kubernetes/fake"
@@ -244,4 +245,29 @@ func TestInformerManager_AddSnapshotListener(t *testing.T) {
 		assert.Contains(tt, deletedSnapshots, "snap1", "Delete handler should track snapshot")
 		mu.Unlock()
 	})
+}
+
+func TestInitPodInformerStripsManagedFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := testclient.NewClientset(&v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "app-0",
+		Namespace: "tenant-a",
+		ManagedFields: []metav1.ManagedFieldsEntry{
+			{Manager: "kube-controller-manager", Operation: metav1.ManagedFieldsOperationUpdate},
+		},
+	}})
+	im := NewInformerFromFactory(ctx, client, k8sinformers.NewSharedInformerFactory(client, 0))
+
+	im.InitPodInformer(ctx)
+	informer := im.podInformer
+	im.InitPodInformer(ctx)
+	assert.Same(t, informer, im.podInformer, "InitPodInformer is idempotent")
+
+	if !assert.NotNil(t, im.Listen(), "the Pod informer cache syncs") {
+		return
+	}
+	pod, err := im.GetPodLister().Pods("tenant-a").Get("app-0")
+	assert.NoError(t, err)
+	assert.Nil(t, pod.ManagedFields, "managedFields are stripped from the cached Pod")
 }

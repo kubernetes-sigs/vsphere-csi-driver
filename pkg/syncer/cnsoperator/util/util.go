@@ -33,10 +33,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
@@ -51,29 +51,12 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
-var virtualNetworkGVR = schema.GroupVersionResource{
-	Group:    "vmware.com",
-	Version:  "v1alpha1",
-	Resource: "virtualnetworks",
-}
-
-var networkInfoGVR = schema.GroupVersionResource{
-	Group:    "crd.nsx.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "networkinfos",
-}
-
-var namespaceNetworkInfoGVR = schema.GroupVersionResource{
-	Group:    "nsx.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "namespacenetworkinfos",
-}
-
-var networkSettingsGVR = schema.GroupVersionResource{
-	Group:    "netoperator.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "networksettings",
-}
+var (
+	virtualNetworkGVR       = apigate.VirtualNetworksGVR
+	networkInfoGVR          = apigate.NetworkInfosGVR
+	namespaceNetworkInfoGVR = apigate.NamespaceNetworkInfosGVR
+	networkSettingsGVR      = apigate.NetworkSettingsGVR
+)
 
 const (
 	snatIPAnnotation = "ncp/snat_ip"

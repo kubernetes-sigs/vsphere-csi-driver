@@ -34,15 +34,19 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
+	discoveryfake "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -393,8 +397,16 @@ func TestMigrationCRGVR(t *testing.T) {
 // resetMigrationStateForTest clears global maps and seam overrides so tests
 // don't leak state to one another. Always call via t.Cleanup so even failing
 // tests restore production defaults.
+// resetMigrationServedCache forgets every cached "not served" answer.
+func resetMigrationServedCache() {
+	migrationServedMu.Lock()
+	defer migrationServedMu.Unlock()
+	migrationNotServedAt = map[schema.GroupVersionResource]time.Time{}
+}
+
 func resetMigrationStateForTest(t *testing.T) {
 	t.Helper()
+	resetMigrationServedCache()
 	activeMigrationsMu.Lock()
 	for k, m := range activeMigrations {
 		if m != nil && m.cancel != nil {
@@ -409,6 +421,9 @@ func resetMigrationStateForTest(t *testing.T) {
 	origK8s := migrationK8sNewClient
 	origInit := migrationInitVolumeInfoService
 	origGetter := migrationDynamicClientGetter
+	origDiscGetter := migrationDiscoveryClientGetter
+	origServed := migrationCRServed
+	origServedTTL := migrationServedCacheTTL
 	origHandle := migrationHandleStoragePolicyChange
 	origResolve := migrationResolveTargetPolicyID
 	origInterval := migrationPollInterval
@@ -430,6 +445,10 @@ func resetMigrationStateForTest(t *testing.T) {
 		migrationK8sNewClient = origK8s
 		migrationInitVolumeInfoService = origInit
 		migrationDynamicClientGetter = origGetter
+		migrationDiscoveryClientGetter = origDiscGetter
+		migrationCRServed = origServed
+		migrationServedCacheTTL = origServedTTL
+		resetMigrationServedCache()
 		migrationHandleStoragePolicyChange = origHandle
 		migrationResolveTargetPolicyID = origResolve
 		migrationPollInterval = origInterval
@@ -1152,14 +1171,14 @@ func TestGetMigrationCR(t *testing.T) {
 	t.Run("fetches an existing VolumeMigration CR", func(t *testing.T) {
 		scheme := runtime.NewScheme()
 		gvr := schema.GroupVersionResource{
-			Group:    common.MobilityOperatorGroup,
-			Version:  common.MobilityOperatorVersion,
-			Resource: common.MobilityOperatorVolumeResource,
+			Group:    apigate.VolumeMigrationsGVR.Group,
+			Version:  apigate.VolumeMigrationsGVR.Version,
+			Resource: apigate.VolumeMigrationsGVR.Resource,
 		}
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(schema.GroupVersionKind{
-			Group:   common.MobilityOperatorGroup,
-			Version: common.MobilityOperatorVersion,
+			Group:   apigate.VolumeMigrationsGVR.Group,
+			Version: apigate.VolumeMigrationsGVR.Version,
 			Kind:    common.MigrationCRKindVolume,
 		})
 		obj.SetNamespace("ns")
@@ -1659,9 +1678,9 @@ func TestStartMigrationWatcher(t *testing.T) {
 	// mutate mid-test to drive the watcher's state transitions.
 	scheme := runtime.NewScheme()
 	gvr := schema.GroupVersionResource{
-		Group:    common.MobilityOperatorGroup,
-		Version:  common.MobilityOperatorVersion,
-		Resource: common.MobilityOperatorVolumeResource,
+		Group:    apigate.VolumeMigrationsGVR.Group,
+		Version:  apigate.VolumeMigrationsGVR.Version,
+		Resource: apigate.VolumeMigrationsGVR.Resource,
 	}
 
 	// makeCRAt builds the VolumeMigration CR at the given generation, targeting
@@ -1669,7 +1688,7 @@ func TestStartMigrationWatcher(t *testing.T) {
 	makeCRAt := func(ready, reason string, generation, observedGeneration int64,
 		specPolicy string) *unstructured.Unstructured {
 		cr := &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": common.MobilityOperatorGroup + "/" + common.MobilityOperatorVersion,
+			"apiVersion": apigate.VolumeMigrationsGVR.Group + "/" + apigate.VolumeMigrationsGVR.Version,
 			"kind":       common.MigrationCRKindVolume,
 			"metadata": map[string]interface{}{"namespace": "ns", "name": "cr-1",
 				"generation": generation},
@@ -1701,11 +1720,30 @@ func TestStartMigrationWatcher(t *testing.T) {
 		return present
 	}
 
+	// crdServed is what the stubbed migrationCRServed answers; servedErr, when
+	// set, is returned instead. setup serves the CRD by default.
+	var servedMu sync.Mutex
+	crdServed, servedErr := true, error(nil)
+	setServed := func(served bool, err error) {
+		servedMu.Lock()
+		defer servedMu.Unlock()
+		crdServed, servedErr = served, err
+	}
+
 	// setup resets global state for a subtest and returns a counter of quota
 	// transfers and a setter for the target policy the watcher resolves.
 	setup := func(t *testing.T) (quotaCalls func() int, setTarget func(string)) {
 		resetMigrationStateForTest(t)
 		migrationPollInterval = 10 * time.Millisecond
+		setServed(true, nil)
+		migrationCRServed = func(_ context.Context, kind string) (bool, error) {
+			if kind != common.MigrationCRKindVolume {
+				t.Errorf("served check for kind %q, want %q", kind, common.MigrationCRKindVolume)
+			}
+			servedMu.Lock()
+			defer servedMu.Unlock()
+			return crdServed, servedErr
+		}
 		volumeInfoService = fakeSvc
 		syncer.cnsOperatorClient = makeFakeCNSClient(watcherSeedCVI.DeepCopy())
 
@@ -1738,10 +1776,16 @@ func TestStartMigrationWatcher(t *testing.T) {
 
 	// startWatcher serves initialCR from a fake dynamic client and starts the
 	// watcher against it.
+	// A nil initialCR starts the watcher with no CR, as when its CRD version is
+	// not served yet.
 	startWatcher := func(t *testing.T, initialCR *unstructured.Unstructured) dynamic.Interface {
 		t.Helper()
+		var objects []runtime.Object
+		if initialCR != nil {
+			objects = append(objects, initialCR)
+		}
 		fakeDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
-			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"}, initialCR)
+			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"}, objects...)
 		migrationDynamicClientGetter = func() (dynamic.Interface, error) { return fakeDyn, nil }
 		startMigrationWatcher(ctx, "ns", "pvc-1", common.MigrationCRKindVolume, "cr-1", syncer)
 		return fakeDyn
@@ -1767,6 +1811,28 @@ func TestStartMigrationWatcher(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		t.Fatalf("watcher did not exit in time")
+	}
+
+	// createCR creates cr in the fake dynamic client the watcher reads.
+	createCR := func(t *testing.T, dyn dynamic.Interface, cr *unstructured.Unstructured) {
+		t.Helper()
+		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, cr, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create CR failed: %v", err)
+		}
+	}
+	// stopWatcher cancels the watcher as removing the annotations does and waits
+	// for its goroutine to return.
+	stopWatcher := func(t *testing.T) {
+		t.Helper()
+		activeMigrationsMu.Lock()
+		done := activeMigrations["ns/pvc-1"].done
+		activeMigrationsMu.Unlock()
+		RemoveMigrationWatcher(ctx, "ns/pvc-1", "PVC migration annotations removed")
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher goroutine did not return after it was cancelled")
+		}
 	}
 
 	cviStatus := func(t *testing.T) cnsvolumeinfov1alpha1.CNSVolumeInfoStatus {
@@ -1942,6 +2008,76 @@ func TestStartMigrationWatcher(t *testing.T) {
 		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionInfeasible)
 	})
 
+	// startWatcherWithoutCR starts the watcher when the migration CR named by
+	// the PVC annotations has already been deleted.
+	startWatcherWithoutCR := func(t *testing.T) {
+		t.Helper()
+		fakeDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme,
+			map[schema.GroupVersionResource]string{gvr: "VolumeMigrationList"})
+		migrationDynamicClientGetter = func() (dynamic.Interface, error) { return fakeDyn, nil }
+		startMigrationWatcher(ctx, "ns", "pvc-1", common.MigrationCRKindVolume, "cr-1", syncer)
+	}
+
+	t.Run("relaunch after Complete with the CR already deleted exits without writing", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("recorded Complete for another target with the CR deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-silver", "policy-uuid-silver")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+	})
+
+	t.Run("recorded Infeasible with the CR deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		startWatcherWithoutCR(t)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+	})
+
+	// makeDeletingCR returns a CR as the API server shows it once the Mobility
+	// Operator has deleted it and its finalizer is still present: generation
+	// was incremented, so Ready (observedGeneration 1) is no longer current.
+	makeDeletingCR := func() *unstructured.Unstructured {
+		cr := makeCRAt("True", "Succeeded", 2, 1, "policy-uuid-gold")
+		cr.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+		cr.SetFinalizers([]string{"volumemigration.mobilityoperator.vmware.com/finalizer"})
+		return cr
+	}
+
+	t.Run("relaunch after Complete with the CR being deleted keeps Complete", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, makeDeletingCR())
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("recorded Infeasible with the CR being deleted -> writes InProgress", func(t *testing.T) {
+		setup(t)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		dyn := startWatcher(t, makeDeletingCR())
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+		if err := dyn.Resource(gvr).Namespace("ns").Delete(ctx, "cr-1", metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("delete CR failed: %v", err)
+		}
+		waitForExit(t)
+	})
+
 	t.Run("recorded Complete but CR is a new generation -> writes InProgress and polls", func(t *testing.T) {
 		setup(t)
 		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
@@ -2043,6 +2179,321 @@ func TestStartMigrationWatcher(t *testing.T) {
 			t.Fatalf("delete CR failed: %v", err)
 		}
 		waitForExit(t)
+	})
+
+	// An annotated PVC found at startup during an upgrade, before
+	// mobility-operator serves v1alpha4: the 404 is not a deleted CR.
+	t.Run("CRD version not served -> keeps polling, then propagates once served", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+
+		if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
+			metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create CR failed: %v", err)
+		}
+		setServed(true, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
+	})
+
+	// The version becomes served between the 404 and the discovery check: the
+	// CR exists, so the watcher must read it again rather than exit.
+	t.Run("version served right after the 404 -> CR is read again and propagated", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		var once sync.Once
+		migrationCRServed = func(ctx context.Context, _ string) (bool, error) {
+			once.Do(func() {
+				dyn, err := migrationDynamicClientGetter()
+				if err != nil {
+					t.Errorf("dynamic client: %v", err)
+					return
+				}
+				if _, err := dyn.Resource(gvr).Namespace("ns").Create(ctx, makeCR("True", "Succeeded"),
+					metav1.CreateOptions{}); err != nil {
+					t.Errorf("create CR failed: %v", err)
+				}
+			})
+			return true, nil
+		}
+		startWatcher(t, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
+	})
+
+	t.Run("CRD served but CR missing -> watcher exits", func(t *testing.T) {
+		setup(t)
+		startWatcher(t, nil)
+		waitForExit(t)
+	})
+
+	t.Run("served check fails -> keeps polling", func(t *testing.T) {
+		setup(t)
+		setServed(false, errors.New("connection refused"))
+		startWatcher(t, nil)
+		keepsPolling(t)
+
+		setServed(true, nil)
+		waitForExit(t)
+	})
+
+	t.Run("CRD version not served, then annotations removed -> watcher stops", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		startWatcher(t, nil)
+		keepsPolling(t)
+		stopWatcher(t)
+	})
+
+	// The syncer restarts during an upgrade, before mobility-operator serves the
+	// version. The CR cannot confirm the recorded results, so they are left as
+	// they are until it can.
+	t.Run("not served, Complete recorded -> left as is, then confirmed once served", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCR("True", "Succeeded"))
+		setServed(true, nil)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("not served, Complete recorded, new generation once served -> InProgress and polls", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCRAt("True", "Succeeded", 2, 1, "policy-uuid-gold"))
+		setServed(true, nil)
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-gold")
+
+		updateCR(t, dyn, makeCRAt("True", "Succeeded", 2, 2, "policy-uuid-gold"))
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+	})
+
+	t.Run("not served, Complete recorded, CR deleted before served -> keeps Complete", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+
+		setServed(true, nil)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+		if quotaCalls() != 0 {
+			t.Fatalf("quota transfer called %d times, want 0", quotaCalls())
+		}
+	})
+
+	t.Run("not served, Infeasible recorded -> left as is, then propagates once served", func(t *testing.T) {
+		quotaCalls, _ := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionInfeasible, "policy-uuid-gold", "policy-uuid-silver")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionInfeasible)
+
+		createCR(t, dyn, makeCR("True", "Succeeded"))
+		setServed(true, nil)
+		waitForExit(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold")
+		if quotaCalls() != 1 {
+			t.Fatalf("quota transfer called %d times, want 1", quotaCalls())
+		}
+	})
+
+	// A failed discovery check after the 404 cannot tell a deleted CR from an
+	// unserved version either.
+	t.Run("served check fails, Complete recorded -> left as is", func(t *testing.T) {
+		setup(t)
+		setServed(false, errors.New("connection refused"))
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		dyn := startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		createCR(t, dyn, makeCR("True", "Succeeded"))
+		setServed(true, nil)
+		waitForExit(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+	})
+
+	// The target is resolved again while waiting: a recorded result for the old
+	// target no longer applies.
+	t.Run("not served, target changes while waiting -> InProgress for the new target", func(t *testing.T) {
+		_, setTarget := setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+
+		setTarget("policy-uuid-silver")
+		keepsPolling(t)
+		assertCondition(t, cnsvolumeinfov1alpha1.MigrationConditionInProgress, "policy-uuid-silver")
+		stopWatcher(t)
+	})
+
+	t.Run("not served, Complete recorded, annotations removed while waiting -> stops", func(t *testing.T) {
+		setup(t)
+		setServed(false, nil)
+		seedRecorded(cnsvolumeinfov1alpha1.MigrationConditionComplete, "policy-uuid-gold", "policy-uuid-gold")
+		startWatcher(t, nil)
+		keepsPolling(t)
+		stopWatcher(t)
+		assertUnchanged(t, cnsvolumeinfov1alpha1.MigrationConditionComplete)
+	})
+}
+
+// TestMigrationCRResourceServed covers the discovery check the watcher uses to
+// tell a deleted CR apart from a CRD version that is not served yet.
+func TestMigrationCRResourceServed(t *testing.T) {
+	ctx := context.Background()
+	gv := apigate.VolumeMigrationsGVR.GroupVersion().String()
+	servedList := []*metav1.APIResourceList{{
+		GroupVersion: gv,
+		APIResources: []metav1.APIResource{{Name: apigate.VolumeMigrationsGVR.Resource}},
+	}}
+	newDisc := func(t *testing.T, resources []*metav1.APIResourceList) *discoveryfake.FakeDiscovery {
+		t.Helper()
+		resetMigrationStateForTest(t)
+		disc := &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{}}
+		disc.Resources = resources
+		migrationDiscoveryClientGetter = func() (discovery.DiscoveryInterface, error) { return disc, nil }
+		return disc
+	}
+
+	t.Run("not served is cached for the TTL", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		for i := 0; i < 3; i++ {
+			served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+			if err != nil || served {
+				t.Fatalf("call %d: served=%v err=%v, want false, nil", i, served, err)
+			}
+		}
+		if n := len(disc.Actions()); n != 1 {
+			t.Fatalf("discovery called %d times, want 1 while the answer is cached", n)
+		}
+	})
+
+	t.Run("not served is checked again after the TTL, and served is seen", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		migrationServedCacheTTL = 0
+		if served, _ := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); served {
+			t.Fatal("served=true, want false")
+		}
+		disc.Resources = servedList
+		served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+		if err != nil || !served {
+			t.Fatalf("served=%v err=%v, want true, nil", served, err)
+		}
+	})
+
+	t.Run("served is never cached", func(t *testing.T) {
+		disc := newDisc(t, servedList)
+		for i := 0; i < 2; i++ {
+			if served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err != nil || !served {
+				t.Fatalf("call %d: served=%v err=%v, want true, nil", i, served, err)
+			}
+		}
+		if n := len(disc.Actions()); n != 2 {
+			t.Fatalf("discovery called %d times, want 2", n)
+		}
+	})
+
+	t.Run("discovery error is returned and not cached", func(t *testing.T) {
+		disc := newDisc(t, servedList)
+		disc.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("connection refused")
+		})
+		if _, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err == nil {
+			t.Fatal("expected an error")
+		}
+		migrationServedMu.Lock()
+		n := len(migrationNotServedAt)
+		migrationServedMu.Unlock()
+		if n != 0 {
+			t.Fatalf("an error was cached as not served")
+		}
+	})
+
+	t.Run("discovery client error is returned", func(t *testing.T) {
+		resetMigrationStateForTest(t)
+		migrationDiscoveryClientGetter = func() (discovery.DiscoveryInterface, error) {
+			return nil, errors.New("no config")
+		}
+		if _, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+
+	// Watchers started together for annotated PVCs at startup ask at the same
+	// moment: they must share one discovery request.
+	t.Run("concurrent checks share one discovery request", func(t *testing.T) {
+		disc := newDisc(t, nil)
+		release := make(chan struct{})
+		disc.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+			<-release
+			return false, nil, nil
+		})
+		const callers = 20
+		var started, done sync.WaitGroup
+		results := make(chan bool, callers)
+		started.Add(callers)
+		done.Add(callers)
+		for i := 0; i < callers; i++ {
+			go func() {
+				defer done.Done()
+				started.Done()
+				served, err := migrationCRResourceServed(ctx, common.MigrationCRKindVolume)
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				results <- served
+			}()
+		}
+		started.Wait()
+		// Give every caller time to reach the shared request before it returns.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		done.Wait()
+		close(results)
+		for served := range results {
+			if served {
+				t.Fatal("served=true, want false")
+			}
+		}
+		if n := len(disc.Actions()); n != 1 {
+			t.Fatalf("discovery called %d times, want 1 for concurrent callers", n)
+		}
+	})
+
+	t.Run("unsupported kind is an error", func(t *testing.T) {
+		newDisc(t, servedList)
+		if _, err := migrationCRResourceServed(ctx, "Bogus"); err == nil {
+			t.Fatal("expected an error")
+		}
 	})
 }
 

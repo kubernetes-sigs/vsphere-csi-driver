@@ -472,6 +472,15 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				"volume content source %q is a guest NFS snapshot or volume; it can only be restored or "+
 					"cloned with a StorageClass that sets the \"server\" parameter", srcID)
 		}
+		// Only guest NFS volumes can be cloned. CLONE_VOLUME is advertised for them, so the
+		// external-provisioner passes a PVC data source through to this path too; without this check
+		// it would be ignored below unless the block volume snapshot feature is on, and the
+		// provisioner would delete the empty volume created in place of the clone and try again.
+		if src := req.GetVolumeContentSource().GetVolume(); src != nil {
+			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+				"cannot clone volume %q: cloning is supported only for guest NFS volumes, whose StorageClass "+
+					"sets the \"server\" parameter", src.GetVolumeId())
+		}
 		isFileVolumeRequest := common.IsFileVolumeRequest(ctx, req.GetVolumeCapabilities())
 		if isFileVolumeRequest {
 			volumeType = prometheus.PrometheusFileVolumeType
@@ -807,6 +816,16 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 			}
 		}
 
+		// When CNS cannot create the linked clone that the guest PVC asks for, the supervisor creates a full clone and
+		// records that on the supervisor PVC, which keeps its linked clone annotation. The volume is then not a linked
+		// clone, and its PV must not carry the linked clone attribute: it would block deleting the VolumeSnapshot that
+		// the full clone was created from, for as long as the PV exists.
+		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) {
+			log.Infof("CreateVolume: the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
+				"not adding the linked clone attribute to the volume", pvcNamespace, pvcName)
+			isLinkedCloneRequest = false
+		}
+
 		if isLinkedCloneRequest {
 			// Add a linked clone attribute to PV to be able to determine the volume is a LinkedClone even if the PVC
 			// is deleted.
@@ -1067,6 +1086,9 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		if IsGuestNFSVolumeID(req.GetVolumeId()) {
 			volumeType = prometheus.PrometheusFileVolumeType
 			return publishGuestNFSVolume(ctx, req)
+		}
+		if err := unprefixedGuestNFSVolumeError(ctx, req.GetVolumeId(), req.GetVolumeContext()); err != nil {
+			return nil, csifault.CSIInvalidArgumentFault, err
 		}
 
 		// File volumes support
@@ -2187,6 +2209,14 @@ func (c *controller) ControllerGetCapabilities(ctx context.Context, req *csi.Con
 		localControllerCaps = append(localControllerCaps,
 			csi.ControllerServiceCapability_RPC_LIST_VOLUMES,
 			csi.ControllerServiceCapability_RPC_LIST_VOLUMES_PUBLISHED_NODES)
+	}
+
+	// CLONE_VOLUME is advertised only while the guest-nfs-volume FSS is on, because only guest NFS
+	// volumes can be cloned: without it, external-provisioner itself refuses a PVC data source, as
+	// it always has for clusters that do not use guest NFS. external-provisioner reads it once at
+	// startup, so a change to the FSS reaches it only after the controller pod restarts.
+	if isGuestNFSEnabled(ctx) {
+		localControllerCaps = append(localControllerCaps, csi.ControllerServiceCapability_RPC_CLONE_VOLUME)
 	}
 
 	for _, cap := range localControllerCaps {

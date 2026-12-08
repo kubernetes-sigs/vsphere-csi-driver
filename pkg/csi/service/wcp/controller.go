@@ -159,12 +159,15 @@ type snapshotLockManager struct {
 type controller struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedSnapshotMetadataServer
-	authMgr          common.AuthorizationService
-	topologyMgr      commoncotypes.ControllerTopologyService
-	k8sClient        kubernetes.Interface
-	dynamicClient    dynamic.Interface
-	cbtClient        ctrlclient.Client
-	namespaceLister  corelisters.NamespaceLister
+	authMgr         common.AuthorizationService
+	topologyMgr     commoncotypes.ControllerTopologyService
+	k8sClient       kubernetes.Interface
+	dynamicClient   dynamic.Interface
+	cbtClient       ctrlclient.Client
+	namespaceLister corelisters.NamespaceLister
+	// podLister serves the consumer Pod lookup of host-local WaitForFirstConsumer provisioning
+	// with PodVM v2 from a shared informer cache instead of a namespace-wide LIST per request.
+	podLister        corelisters.PodLister
 	fileVolumeClient ctrlclient.Client
 	manager          *common.Manager
 	snapshotLockMgr  *snapshotLockManager
@@ -402,6 +405,18 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		}
 		c.namespaceLister = im.GetNamespaceLister()
 		log.Info("Namespace informer for FVS initialized")
+	}
+
+	if isHostLocalStorageAndPodVMV2Enabled(ctx) {
+		im := k8s.NewInformer(ctx, c.k8sClient)
+		im.InitPodInformer(ctx)
+		// Listen waits for every registered informer, including the Pod informer, to sync and
+		// returns nil if the wait is stopped first.
+		if im.Listen() == nil {
+			return logger.LogNewErrorf(log, "host-local placement Pod informer cache sync failed")
+		}
+		c.podLister = im.GetPodLister()
+		log.Info("Pod informer for host-local placement initialized")
 	}
 
 	vc, err := common.GetVCenter(ctx, c.manager)
@@ -708,6 +723,8 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		// snapshotSourceHostMoRef is the ESX host that exclusively mounts the datastore of the
 		// snapshot's source volume, when restoring from a host-local volume. The restore is a disk
 		// copy that only that host can run, so the candidate host set is narrowed to it below.
+		// With HostLocalStorage + PodVM v2 it is also set for a linked clone, which CNS places on
+		// the source datastore.
 		snapshotSourceHostMoRef *types.ManagedObjectReference
 	)
 	linkedCloneSupportEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneSupport)
@@ -752,6 +769,24 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			isHostLocalRequest = strings.EqualFold(req.Parameters[paramName], "true")
 		case common.AttributeHostLocalTopology:
 			hostLocalTopology = req.Parameters[paramName]
+		}
+	}
+
+	// A retry of a linked clone request, for a PVC that fell back to a full clone, still asks for a linked clone. The
+	// full clone may already exist, and the idempotency feature then returns it for this request: treated as a
+	// linked clone, it would get the linked clone attribute and CnsVolumeInfo. So repeat the full clone request that
+	// the fallback made, which does not ask for a linked clone. This does not depend on the feature state that gates the
+	// fallback: a PVC that fell back before it was switched off still holds a full clone.
+	if isLinkedCloneRequest {
+		fellBack, err := c.isLinkedCloneFallbackRecorded(ctx, pvcName, pvcNamespace)
+		if err != nil {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+				"failed to determine if PVC %s/%s fell back to a full clone. Error: %+v", pvcNamespace, pvcName, err)
+		}
+		if fellBack {
+			log.Infof("PVC %s/%s fell back to a full clone, creating volume %q as a full clone",
+				pvcNamespace, pvcName, req.Name)
+			return c.createBlockVolume(ctx, fullCloneRequest(req), isWorkloadDomainIsolationEnabled, clusterMoIds)
 		}
 	}
 
@@ -884,6 +919,17 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			}
 			if linkedCloneDatastores != nil {
 				sharedDatastores = linkedCloneDatastores
+				if isHostLocalPodVMV2Request {
+					// CNS places a linked clone on its source datastore and is given no hosts. Narrow
+					// the candidates to the host that mounts that datastore, so a request whose
+					// topology or placement excludes that host fails before the clone is created
+					// rather than in the result check, which would have to delete it.
+					snapshotSourceHostMoRef, err = getHostExclusiveDatastoreHost(ctx, linkedCloneDatastores[0],
+						req.GetVolumeContentSource().GetSnapshot().GetSnapshotId())
+					if err != nil {
+						return nil, csifault.CSIInternalFault, err
+					}
+				}
 			} else {
 				snapshotSourceHostMoRef, err = c.getSnapshotSourceHostToPinPlacement(ctx, req)
 				if err != nil {
@@ -1263,7 +1309,7 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 		if isHostLocalPodVMV2Request {
 			// A VirtualNode identifies a cluster, so a WaitForFirstConsumer claim needs the
 			// scheduler's committed host; a bound claim keeps its PV's host pin.
-			hostMoRefs, err = constrainToPodPlacement(ctx, c.k8sClient, c.readPodVMPlacement,
+			hostMoRefs, err = constrainToPodPlacement(ctx, c.k8sClient, c.podLister, c.readPodVMPlacement,
 				vc.Client.ServiceContent.About.InstanceUuid, pvcNamespace, pvcName, hostMoRefs, hostLocalHosts)
 			if err != nil {
 				placementStatus, ok := status.FromError(err)
@@ -1359,6 +1405,37 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			c.manager, &createVolumeSpec, candidateDatastores, []string{}, createVolumeOpts, nil)
 	}
 	if err != nil {
+		if isLinkedCloneRequest && cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+			// The fallback is behind a feature state, which is off by default. Fail the request when it is off, as it did
+			// before the fallback existed. Switching it off only stops new fallbacks: the check for a PVC that already
+			// fell back, above, does not depend on it.
+			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback) {
+				log.Warnf("linked clone is not supported for volume %q, and the %q feature state is off, so no full "+
+					"clone is created instead. Reason: %v", req.Name, common.LinkedCloneFullCloneFallback, err)
+				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to create volume. Error: %+v", err)
+			}
+			// CNS cannot create this volume as a linked clone: for example the storage policy uses encryption or a
+			// VMFS "Reserve space" or "Fully initialized" allocation, or no host supports linked clones. Whoever asks
+			// for a linked clone cannot know beforehand whether it is supported, so create a full clone of the
+			// snapshot instead of failing the request.
+			//
+			// Record the decision on the PVC before the full clone is created: the retries of this request, which still
+			// ask for a linked clone, must create the full clone again and not treat it as a linked clone. If it cannot
+			// be recorded, fail the request: nothing was created yet, so the retry tries the linked clone again.
+			//
+			// Repeat the request without the linked clone parameter: this chooses the datastores and hosts for a full
+			// clone, and the volume is not recorded as a linked clone. That request is not a linked clone request, so
+			// it cannot fall back again. If the full clone fails too, its error is returned.
+			log.Warnf("linked clone is not supported for volume %q, creating a full clone instead. Reason: %v",
+				req.Name, err)
+			if recordErr := c.recordLinkedCloneFallback(ctx, pvcName, pvcNamespace); recordErr != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"linked clone is not supported for volume %q, and the fallback to a full clone could not be "+
+						"recorded on PVC %s/%s. Error: %+v", req.Name, pvcNamespace, pvcName, recordErr)
+			}
+			return c.createBlockVolume(ctx, fullCloneRequest(req), isWorkloadDomainIsolationEnabled, clusterMoIds)
+		}
 		return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 			"failed to create volume. Error: %+v", err)
 	}
@@ -1852,6 +1929,14 @@ func (c *controller) getHostExclusiveSnapshotSourceHost(ctx context.Context,
 			"failed to find the datastore of the source volume of snapshot %q: %v",
 			contentSourceSnapshotID, err)
 	}
+	return getHostExclusiveDatastoreHost(ctx, datastoreInfo, contentSourceSnapshotID)
+}
+
+// getHostExclusiveDatastoreHost returns the ESX host that exclusively mounts the datastore of the
+// snapshot's source volume, or nil when more than one host mounts it.
+func getHostExclusiveDatastoreHost(ctx context.Context, datastoreInfo *cnsvsphere.DatastoreInfo,
+	contentSourceSnapshotID string) (*types.ManagedObjectReference, error) {
+	log := logger.GetLogger(ctx)
 	hostMounts, err := datastoreHostMounts(ctx, datastoreInfo)
 	if err != nil {
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
@@ -1864,13 +1949,13 @@ func (c *controller) getHostExclusiveSnapshotSourceHost(ctx context.Context,
 			contentSourceSnapshotID)
 	}
 	if len(hostMounts) > 1 {
-		log.Debugf("getHostExclusiveSnapshotSourceHost: datastore %q of snapshot %q is mounted by %d "+
+		log.Debugf("getHostExclusiveDatastoreHost: datastore %q of snapshot %q is mounted by %d "+
 			"hosts, placement needs no host constraint", datastoreInfo.Info.Url, contentSourceSnapshotID,
 			len(hostMounts))
 		return nil, nil
 	}
 	sourceHost := hostMounts[0].Key
-	log.Infof("getHostExclusiveSnapshotSourceHost: datastore %q of snapshot %q is exclusive to host %q",
+	log.Infof("getHostExclusiveDatastoreHost: datastore %q of snapshot %q is exclusive to host %q",
 		datastoreInfo.Info.Url, contentSourceSnapshotID, sourceHost.Value)
 	return &sourceHost, nil
 }

@@ -28,6 +28,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // writeRandomDataOnPod runs dd on the given pod and write count in Mib
@@ -178,7 +179,7 @@ func writeDataOnPodInSupervisor(sshClientConfig *ssh.ClientConfig, svcMasterIP s
 		framework.Logf("contains: %v", strings.Contains(res.Stderr, "copied"))
 		if !(strings.Contains(res.Stderr, "copied") || strings.Contains(res.Stderr, "Error from server: \n")) {
 			framework.Failf("couldn't execute command: %s on host: %v , error: %s",
-				cmd, svcMasterIP, err)
+				logsafe.Cmd(cmd), svcMasterIP, err)
 		}
 
 	}

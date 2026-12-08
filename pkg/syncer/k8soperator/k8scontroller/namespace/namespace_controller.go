@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -143,17 +144,85 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 		return err
 	}
 	// Deleting a guest cluster does not change its namespace, so also watch guest clusters (a small number of
-	// objects) and reconcile the namespace of a cluster that is deleting or deleted. Skipped if the Cluster CRD
-	// (VKS) is not installed.
-	if _, err := mgr.GetRESTMapper().RESTMapping(ccV1beta2.GroupVersion.WithKind("Cluster").GroupKind(),
-		ccV1beta2.GroupVersion.Version); err != nil {
-		if meta.IsNoMatchError(err) {
-			log.Infof("Cluster CRD is not installed, not watching guest cluster deletions")
-			return nil
-		}
-		return err
+	// objects) and reconcile the namespace of a cluster that is deleting or deleted.
+	return watchClustersWhenServed(mgr.GetRESTMapper(), mgr, c, clusterSource(mgr))
+}
+
+// clusterWatchRetryInterval is how often the controller checks whether the Cluster kind is served, when it
+// was not served at startup. A variable so tests can shorten it.
+var clusterWatchRetryInterval = 30 * time.Second
+
+// clusterGVK is the guest cluster kind the controller watches.
+var clusterGVK = ccV1beta2.GroupVersion.WithKind("Cluster")
+
+// runnableAdder is the part of manager.Manager that watchClustersWhenServed uses.
+type runnableAdder interface {
+	Add(manager.Runnable) error
+}
+
+// sourceWatcher is the part of controller.Controller that watchClustersWhenServed uses.
+type sourceWatcher interface {
+	Watch(src source.Source) error
+}
+
+// watchClustersWhenServed adds the guest cluster watch src to c. VKS is installed after CSI on greenfield
+// and may upgrade after it, so the Cluster kind may not be served yet. Watching a kind that is not served
+// would fail the controller's cache sync and stop the manager. In that case a manager runnable polls until
+// the kind is served, adds the watch and returns, which ends its goroutine. It also returns when the
+// manager stops. An error other than "no match" fails setup, as before.
+func watchClustersWhenServed(mapper meta.RESTMapper, mgr runnableAdder, c sourceWatcher, src source.Source) error {
+	_, log := logger.GetNewContextWithLogger()
+	served, err := clusterKindServed(mapper)
+	if err != nil {
+		return fmt.Errorf("checking whether %s is served: %w", clusterGVK, err)
 	}
-	err = c.Watch(source.Kind(
+	if served {
+		return c.Watch(src)
+	}
+	log.Infof("%s is not served yet, will watch guest cluster deletions once it is", clusterGVK)
+	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if !waitForClusterKind(ctx, mapper, clusterWatchRetryInterval) {
+			return nil // The manager is stopping.
+		}
+		if err := c.Watch(src); err != nil {
+			return fmt.Errorf("watching %s: %w", clusterGVK, err)
+		}
+		log.Infof("%s is served now, watching guest cluster deletions", clusterGVK)
+		return nil
+	}))
+}
+
+// waitForClusterKind polls every interval until the Cluster kind is served, and returns true, or until ctx
+// ends, and returns false. Errors are logged and retried: the API server may be restarting during an
+// upgrade.
+func waitForClusterKind(ctx context.Context, mapper meta.RESTMapper, interval time.Duration) bool {
+	_, log := logger.GetNewContextWithLogger()
+	err := wait.PollUntilContextCancel(ctx, interval, false, func(context.Context) (bool, error) {
+		served, err := clusterKindServed(mapper)
+		if err != nil {
+			log.Warnf("checking whether %s is served: %v", clusterGVK, err)
+			return false, nil
+		}
+		return served, nil
+	})
+	return err == nil
+}
+
+// clusterKindServed reports whether the Cluster kind is served at the version the controller watches. The
+// manager's RESTMapper reloads the group from discovery on a miss, so a kind installed after startup is
+// found on the next call.
+func clusterKindServed(mapper meta.RESTMapper) (bool, error) {
+	_, err := mapper.RESTMapping(clusterGVK.GroupKind(), clusterGVK.Version)
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// clusterSource returns the watch on guest clusters: it enqueues the namespace of a cluster that is
+// deleting or deleted.
+func clusterSource(mgr manager.Manager) source.Source {
+	return source.Kind(
 		mgr.GetCache(),
 		&ccV1beta2.Cluster{},
 		handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, cc *ccV1beta2.Cluster) []reconcile.Request {
@@ -167,12 +236,7 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 				return isClusterDeleting(e.ObjectNew)
 			},
 			DeleteFunc: func(event.TypedDeleteEvent[*ccV1beta2.Cluster]) bool { return true },
-		}))
-	if err != nil {
-		log.Errorf("failed to watch for changes to Cluster resource with error: %+v", err)
-		return err
-	}
-	return nil
+		})
 }
 
 // blank assignment to verify that ReconcileNamespace implements

@@ -23,22 +23,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 )
 
 // PodVMPlacementGVR identifies the scheduler's placement decision for one Pod.
 //
-// TODO: These types are a local mirror of private.iaas.vmware.com/v1alpha1
-// PodVMPlacement, which is still under review in the Supervisor
-// controller-managers APIs (apis/private/podvm/v1alpha1), and the API group is
-// still Proposed. Replace this mirror with the published types once the CRD
-// merges.
-var PodVMPlacementGVR = schema.GroupVersionResource{
-	Group:    "private.iaas.vmware.com",
-	Version:  "v1alpha1",
-	Resource: "podvmplacements",
-}
+// The types below are a local, read-only mirror of the Supervisor
+// private.iaas.vmware.com/v1alpha1 PodVMPlacement CRD. They model only the
+// fields CSI reads, with the same JSON names as the CRD.
+var PodVMPlacementGVR = apigate.PodVMPlacementsGVR
 
 // PodVMPlacementConsumerCSI is the spec.requiredFeatures consumer value that
 // names CSI.
@@ -80,10 +75,16 @@ type PodVMPlacementTarget struct {
 	// VCenterInstanceUUID is ServiceContent.about.instanceUuid of the vCenter
 	// that manages ClusterMoID and HostMoID.
 	VCenterInstanceUUID string `json:"vCenterInstanceUUID,omitempty"`
-	// ClusterMoID is not validated by CSI: NodeMapping has no cluster MoID to
-	// compare it with, and host ownership already confines HostMoID to the Node.
+	// ClusterMoID is the vCenter cluster selected for the PodVM. For a PodVM on
+	// a VirtualNode, CSI requires it to equal the Node's
+	// VirtualNodeClusterMoIDLabel, so a placement for another cluster cannot
+	// select a host.
 	ClusterMoID string `json:"clusterMoID,omitempty"`
-	// HostMoID is the ESXi host selected for the PodVM.
+	// HostMoID is the ESXi host the scheduler selected for the PodVM. It is
+	// the scheduling decision and is not updated when DRS later migrates the
+	// PodVM; the PodVMPlacement status reports the current host. CSI reads it
+	// only while provisioning a WaitForFirstConsumer volume, before the PodVM
+	// exists, so a later migration does not affect what CSI reads.
 	HostMoID string `json:"hostMoID,omitempty"`
 }
 

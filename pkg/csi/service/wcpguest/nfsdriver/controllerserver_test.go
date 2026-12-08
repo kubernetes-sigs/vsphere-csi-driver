@@ -17,10 +17,14 @@ limitations under the License.
 package nfsdriver
 
 import (
+	"archive/tar"
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,7 +119,11 @@ func TestNewNFSVolumeValidation(t *testing.T) {
 		{name: "hash in the volume name", volName: "pvc#1", params: base(nil), errPart: "must not contain"},
 		{name: "volume name that is a root alias", volName: ".", params: base(nil), errPart: "share root"},
 		{name: "missing server", volName: "pvc-1", params: map[string]string{paramShare: "/export"},
-			errPart: "required"},
+			errPart: "server is a required parameter"},
+		{name: "missing share", volName: "pvc-1", params: map[string]string{paramServer: "10.0.0.1"},
+			errPart: "share is a required parameter"},
+		{name: "empty share", volName: "pvc-1", params: map[string]string{paramServer: "10.0.0.1", paramShare: ""},
+			errPart: "share is a required parameter"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,6 +163,18 @@ func TestGetNfsVolFromID(t *testing.T) {
 			want: nfsVolume{server: "10.0.0.1", baseDir: "export", subDir: "pvc-1"}},
 		{name: "pvCSI prefix is not part of the server", id: VolumeIDPrefix + "10.0.0.1#export#pvc-1##",
 			want: nfsVolume{server: "10.0.0.1", baseDir: "export", subDir: "pvc-1"}},
+		{name: "onDelete is kept as written", id: VolumeIDPrefix + "10.0.0.1#export#tenant#pvc-1#Retain",
+			want: nfsVolume{server: "10.0.0.1", baseDir: "export", subDir: "tenant", uuid: "pvc-1", onDelete: "Retain"}},
+		// A prefixed ID can only have been minted by getVolumeIDFromNfsVol, which always writes
+		// five fields; any other shape was written by hand for a statically provisioned volume.
+		{name: "prefixed id with three fields", id: VolumeIDPrefix + "10.0.0.1#export#data", errPart: "is not of the form"},
+		{name: "prefixed id with four fields", id: VolumeIDPrefix + "10.0.0.1#export#data#", errPart: "is not of the form"},
+		{name: "prefixed id with six fields", id: VolumeIDPrefix + "10.0.0.1#export#data###x",
+			errPart: "is not of the form"},
+		{name: "prefixed legacy slash separated id", id: VolumeIDPrefix + "10.0.0.1/export/data",
+			errPart: "is not of the form"},
+		{name: "prefixed free-form id", id: VolumeIDPrefix + "pv-nfs-static", errPart: "is not of the form"},
+		{name: "unknown onDelete", id: VolumeIDPrefix + "10.0.0.1#export#data##keep", errPart: "OnDelete"},
 		{name: "subDir dot", id: "10.0.0.1#export#.#pvc-1", errPart: "share root"},
 		{name: "empty subDir", id: "10.0.0.1#export##pvc-1#", errPart: "share root"},
 		{name: "subDir slash", id: "10.0.0.1#export#/#pvc-1", errPart: "share root"},
@@ -194,6 +214,111 @@ func TestNewNFSSnapshotRejectsHash(t *testing.T) {
 
 	_, err = newNFSSnapshot("snap-1", map[string]string{paramShare: "ex#port"}, vol)
 	require.Error(t, err)
+}
+
+func TestNewNFSSnapshotRejectsUnsafeOverrides(t *testing.T) {
+	vol := &nfsVolume{server: "10.0.0.1", baseDir: "export", subDir: "pvc-1", uuid: "pvc-1"}
+	tests := []struct {
+		name   string
+		snap   string
+		params map[string]string
+	}{
+		{name: "snapshot name is dot", snap: "."},
+		{name: "snapshot name is parent", snap: ".."},
+		{name: "snapshot name contains a slash", snap: "a/b"},
+		{name: "share escapes the export", snap: "snap-1", params: map[string]string{paramShare: "../export"}},
+		{name: "server is not a host", snap: "snap-1", params: map[string]string{paramServer: "../nfs"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newNFSSnapshot(tc.snap, tc.params, vol)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestGetNfsSnapFromID(t *testing.T) {
+	good := VolumeIDPrefix + "10.0.0.1#export#snap-1#snap-1#pvc-1"
+	tests := []struct {
+		name    string
+		id      string
+		errPart string
+	}{
+		{name: "valid snapshot", id: good},
+		{name: "valid snapshot without prefix", id: "10.0.0.1#export#snap-1#snap-1#pvc-1"},
+		{name: "empty uuid", id: VolumeIDPrefix + "10.0.0.1#export###pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid is dot", id: VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid is parent", id: VolumeIDPrefix + "10.0.0.1#export#..#..#pvc-1", errPart: "snapshot uuid"},
+		{name: "uuid contains a slash", id: VolumeIDPrefix + "10.0.0.1#export#a/b#a/b#pvc-1", errPart: "must not contain"},
+		{name: "source contains a slash", id: VolumeIDPrefix + "10.0.0.1#export#snap-1#snap-1#a/b", errPart: "source volume"},
+		{name: "share escapes", id: VolumeIDPrefix + "10.0.0.1#../export#snap-1#snap-1#pvc-1", errPart: "baseDir"},
+		{name: "server is not a host", id: VolumeIDPrefix + "not a server#export#snap-1#snap-1#pvc-1", errPart: "server"},
+		{name: "too short", id: "snap-1", errPart: "failed to create"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := getNfsSnapFromID(tc.id)
+			if tc.errPart != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.errPart)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.1", got.server)
+			require.Equal(t, "export", got.baseDir)
+			require.Equal(t, "snap-1", got.uuid)
+			require.Equal(t, "pvc-1", got.src)
+		})
+	}
+}
+
+func TestDeleteSnapshotRejectsUnsafeIDs(t *testing.T) {
+	ids := []string{
+		VolumeIDPrefix + "10.0.0.1#export###pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#..#..#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#a/b#a/b#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#../export#snap-1#snap-1#pvc-1",
+	}
+	for _, id := range ids {
+		t.Run(id, func(t *testing.T) {
+			cs, workDir := newTestControllerServer(t)
+			other := seedVolume(t, workDir, "pvc-1", "pvc-1")
+
+			resp, err := cs.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: id})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.FileExists(t, filepath.Join(other, "data.txt"))
+			require.DirExists(t, workDir)
+		})
+	}
+}
+
+func TestDeleteSnapshotRemovesOnlyTheSnapshot(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	params := map[string]string{"server": "10.0.0.1", "share": "/export"}
+	src, err := newNFSVolume("pvc-src", 0, params, "")
+	require.NoError(t, err)
+	sourceDir := seedVolume(t, workDir, "pvc-src", "pvc-src")
+
+	created, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-1", SourceVolumeId: src.id,
+	})
+	require.NoError(t, err)
+
+	_, err = cs.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{
+		SnapshotId: created.Snapshot.SnapshotId,
+	})
+	require.NoError(t, err)
+	require.NoDirExists(t, filepath.Join(workDir, "snap-1", "snap-1"))
+	require.FileExists(t, filepath.Join(sourceDir, "data.txt"))
+}
+
+func TestPathIsStrictlyInside(t *testing.T) {
+	require.True(t, pathIsStrictlyInside("/tmp/nfsdriver/snap-1", "/tmp/nfsdriver/snap-1/snap-1"))
+	require.False(t, pathIsStrictlyInside("/tmp/nfsdriver", "/tmp/nfsdriver"))
+	require.False(t, pathIsStrictlyInside("/tmp/nfsdriver/snap-1", "/tmp/nfsdriver"))
+	require.False(t, pathIsStrictlyInside("/tmp", "/"))
 }
 
 func TestIsValidVolumeCapabilities(t *testing.T) {
@@ -260,12 +385,18 @@ func TestCreateVolumeRejectsUnsafeRequests(t *testing.T) {
 		{"unknown access mode", &csi.CreateVolumeRequest{
 			Name: "pvc-1", Parameters: params("tenant"),
 			VolumeCapabilities: []*csi.VolumeCapability{mountCap(csi.VolumeCapability_AccessMode_UNKNOWN)}}},
+		{"missing share", &csi.CreateVolumeRequest{
+			Name: "pvc-1", Parameters: map[string]string{paramServer: "10.0.0.1"},
+			VolumeCapabilities: []*csi.VolumeCapability{mountCap(rwx)}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := cs.CreateVolume(context.Background(), tc.req)
 			require.Nil(t, resp)
 			require.Equal(t, codes.InvalidArgument, status.Code(err), "got: %v", err)
+			if tc.name == "missing share" {
+				require.ErrorContains(t, err, "share is a required parameter")
+			}
 		})
 	}
 
@@ -384,7 +515,7 @@ func TestDeleteVolumeIgnoresShareRootIDs(t *testing.T) {
 		"10.0.0.1#export#.#pvc-1",
 		"10.0.0.1#export##pvc-1#",
 		"10.0.0.1#export#/#pvc-1",
-		VolumeIDPrefix + "10.0.0.1#export#.#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#.#pvc-1#",
 	} {
 		t.Run(id, func(t *testing.T) {
 			cs, workDir := newTestControllerServer(t)
@@ -395,6 +526,32 @@ func TestDeleteVolumeIgnoresShareRootIDs(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.FileExists(t, filepath.Join(other, "data.txt"))
+		})
+	}
+}
+
+// The handle of a statically provisioned PersistentVolume is whatever its author wrote. Unless it
+// is exactly in the shape CreateVolume mints, DeleteVolume must treat it as a volume that does not
+// exist and leave the directory it seems to name alone, even though the older ID shapes that
+// getNfsVolFromID still decodes for unprefixed IDs would name one.
+func TestDeleteVolumeLeavesDataOfHandlesItDidNotMint(t *testing.T) {
+	for _, id := range []string{
+		VolumeIDPrefix + "10.0.0.1#export#data",
+		VolumeIDPrefix + "10.0.0.1#export#data#",
+		VolumeIDPrefix + "10.0.0.1#export#data###x",
+		VolumeIDPrefix + "10.0.0.1/export/data",
+		VolumeIDPrefix + "10.0.0.1#export#data##keep",
+		VolumeIDPrefix + "10.0.0.1#export#data##retained",
+	} {
+		t.Run(id, func(t *testing.T) {
+			cs, workDir := newTestControllerServer(t)
+			// Where DeleteVolume would look for subDir "data" if it decoded the handle.
+			data := seedVolume(t, workDir, "data", "data")
+
+			resp, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.FileExists(t, filepath.Join(data, "data.txt"))
 		})
 	}
 }
@@ -422,4 +579,488 @@ func TestArchiveVolumeDirMovesSource(t *testing.T) {
 	require.NoDirExists(t, src)
 	require.FileExists(t, filepath.Join(workDir, "pvc-1", "archived-pvc-1", "data.txt"))
 	require.NoFileExists(t, filepath.Join(workDir, "pvc-1", "archived-pvc-1", "stale.txt"))
+}
+
+// plantSymlink makes "link" under the mounted export point at a directory outside it, which holds
+// "data/precious", the way a client with write access to the export could.
+func plantSymlink(t *testing.T, link string) (outside string) {
+	t.Helper()
+	outside = t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(outside, "data"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "data", "precious"), []byte("x"), 0644))
+	require.NoError(t, os.MkdirAll(filepath.Dir(link), 0755))
+	require.NoError(t, os.Symlink(outside, link))
+	return outside
+}
+
+// A subDir with a directory level, one of whose levels is a symlink on the export, passes the
+// textual "inside the mount" check. DeleteVolume must not delete what the link points at.
+func TestDeleteVolumeDoesNotFollowSymlinkOutOfMount(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	outside := plantSymlink(t, filepath.Join(workDir, "pvc-1", "tenant"))
+
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#"})
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	require.FileExists(t, filepath.Join(outside, "data", "precious"))
+}
+
+// Archiving renames the volume to an "archived-" sibling. A symlink at that sibling's parent
+// must not let the rename carry the volume out of the export.
+func TestDeleteVolumeArchiveDoesNotFollowSymlinkOutOfMount(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-1", "tenant/data")
+	outside := plantSymlink(t, filepath.Join(workDir, "pvc-1", "archived-tenant"))
+	// No "data" directory outside, so an unconfined rename would succeed and move the volume there.
+	require.NoError(t, os.RemoveAll(filepath.Join(outside, "data")))
+
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#archive"})
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	require.FileExists(t, filepath.Join(workDir, "pvc-1", "tenant", "data", "data.txt"))
+	require.NoDirExists(t, filepath.Join(outside, "data"))
+}
+
+// The same nested subDir without a symlink still deletes, and archives, normally.
+func TestDeleteVolumeNestedSubDirStillWorks(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	vol := seedVolume(t, workDir, "pvc-1", "tenant/data")
+	_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-1#"})
+	require.NoError(t, err)
+	require.NoDirExists(t, vol)
+
+	cs, workDir = newTestControllerServer(t)
+	vol = seedVolume(t, workDir, "pvc-2", "tenant/data")
+	_, err = cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+		VolumeId: "10.0.0.1#export#tenant/data#pvc-2#archive"})
+	require.NoError(t, err)
+	require.NoDirExists(t, vol)
+	require.FileExists(t, filepath.Join(workDir, "pvc-2", "archived-tenant", "data", "data.txt"))
+}
+
+// A snapshot ID is decoded by DeleteSnapshot, which removes the snapshot's directory, and by a
+// restore, which reads the archive in it. An ID whose directory resolves to the share root or
+// above it, or whose archive lies outside it, must be refused.
+func TestGetNfsSnapFromIDRejectsUnsafeIDs(t *testing.T) {
+	for _, id := range []string{
+		"10.0.0.1#export####",
+		"10.0.0.1#export#.#.#pvc-1",
+		"10.0.0.1#export#/#/#pvc-1",
+		"10.0.0.1#export#..#..#pvc-1",
+		"10.0.0.1#export#snap-1#snap-1#",
+		"10.0.0.1#export#snap-1#snap-1#../pvc-1",
+		"10.0.0.1#../export#snap-1#snap-1#pvc-1",
+		VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1",
+	} {
+		_, err := getNfsSnapFromID(id)
+		require.Error(t, err, id)
+	}
+
+	snap, err := getNfsSnapFromID(VolumeIDPrefix + "10.0.0.1#export#snap-1#snap-1#pvc-1")
+	require.NoError(t, err)
+	require.Equal(t, "snap-1", snap.uuid)
+	require.Equal(t, "pvc-1", snap.src)
+}
+
+// DeleteSnapshot of an ID that decodes to the share root must succeed without removing anything:
+// the snapshot directory would be the whole mounted export.
+func TestDeleteSnapshotIgnoresShareRootIDs(t *testing.T) {
+	for _, id := range []string{
+		"10.0.0.1#export####",
+		VolumeIDPrefix + "10.0.0.1#export#.#.#pvc-1",
+	} {
+		t.Run(id, func(t *testing.T) {
+			cs, workDir := newTestControllerServer(t)
+			other := seedVolume(t, workDir, "pvc-1", "pvc-1")
+
+			_, err := cs.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: id})
+			require.NoError(t, err)
+			require.FileExists(t, filepath.Join(other, "data.txt"))
+		})
+	}
+}
+
+const testSourceVolumeID = VolumeIDPrefix + "10.0.0.1#export#pvc-src##"
+
+func tarEntries(t *testing.T, archive string) []string {
+	t.Helper()
+	f, err := os.Open(archive)
+	require.NoError(t, err)
+	defer f.Close()
+	var names []string
+	r := tar.NewReader(f)
+	for {
+		hdr, err := r.Next()
+		if err == io.EOF {
+			return names
+		}
+		require.NoError(t, err)
+		names = append(names, hdr.Name)
+	}
+}
+
+// A retry of CreateSnapshot, for example after its response was lost, must return the snapshot
+// that was cut rather than archive the volume again: content, size and creation time stay those
+// of the first call.
+func TestCreateSnapshotIsIdempotent(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	srcDir := seedVolume(t, workDir, "pvc-src", "pvc-src")
+	req := &csi.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: testSourceVolumeID}
+
+	first, err := cs.CreateSnapshot(context.Background(), req)
+	require.NoError(t, err)
+	archive := filepath.Join(workDir, "snap-1", "snap-1", "pvc-src.tar")
+	fi, err := os.Stat(archive)
+	require.NoError(t, err)
+	require.Equal(t, fi.Size(), first.Snapshot.SizeBytes)
+	require.NoFileExists(t, archive+partialArchiveSuffix)
+
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "later.txt"), []byte("after the snapshot"), 0644))
+	second, err := cs.CreateSnapshot(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, first.Snapshot.SnapshotId, second.Snapshot.SnapshotId)
+	require.Equal(t, first.Snapshot.SizeBytes, second.Snapshot.SizeBytes)
+	require.True(t, first.Snapshot.CreationTime.AsTime().Equal(second.Snapshot.CreationTime.AsTime()))
+	require.NotContains(t, tarEntries(t, archive), "later.txt")
+}
+
+// While an attempt for a snapshot is still running, typically one whose caller already gave up
+// waiting, another attempt must not write the same archive: it is told to come back later.
+func TestCreateSnapshotRefusedWhileInProgress(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-src", "pvc-src")
+	srcVol, err := getNfsVolFromID(testSourceVolumeID)
+	require.NoError(t, err)
+	snap, err := newNFSSnapshot("snap-1", nil, srcVol)
+	require.NoError(t, err)
+	req := &csi.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: testSourceVolumeID}
+
+	require.True(t, cs.Driver.volumeLocks.TryAcquire(snap.id))
+	_, err = cs.CreateSnapshot(context.Background(), req)
+	require.Equal(t, codes.Aborted, status.Code(err), "got: %v", err)
+	require.NoDirExists(t, filepath.Join(workDir, "snap-1"))
+
+	cs.Driver.volumeLocks.Release(snap.id)
+	_, err = cs.CreateSnapshot(context.Background(), req)
+	require.NoError(t, err)
+}
+
+// A snapshot that fails part-way is never reported, so the snapshotter has no ID to delete: the
+// partial archive and the snapshot's directory must not be left on the export.
+func TestCreateSnapshotRemovesPartialArchiveOnFailure(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	// The source volume has no directory on the export, so archiving fails after the archive file
+	// was created.
+	_, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-1", SourceVolumeId: VolumeIDPrefix + "10.0.0.1#export#pvc-missing##",
+	})
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	require.NoDirExists(t, filepath.Join(workDir, "snap-1", "snap-1"))
+}
+
+// A restore can outlast the provisioner's timeout, so the provisioner asks again once the copy
+// has finished. That retry must return the volume instead of copying again; after a restart,
+// which forgets the first copy, copying again over it, symlinks included, must still succeed.
+func TestCreateVolumeFromSnapshotRetry(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	srcDir := seedVolume(t, workDir, "pvc-src", "pvc-src")
+	require.NoError(t, os.Symlink("data.txt", filepath.Join(srcDir, "link")))
+	snap, err := cs.CreateSnapshot(context.Background(),
+		&csi.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: testSourceVolumeID})
+	require.NoError(t, err)
+
+	// CreateVolume adds the resolved subDir to the parameters it is given, so every call gets a
+	// request of its own, as each one arriving over gRPC does.
+	restore := func() error {
+		_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name:               "pvc-restored",
+			Parameters:         map[string]string{paramServer: "10.0.0.1", paramShare: "/export"},
+			VolumeCapabilities: []*csi.VolumeCapability{mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+			VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+				Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.Snapshot.SnapshotId}}},
+		})
+		return err
+	}
+	require.NoError(t, restore())
+	restored := filepath.Join(workDir, "pvc-restored", "pvc-restored")
+	require.FileExists(t, filepath.Join(restored, "data.txt"))
+
+	// Not copied again: the file removed here stays removed.
+	require.NoError(t, os.Remove(filepath.Join(restored, "data.txt")))
+	require.NoError(t, restore())
+	require.NoFileExists(t, filepath.Join(restored, "data.txt"))
+
+	c, err := NewTimedCache(time.Hour, func(string) (interface{}, error) { return nil, nil }, false)
+	require.NoError(t, err)
+	cs.Driver.volPopulatedCache = c
+	require.NoError(t, restore())
+	require.FileExists(t, filepath.Join(restored, "data.txt"))
+	target, err := os.Readlink(filepath.Join(restored, "link"))
+	require.NoError(t, err)
+	require.Equal(t, "data.txt", target)
+}
+
+// A retry that comes while the copy still runs does not wait for it: the copy holds the volume lock,
+// so the retry is refused with Aborted at once, and only one that comes after it is answered.
+func TestCreateVolumeRetryRefusedWhileCopyRuns(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-src", "pvc-src")
+	req := func() *csi.CreateVolumeRequest {
+		return &csi.CreateVolumeRequest{
+			Name:       "pvc-clone",
+			Parameters: map[string]string{paramServer: "10.0.0.1", paramShare: "/export"},
+			VolumeCapabilities: []*csi.VolumeCapability{
+				mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+			VolumeContentSource: &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+				Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: testSourceVolumeID}}},
+		}
+	}
+
+	// The first attempt, still copying, holds the lock.
+	require.True(t, cs.Driver.volumeLocks.TryAcquire("pvc-clone"))
+	start := time.Now()
+	_, err := cs.CreateVolume(context.Background(), req())
+	require.Equal(t, codes.Aborted, status.Code(err), "got: %v", err)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.NoDirExists(t, filepath.Join(workDir, "pvc-clone"))
+
+	cs.Driver.volumeLocks.Release("pvc-clone")
+	_, err = cs.CreateVolume(context.Background(), req())
+	require.NoError(t, err)
+}
+
+// The volume ID does not name the content source, so a request for a volume of the same name and
+// parameters but another source is for a different volume. It must be refused with AlreadyExists
+// instead of returning the volume populated from the first source as if it held the second.
+func TestCreateVolumeWithAnotherContentSourceAlreadyExists(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-src", "pvc-src")
+	snapA, err := cs.CreateSnapshot(context.Background(),
+		&csi.CreateSnapshotRequest{Name: "snap-a", SourceVolumeId: testSourceVolumeID})
+	require.NoError(t, err)
+	snapB, err := cs.CreateSnapshot(context.Background(),
+		&csi.CreateSnapshotRequest{Name: "snap-b", SourceVolumeId: testSourceVolumeID})
+	require.NoError(t, err)
+	fromSnapshot := func(id string) *csi.VolumeContentSource {
+		return &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: id}}}
+	}
+	create := func(src *csi.VolumeContentSource) error {
+		_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name:       "pvc-restored",
+			Parameters: map[string]string{paramServer: "10.0.0.1", paramShare: "/export"},
+			VolumeCapabilities: []*csi.VolumeCapability{
+				mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+			VolumeContentSource: src,
+		})
+		return err
+	}
+	require.NoError(t, create(fromSnapshot(snapA.Snapshot.SnapshotId)))
+
+	for name, src := range map[string]*csi.VolumeContentSource{
+		"another snapshot": fromSnapshot(snapB.Snapshot.SnapshotId),
+		"a volume": {Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: testSourceVolumeID}}},
+	} {
+		err := create(src)
+		require.Equal(t, codes.AlreadyExists, status.Code(err), "%s: got %v", name, err)
+	}
+	// A retry with the volume's own source is still answered from the cache.
+	require.NoError(t, create(fromSnapshot(snapA.Snapshot.SnapshotId)))
+}
+
+// isMounted reports whether the fake mounter of cs has something mounted at path.
+func isMounted(t *testing.T, cs *ControllerServer, path string) bool {
+	t.Helper()
+	notMnt, err := cs.Driver.ns.mounter.IsLikelyNotMountPoint(path)
+	if os.IsNotExist(err) {
+		return false
+	}
+	require.NoError(t, err)
+	return !notMnt
+}
+
+// Operations on the same snapshot or volume share its scratch mount. One that finishes, such as a
+// lookup of the snapshot, must leave it mounted for one still using it, such as a restore reading
+// the archive or CreateSnapshot writing it: unmounting it under them loses the export, and the
+// mount point, from under their feet.
+func TestScratchMountOutlivesOverlappingSnapshotLookup(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	seedVolume(t, workDir, "pvc-src", "pvc-src")
+	created, err := cs.CreateSnapshot(context.Background(),
+		&csi.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: testSourceVolumeID})
+	require.NoError(t, err)
+	snap, err := getNfsSnapFromID(created.Snapshot.SnapshotId)
+	require.NoError(t, err)
+	vol := volumeFromSnapshot(snap)
+	scratch := getInternalMountPath(workDir, vol)
+
+	// Another operation on the snapshot has its export mounted.
+	require.NoError(t, cs.internalMount(context.Background(), vol, nil, nil))
+	require.True(t, isMounted(t, cs, scratch))
+
+	got, err := cs.GetSnapshot(context.Background(), created.Snapshot.SnapshotId, nil)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.True(t, isMounted(t, cs, scratch), "the lookup unmounted the export from under the other operation")
+
+	// The fake mounter covers nothing, so the archive is still in the mount point once it is
+	// unmounted, and removing the mount point fails; the unmount itself is what matters here.
+	_ = cs.internalUnmount(context.Background(), vol)
+	require.False(t, isMounted(t, cs, scratch), "the last operation to finish unmounts the export")
+	require.Empty(t, cs.Driver.scratchMounts.entries)
+}
+
+// Concurrent operations on one scratch mount each find it mounted for as long as they use it, and
+// it is unmounted once they are all done.
+func TestScratchMountConcurrentOperations(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	vol, err := getNfsVolFromID(testSourceVolumeID)
+	require.NoError(t, err)
+	scratch := getInternalMountPath(workDir, vol)
+
+	const workers, rounds = 8, 25
+	errs := make(chan error, workers*rounds)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				if err := cs.internalMount(context.Background(), vol, nil, nil); err != nil {
+					errs <- err
+					return
+				}
+				if notMnt, err := cs.Driver.ns.mounter.IsLikelyNotMountPoint(scratch); err != nil || notMnt {
+					errs <- fmt.Errorf("%s is not mounted while in use (err: %v)", scratch, err)
+				}
+				if err := cs.internalUnmount(context.Background(), vol); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	require.False(t, isMounted(t, cs, scratch))
+	require.Empty(t, cs.Driver.scratchMounts.entries)
+}
+
+// A statically provisioned volume whose handle leaves the name empty gets the scratch path of its
+// directory, so volumes with the same directory on two exports want the same path. An operation on
+// one must not share the other's mount, where it would read or write the other export's data: it
+// is refused with Aborted, which the caller retries, until the path is free. Operations on the
+// same export still share the mount, however the export is written.
+func TestScratchMountIsNotSharedAcrossExports(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	ctx := context.Background()
+	volA, err := getNfsVolFromID(VolumeIDPrefix + "10.0.0.1#export-a#data##")
+	require.NoError(t, err)
+	scratch := getInternalMountPath(workDir, volA)
+	mountedFrom := func() []string {
+		t.Helper()
+		mountPoints, err := cs.Driver.ns.mounter.List()
+		require.NoError(t, err)
+		var devices []string
+		for _, mp := range mountPoints {
+			devices = append(devices, mp.Device)
+		}
+		return devices
+	}
+
+	// An operation on volume A, such as a snapshot of it, has its export mounted.
+	require.NoError(t, cs.internalMount(ctx, volA, nil, nil))
+	require.Equal(t, []string{"10.0.0.1:/export-a"}, mountedFrom())
+
+	for name, id := range map[string]string{
+		"another server": VolumeIDPrefix + "10.0.0.2#export-a#data##",
+		"another share":  VolumeIDPrefix + "10.0.0.1#export-b#data##",
+	} {
+		vol, err := getNfsVolFromID(id)
+		require.NoError(t, err)
+		require.Equal(t, scratch, getInternalMountPath(workDir, vol), name)
+		err = cs.internalMount(ctx, vol, nil, nil)
+		require.Equal(t, codes.Aborted, status.Code(err), "%s: got %v", name, err)
+		// The RPCs keep the code, so that the snapshotter or provisioner retries.
+		_, err = cs.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: id})
+		require.Equal(t, codes.Aborted, status.Code(err), "%s: got %v", name, err)
+		require.Equal(t, []string{"10.0.0.1:/export-a"}, mountedFrom(), name)
+	}
+
+	// Another handle of the same export and directory, and the share written with the leading "/"
+	// a VolumeSnapshotClass parameter has, share the mount.
+	sameHandle, err := getNfsVolFromID(VolumeIDPrefix + "10.0.0.1#export-a#data##retain")
+	require.NoError(t, err)
+	sameShare := &nfsVolume{id: volA.id, server: "10.0.0.1", baseDir: "/export-a/", subDir: "data"}
+	for _, vol := range []*nfsVolume{sameHandle, sameShare} {
+		require.NoError(t, cs.internalMount(ctx, vol, nil, nil))
+	}
+	for range 3 {
+		require.NoError(t, cs.internalUnmount(ctx, volA))
+	}
+	require.Empty(t, mountedFrom())
+	require.Empty(t, cs.Driver.scratchMounts.entries)
+
+	// Once the path is free, an operation on the other export mounts its own.
+	volB, err := getNfsVolFromID(VolumeIDPrefix + "10.0.0.1#export-b#data##")
+	require.NoError(t, err)
+	require.NoError(t, cs.internalMount(ctx, volB, nil, nil))
+	require.Equal(t, []string{"10.0.0.1:/export-b"}, mountedFrom())
+	require.NoError(t, cs.internalUnmount(ctx, volB))
+	require.Empty(t, cs.Driver.scratchMounts.entries)
+}
+
+// GetSnapshot reports the source volume CreateSnapshot recorded, which the snapshot ID cannot
+// name when the source has a subdirectory of its own or the snapshot is on another export. An
+// archive cut before the source was recorded is still found, without a source.
+func TestGetSnapshotReportsSourceVolume(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	sourceID := VolumeIDPrefix + "10.0.0.1#export#team/data#pvc-src#retain"
+	seedVolume(t, workDir, "pvc-src", "team/data")
+	created, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-1", SourceVolumeId: sourceID,
+		Parameters: map[string]string{paramServer: "10.0.0.2", paramShare: "/snapshots"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, sourceID, created.Snapshot.SourceVolumeId)
+
+	got, err := cs.GetSnapshot(context.Background(), created.Snapshot.SnapshotId, nil)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, sourceID, got.SourceVolumeId)
+
+	// A retry finds the record next to the archive and returns the snapshot as it is.
+	again, err := cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		Name: "snap-1", SourceVolumeId: sourceID,
+		Parameters: map[string]string{paramServer: "10.0.0.2", paramShare: "/snapshots"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, created.Snapshot.SizeBytes, again.Snapshot.SizeBytes)
+
+	require.NoError(t, os.Remove(filepath.Join(workDir, "snap-1", "snap-1", "pvc-src.source-volume-id")))
+	got, err = cs.GetSnapshot(context.Background(), created.Snapshot.SnapshotId, nil)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got.SourceVolumeId)
+	require.True(t, got.ReadyToUse)
+}
+
+// A snapshot that failed after its source was recorded leaves nothing behind either.
+func TestRemoveFailedSnapshotRemovesSourceRecord(t *testing.T) {
+	snapDir := filepath.Join(t.TempDir(), "snap-1")
+	require.NoError(t, os.Mkdir(snapDir, 0755))
+	partial := filepath.Join(snapDir, "pvc-src.tar"+partialArchiveSuffix)
+	record := filepath.Join(snapDir, "pvc-src.source-volume-id")
+	require.NoError(t, os.WriteFile(partial, []byte("x"), 0644))
+	require.NoError(t, os.WriteFile(record, []byte(testSourceVolumeID), 0644))
+
+	removeFailedSnapshot(snapDir, partial, record)
+	require.NoDirExists(t, snapDir)
 }

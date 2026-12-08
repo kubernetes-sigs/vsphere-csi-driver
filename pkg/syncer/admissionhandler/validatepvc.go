@@ -259,10 +259,12 @@ func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admiss
 					}
 				}
 			}
-			// If the LinkedClone PVC is being expanded
+			// If the LinkedClone PVC is being expanded. A PVC that fell back to a full clone keeps its linked clone
+			// annotation, but its volume is not a linked clone: it can be expanded.
 			if req.Operation == admissionv1.Update && newReq.Cmp(oldReq) > 0 && allowed {
 				if metav1.HasAnnotation(oldPVC.ObjectMeta, common.AttributeIsLinkedClone) {
-					if oldPVC.Annotations[common.AnnKeyLinkedClone] == "true" {
+					if oldPVC.Annotations[common.AnnKeyLinkedClone] == "true" &&
+						!common.IsLinkedCloneFallback(&oldPVC) {
 						allowed = false
 						result = &metav1.Status{
 							Reason: ExpandLinkedCloneVolumeErrorMessage,

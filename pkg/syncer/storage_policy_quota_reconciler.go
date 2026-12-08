@@ -19,24 +19,29 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
-	storagepolicyusagev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha1"
+	storagepolicyv1alpha3 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha3"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
 
+// quotaCacheSyncTimeout bounds the wait for the StoragePolicyQuota informer cache to sync.
+// It is a variable so tests can shorten it.
+var quotaCacheSyncTimeout = 5 * time.Minute
+
 // ObjectToProcess defines object to be processd for addition/deletion event of StoragePolicyQuota
 type ObjectToProcess struct {
-	policyQuota *storagepolicyusagev1alpha1.StoragePolicyQuota
+	policyQuota *storagepolicyv1alpha3.StoragePolicyQuota
 	isDeleted   bool
 }
 
@@ -68,15 +73,15 @@ func newStoragePolicyQuotaReconciler(
 	if err != nil {
 		return nil, logger.LogNewErrorf(log, "newStoragePolicyQuotaReconciler: failed to get kubeconfig with error: %v", err)
 	}
-	dynamicInformerFactory, err := k8s.NewDynamicInformerFactory(ctx, k8sConfig, metav1.NamespaceAll, true)
+	// v1alpha3 is the storage version of StoragePolicyQuota, so reading it needs no conversion webhook.
+	// The informer comes from a private factory because the caller closes stopCh when this attempt
+	// fails and retries later; an informer from the cached shared factory could not be started again.
+	storagePolicyQuotaInformer, err := k8s.NewPrivateDynamicInformer(k8sConfig,
+		apigate.StoragePolicyQuotasV1alpha3GVR, metav1.NamespaceAll)
 	if err != nil {
-		log.Errorf("newStoragePolicyQuotaReconciler: could not retrieve dynamic informer factory. Error: %+v", err)
-		return nil, err
+		return nil, logger.LogNewErrorf(log, "newStoragePolicyQuotaReconciler: could not create "+
+			"StoragePolicyQuota informer. Error: %v", err)
 	}
-	// Return informer from shared dynamic informer factory for input resource.
-	gvr := schema.GroupVersionResource{Group: cnsoperatorv1alpha1.GroupName, Version: cnsoperatorv1alpha1.Version,
-		Resource: cnsoperatorv1alpha1.CnsStoragePolicyQuotaPlural}
-	storagePolicyQuotaInformer := dynamicInformerFactory.ForResource(gvr)
 	svcQuotaOpsQueue := workqueue.NewTypedRateLimitingQueueWithConfig(
 		svcStoragePolicyQuotaRateLimiter, workqueue.TypedRateLimitingQueueConfig[any]{
 			Name: "storage-policy-quota-ops",
@@ -98,18 +103,41 @@ func newStoragePolicyQuotaReconciler(
 			"StoragePolicyQuota informer. Error: %v", err)
 	}
 
-	// Start StoragePolicyQuota Informer.
-	dynamicInformerFactory.Start(stopCh)
-	if !cache.WaitForCacheSync(stopCh, rc.svcQuotaSynced) {
-		return nil, fmt.Errorf("newStoragePolicyQuotaReconciler: cannot sync StoragePolicyQuota cache")
+	// Start StoragePolicyQuota Informer. It stops when stopCh closes.
+	go storagePolicyQuotaInformer.Informer().Run(stopCh)
+	if err := waitForQuotaCacheSync(ctx, stopCh, rc.svcQuotaSynced); err != nil {
+		return nil, err
 	}
 
 	return rc, nil
 }
 
+// waitForQuotaCacheSync waits for the StoragePolicyQuota informer cache to sync. It gives up when stopCh
+// closes or quotaCacheSyncTimeout passes, so a missing or unusable CRD cannot block start-up forever.
+func waitForQuotaCacheSync(ctx context.Context, stopCh <-chan struct{}, synced cache.InformerSynced) error {
+	log := logger.GetLogger(ctx)
+	syncCtx, cancel := context.WithTimeout(ctx, quotaCacheSyncTimeout)
+	defer cancel()
+
+	giveUp := make(chan struct{})
+	go func() {
+		defer close(giveUp)
+		select {
+		case <-stopCh:
+		case <-syncCtx.Done():
+		}
+	}()
+
+	if !cache.WaitForCacheSync(giveUp, synced) {
+		log.Errorf("waitForQuotaCacheSync: StoragePolicyQuota cache did not sync within %v", quotaCacheSyncTimeout)
+		return fmt.Errorf("newStoragePolicyQuotaReconciler: cannot sync StoragePolicyQuota cache")
+	}
+	return nil
+}
+
 func (rc *storagePolicyQuotaReconciler) addStoragePolicyQuota(obj interface{}) {
 	_, log := logger.GetNewContextWithLogger()
-	policyQuotaObj := &storagepolicyusagev1alpha1.StoragePolicyQuota{}
+	policyQuotaObj := &storagepolicyv1alpha3.StoragePolicyQuota{}
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.(*unstructured.Unstructured).Object,
 		policyQuotaObj)
 	if err != nil {
@@ -126,7 +154,7 @@ func (rc *storagePolicyQuotaReconciler) addStoragePolicyQuota(obj interface{}) {
 
 func (rc *storagePolicyQuotaReconciler) delStoragePolicyQuota(obj interface{}) {
 	_, log := logger.GetNewContextWithLogger()
-	policyQuotaObj := &storagepolicyusagev1alpha1.StoragePolicyQuota{}
+	policyQuotaObj := &storagepolicyv1alpha3.StoragePolicyQuota{}
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.(*unstructured.Unstructured).Object,
 		policyQuotaObj)
 	if err != nil {
@@ -190,7 +218,7 @@ func (rc *storagePolicyQuotaReconciler) syncStoragePolicyQuotas(ctx context.Cont
 // and creates corresponding StoragePolicyUsage CR(s) for associated storage policy
 // and namespace.
 func (rc *storagePolicyQuotaReconciler) syncStoragePolicyQuotaAddCase(ctx context.Context,
-	storagePolicyQuota *storagepolicyusagev1alpha1.StoragePolicyQuota) error {
+	storagePolicyQuota *storagepolicyv1alpha3.StoragePolicyQuota) error {
 	log := logger.GetLogger(ctx)
 	log.Infof("syncStoragePolicyQuotaAddCase: Started StoragePolicyQuota processing %s/%s",
 		storagePolicyQuota.Namespace, storagePolicyQuota.Name)
@@ -210,7 +238,7 @@ func (rc *storagePolicyQuotaReconciler) syncStoragePolicyQuotaAddCase(ctx contex
 // and deletes corresponding StoragePolicyUsage CR(s) for associated storage policy
 // and namespace.
 func (rc *storagePolicyQuotaReconciler) syncStoragePolicyQuotaDelCase(ctx context.Context,
-	storagePolicyQuota *storagepolicyusagev1alpha1.StoragePolicyQuota) error {
+	storagePolicyQuota *storagepolicyv1alpha3.StoragePolicyQuota) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("syncStoragePolicyQuotaDelCase: Started StoragePolicyQuota processing %s/%s",
 		storagePolicyQuota.Namespace, storagePolicyQuota.Name)

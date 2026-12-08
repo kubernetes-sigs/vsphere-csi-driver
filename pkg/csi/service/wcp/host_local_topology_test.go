@@ -41,6 +41,8 @@ import (
 type hostLocalTestCO struct {
 	commonco.COCommonInterface
 	podVMV2 bool
+	// linkedClone enables the LinkedCloneSupport feature.
+	linkedClone bool
 	// owners is the host MoID -> owning Node snapshot returned by GetNodeIDtoNameMap.
 	owners    map[string]string
 	ownersErr error
@@ -58,6 +60,9 @@ func (f *hostLocalTestCO) IsPodVMV2EnabledAtStartup(context.Context) bool { retu
 func (f *hostLocalTestCO) IsFSSEnabled(ctx context.Context, featureName string) bool {
 	if featureName == common.PodVMV2Support {
 		return f.podVMV2
+	}
+	if featureName == common.LinkedCloneSupport && f.linkedClone {
+		return true
 	}
 	return f.COCommonInterface.IsFSSEnabled(ctx, featureName)
 }

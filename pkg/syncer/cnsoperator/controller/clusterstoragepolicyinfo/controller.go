@@ -32,7 +32,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -49,6 +48,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	clusterspiv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/clusterstoragepolicyinfo/v1alpha1"
 	infraspiv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/infrastoragepolicyinfo/v1alpha1"
@@ -92,11 +92,7 @@ const (
 // availabilityZoneGVK identifies the cluster-scoped AvailabilityZone CR
 // (topology.tanzu.vmware.com/v1alpha1). Watched as unstructured since no
 // typed client is registered for this CRD.
-var availabilityZoneGVK = schema.GroupVersionKind{
-	Group:   "topology.tanzu.vmware.com",
-	Version: "v1alpha1",
-	Kind:    "AvailabilityZone",
-}
+var availabilityZoneGVK = apigate.AvailabilityZoneGVK
 
 // newAZPredicate admits delete, or an update to spec.clusterComputeResourceMoIDs; other churn,
 // including create, is ignored. Create is skipped since a just-created AZ can't yet have any

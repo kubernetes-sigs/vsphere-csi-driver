@@ -74,7 +74,7 @@ func TestStalledLoginDoesNotBlockTaskRegistration(t *testing.T) {
 	connectCtx, cancelConnect := context.WithCancel(context.Background())
 	defer cancelConnect()
 	l := &ListViewImpl{ctx: logger.NewContextWithLogger(connectCtx), isReady: true,
-		taskMap: NewTaskMap(), virtualCenter: vc, client: client}
+		taskMap: NewTaskMap(), virtualCenter: vc}
 
 	connectDone := make(chan error, 1)
 	go func() { connectDone <- l.connect() }()
