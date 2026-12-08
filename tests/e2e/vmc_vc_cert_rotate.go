@@ -163,7 +163,7 @@ var _ = ginkgo.Describe("VMC VC Cert Rotate", func() {
 
 		ginkgo.By("Rotating VC cert")
 		authToken := getAuthToken(refreshToken)
-		framework.Logf("authtoken %s ", authToken)
+		framework.Logf("Obtained a CSP auth token")
 		taskID := rotateVCCertinVMC(authToken, orgID, sddcID)
 		err = getTaskStatus(authToken, orgID, taskID)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())

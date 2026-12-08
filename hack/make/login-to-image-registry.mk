@@ -1,5 +1,17 @@
 REGISTRY ?= gcr.io/cloud-provider-vsphere
 
+# Exported so the login recipe reads the credentials from the shell environment
+# instead of having make expand (and echo) them into the command line.
+export DOCKER_USERNAME DOCKER_PASSWORD
+
+# The registry host to log in to, taken from the first path element of REGISTRY. Images are pushed to
+# $(REGISTRY), so logging in without a host would authenticate against Docker Hub instead and a push
+# to a private registry would fail. The first element is a host only if it holds a '.' or ':' or is
+# localhost (the same rule Docker applies); otherwise REGISTRY is a Docker Hub namespace and the
+# default login is the right one.
+REGISTRY_HOST := $(firstword $(subst /, ,$(REGISTRY)))
+LOGIN_SERVER := $(if $(or $(findstring .,$(REGISTRY_HOST)),$(findstring :,$(REGISTRY_HOST)),$(filter localhost,$(REGISTRY_HOST))),$(REGISTRY_HOST))
+
 .PHONY: login-to-image-registry
 login-to-image-registry:
 # Push images to a gcr.io registry.
@@ -23,7 +35,7 @@ else # begin docker
 ifneq (,$(strip $(DOCKER_USERNAME))) # begin docker-username
 ifneq (,$(strip $(DOCKER_PASSWORD))) # begin docker-password
 	@echo "logging into docker registry with username and password"
-	docker login -u="$(DOCKER_USERNAME)" -p="$(DOCKER_PASSWORD)"
+	@printf '%s' "$$DOCKER_PASSWORD" | docker login -u "$$DOCKER_USERNAME" --password-stdin $(LOGIN_SERVER)
 endif # end docker-password
 endif # end docker-username
 endif # end docker
