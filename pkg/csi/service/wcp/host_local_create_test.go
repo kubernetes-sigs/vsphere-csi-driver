@@ -487,7 +487,8 @@ func TestCreateBlockVolumeHostLocalFeatureMatrix(t *testing.T) {
 		})
 
 		virtualNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "vn-c8",
-			Labels: map[string]string{podvmv2.VirtualNodeProviderLabel: podvmv2.VirtualNodeProviderValue}}}
+			Labels: map[string]string{podvmv2.VirtualNodeProviderLabel: podvmv2.VirtualNodeProviderValue,
+				podvmv2.VirtualNodeClusterMoIDLabel: "domain-c8"}}}
 		consumer := &v1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "app-0", Namespace: "tenant-a", UID: "pod-uid"},
 			Spec: v1.PodSpec{Volumes: []v1.Volume{{Name: "data", VolumeSource: v1.VolumeSource{

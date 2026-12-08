@@ -145,7 +145,7 @@ func constrainToSelectedNode(ctx context.Context, client kubernetes.Interface, p
 			namespace, pvcName, selectedNode, host)
 		return narrowToPlacementHost(candidates, host, "dedicated Node "+selectedNode)
 	case podvmv2.IsVirtualNode(node):
-		return constrainToVirtualNodePlacement(ctx, pods, read, vcUUID, selectedNode, pvc, candidates, inventory)
+		return constrainToVirtualNodePlacement(ctx, pods, read, vcUUID, node, pvc, candidates, inventory)
 	default:
 		return nil, fmt.Errorf("selected Node %q of PVC %s/%s is served by unsupported virtual-kubelet provider %q",
 			selectedNode, namespace, pvcName, podvmv2.NodeTypeOf(node))
@@ -172,8 +172,16 @@ func dedicatedNodeHost(nodeName string, inventory map[string]map[string]string) 
 }
 
 func constrainToVirtualNodePlacement(ctx context.Context, pods corelisters.PodLister, read placementReader,
-	vcUUID, selectedNode string, pvc *v1.PersistentVolumeClaim, candidates []vimtypes.ManagedObjectReference,
+	vcUUID string, node *v1.Node, pvc *v1.PersistentVolumeClaim, candidates []vimtypes.ManagedObjectReference,
 	inventory map[string]map[string]string) ([]vimtypes.ManagedObjectReference, error) {
+	selectedNode := node.Name
+	// The virtual node controller labels every VirtualNode with its cluster. Without the label the
+	// placement's cluster cannot be checked, so fail before looking up consumers.
+	nodeCluster := node.Labels[podvmv2.VirtualNodeClusterMoIDLabel]
+	if nodeCluster == "" {
+		return nil, fmt.Errorf("selected VirtualNode %q of PVC %s/%s has no %s label",
+			selectedNode, pvc.Namespace, pvc.Name, podvmv2.VirtualNodeClusterMoIDLabel)
+	}
 	consumers, err := findClaimConsumers(pods, pvc)
 	if err != nil {
 		return nil, err
@@ -182,7 +190,7 @@ func constrainToVirtualNodePlacement(ctx context.Context, pods corelisters.PodLi
 	if err != nil {
 		return nil, err
 	}
-	host, err := committedPlacementHost(vcUUID, selectedNode, placement, inventory)
+	host, err := committedPlacementHost(vcUUID, selectedNode, nodeCluster, placement, inventory)
 	if err != nil {
 		return nil, err
 	}
@@ -348,9 +356,9 @@ func kubeReadError(err error, format string, args ...any) error {
 	return status.Errorf(code, "%s: %v", fmt.Sprintf(format, args...), err)
 }
 
-// committedPlacementHost validates placement against the selected Node and inventory. CSI does not
-// require fields such as clusterMoID or status to resolve the host.
-func committedPlacementHost(vcUUID, selectedNode string, placement *podvmv2.PodVMPlacement,
+// committedPlacementHost validates placement against the selected VirtualNode, the cluster that
+// VirtualNode fronts, and the inventory. CSI does not read the placement status to resolve the host.
+func committedPlacementHost(vcUUID, selectedNode, nodeCluster string, placement *podvmv2.PodVMPlacement,
 	inventory map[string]map[string]string) (string, error) {
 	name := placement.Namespace + "/" + placement.Name
 	// A feature that names CSI as a consumer carries data CSI cannot see through v1alpha1.
@@ -368,6 +376,12 @@ func committedPlacementHost(vcUUID, selectedNode string, placement *podvmv2.PodV
 	if vcUUID == "" || !strings.EqualFold(target.VCenterInstanceUUID, vcUUID) {
 		return "", fmt.Errorf("PodVMPlacement %s names vCenter %q, not the configured vCenter %q",
 			name, target.VCenterInstanceUUID, vcUUID)
+	}
+	// A VirtualNode fronts one cluster, so a placement for another cluster is stale or not meant for
+	// this Node. This is a cross-check next to host ownership below, not a replacement for it.
+	if target.ClusterMoID != nodeCluster {
+		return "", fmt.Errorf("PodVMPlacement %s names cluster %q, not the cluster %q of the selected "+
+			"VirtualNode %q", name, target.ClusterMoID, nodeCluster, selectedNode)
 	}
 	if target.HostMoID == "" {
 		return "", fmt.Errorf("PodVMPlacement %s has no spec.target.hostMoID", name)
