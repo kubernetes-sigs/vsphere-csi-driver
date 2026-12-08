@@ -562,6 +562,27 @@ func patchSupervisorPVCAnnotation(ctx context.Context, client clientset.Interfac
 	return nil
 }
 
+// recordLinkedCloneFallbackOnGuestPVC sets the linked clone fallback annotation on the guest PVC, to copy the record
+// that the supervisor created a full clone for the linked clone request of the PVC (see
+// common.AnnKeyLinkedCloneFallback). It is safe to repeat. The guest webhook reserves the annotation for CSI.
+func recordLinkedCloneFallbackOnGuestPVC(ctx context.Context, client clientset.Interface,
+	pvcName, pvcNamespace string) error {
+	if pvcName == "" || pvcNamespace == "" {
+		return fmt.Errorf("the PVC name %q or namespace %q is empty", pvcName, pvcNamespace)
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{common.AnnKeyLinkedCloneFallback: "true"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = client.CoreV1().PersistentVolumeClaims(pvcNamespace).Patch(ctx, pvcName, types.MergePatchType,
+		patch, metav1.PatchOptions{})
+	return err
+}
+
 // isStorageQuotaWebhookDenial returns true if err is a Forbidden error returned by the
 // supervisor storage quota admission webhooks (validate-quota-on-create.k8s.io /
 // validate-quota-on-update.k8s.io), i.e. the request was rejected due to storage quota.

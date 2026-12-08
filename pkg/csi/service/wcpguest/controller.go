@@ -820,9 +820,18 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// records that on the supervisor PVC, which keeps its linked clone annotation. The volume is then not a linked
 		// clone, and its PV must not carry the linked clone attribute: it would block deleting the VolumeSnapshot that
 		// the full clone was created from, for as long as the PV exists.
+		//
+		// Copy the record to the guest PVC, which also keeps its linked clone annotation: the guest webhooks that refuse
+		// to expand a linked clone PVC, or to create a linked clone from a snapshot of one, read the guest PVC. If it
+		// cannot be copied, fail the request: the supervisor PVC is bound, so the retry gets here without delay.
 		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) {
 			log.Infof("CreateVolume: the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
 				"not adding the linked clone attribute to the volume", pvcNamespace, pvcName)
+			if err := recordLinkedCloneFallbackOnGuestPVC(ctx, c.guestClient, pvcName, pvcNamespace); err != nil {
+				msg := fmt.Sprintf("the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
+					"but this could not be recorded on the PVC. Error: %+v", pvcNamespace, pvcName, err)
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal, msg)
+			}
 			isLinkedCloneRequest = false
 		}
 

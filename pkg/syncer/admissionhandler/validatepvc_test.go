@@ -12,6 +12,7 @@ import (
 	snapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	snapshotterClientSet "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -1931,6 +1932,123 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			assert.Equal(t, test.expectedAllowed, resp.Allowed)
 			if !test.expectedAllowed {
 				assert.Equal(t, metav1.StatusReason(ExpandLinkedCloneVolumeErrorMessage), resp.Result.Reason)
+			}
+		})
+	}
+}
+
+// TestValidateGuestPVCOperationSecondLevelLinkedClone verifies that a linked clone cannot be created from a snapshot of
+// a linked clone, unless the source PVC fell back to a full clone: it keeps its linked clone annotation, but its volume
+// is not a linked clone.
+func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
+	origLinkedCloneEnabled := featureIsLinkedCloneSupportEnabled
+	origK8sClient := newK8sClient
+	origSnapshotterClient := newSnapshotterClient
+	t.Cleanup(func() {
+		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
+		newK8sClient = origK8sClient
+		newSnapshotterClient = origSnapshotterClient
+	})
+	featureIsLinkedCloneSupportEnabled = true
+
+	const (
+		namespace         = "ns"
+		storageClassName  = "sc"
+		sourcePVCName     = "source-pvc"
+		snapshotName      = "snapshot"
+		linkedClonePVC    = "linked-clone-pvc"
+		supervisorSCName  = "supervisor-sc"
+		snapshotClassName = "snapshot-class"
+	)
+	str := func(s string) *string { return &s }
+	ready := true
+	size := corev1.VolumeResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("5Gi")},
+	}
+
+	tests := []struct {
+		name                 string
+		sourceAnnotations    map[string]string
+		expectedAllowed      bool
+		expectedMessageMatch string
+	}{
+		{
+			name:            "the source PVC is not a linked clone",
+			expectedAllowed: true,
+		},
+		{
+			name:                 "the source PVC is a linked clone",
+			sourceAnnotations:    map[string]string{common.AnnKeyLinkedClone: "true"},
+			expectedAllowed:      false,
+			expectedMessageMatch: "cannot create a LinkedClone",
+		},
+		{
+			name: "the source PVC is a linked clone that fell back to a full clone",
+			sourceAnnotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			expectedAllowed: true,
+		},
+		{
+			name: "the source PVC is a linked clone whose fallback annotation is not true",
+			sourceAnnotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "false",
+			},
+			expectedAllowed:      false,
+			expectedMessageMatch: "cannot create a LinkedClone",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := fake.NewClientset(
+				&storagev1.StorageClass{
+					ObjectMeta: metav1.ObjectMeta{Name: storageClassName},
+					Parameters: map[string]string{common.AttributeSupervisorStorageClass: supervisorSCName},
+				},
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: sourcePVCName, Namespace: namespace,
+						Annotations: tt.sourceAnnotations},
+					Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: str(storageClassName), Resources: size},
+				})
+			snapshotClient := snapshotclientfake.NewClientset(&snapshotv1.VolumeSnapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: snapshotName, Namespace: namespace},
+				Spec: snapshotv1.VolumeSnapshotSpec{
+					Source:                  snapshotv1.VolumeSnapshotSource{PersistentVolumeClaimName: str(sourcePVCName)},
+					VolumeSnapshotClassName: str(snapshotClassName),
+				},
+				Status: &snapshotv1.VolumeSnapshotStatus{ReadyToUse: &ready},
+			})
+			newK8sClient = func(ctx context.Context) (clientset.Interface, error) { return kubeClient, nil }
+			newSnapshotterClient = func(ctx context.Context) (snapshotterClientSet.Interface, error) {
+				return snapshotClient, nil
+			}
+
+			raw, err := json.Marshal(&corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: linkedClonePVC, Namespace: namespace,
+					Annotations: map[string]string{common.AnnKeyLinkedClone: "true"}},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: str(storageClassName),
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					Resources:        size,
+					DataSource: &corev1.TypedLocalObjectReference{
+						APIGroup: str("snapshot.storage.k8s.io"), Kind: "VolumeSnapshot", Name: snapshotName,
+					},
+				},
+			})
+			require.NoError(t, err)
+
+			resp := validateGuestPVCOperation(context.Background(), &admissionv1.AdmissionRequest{
+				Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
+				Operation: admissionv1.Create,
+				Namespace: namespace,
+				Name:      linkedClonePVC,
+				Object:    runtime.RawExtension{Raw: raw},
+			})
+			assert.Equal(t, tt.expectedAllowed, resp.Allowed, "response: %+v", resp.Result)
+			if !tt.expectedAllowed {
+				assert.Contains(t, resp.Result.Message, tt.expectedMessageMatch)
 			}
 		})
 	}

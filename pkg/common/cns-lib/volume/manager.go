@@ -516,7 +516,10 @@ func (m *defaultManager) MonitorCreateVolumeTask(ctx context.Context,
 	}
 	volumeOperationRes := taskResult.GetCnsVolumeOperationResult()
 	if volumeOperationRes.Fault != nil {
-		if IsNotSupportedFault(ctx, volumeOperationRes.Fault) {
+		// Do not pass a CnsLinkedCloneNotSupportedFault to IsNotSupportedFault: it expects a CnsFault and logs an error
+		// for any other fault, while this one is an expected outcome. The last branch below handles it.
+		_, isLinkedCloneNotSupported := volumeOperationRes.Fault.Fault.(*cnstypes.CnsLinkedCloneNotSupportedFault)
+		if !isLinkedCloneNotSupported && IsNotSupportedFault(ctx, volumeOperationRes.Fault) {
 			faultType = "vim25:NotSupported"
 			err = fmt.Errorf("failed to create volume with fault: %q", faultType)
 		} else if _, ok := volumeOperationRes.Fault.Fault.(*cnstypes.CnsVolumeAlreadyExistsFault); ok {
@@ -536,8 +539,14 @@ func (m *defaultManager) MonitorCreateVolumeTask(ctx context.Context,
 			}
 		}
 		if err != nil {
-			log.Errorf("err:%v observed for task: %v, volume name: %q, OpID: %q",
-				err.Error(), task.Reference().Value, volNameFromInputSpec, taskInfo.ActivationId)
+			if IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+				// Not an error: the caller creates a full clone instead, or fails the request when it is not allowed to.
+				log.Infof("err:%v observed for task: %v, volume name: %q, OpID: %q",
+					err.Error(), task.Reference().Value, volNameFromInputSpec, taskInfo.ActivationId)
+			} else {
+				log.Errorf("err:%v observed for task: %v, volume name: %q, OpID: %q",
+					err.Error(), task.Reference().Value, volNameFromInputSpec, taskInfo.ActivationId)
+			}
 			*volumeOperationDetails = createRequestDetails(volNameFromInputSpec, "", "", 0,
 				(*volumeOperationDetails).QuotaDetails, (*volumeOperationDetails).OperationDetails.TaskInvocationTimestamp,
 				task.Reference().Value, vCenterServerForVolumeOperationCR, taskInfo.ActivationId,
@@ -1149,8 +1158,13 @@ func (m *defaultManager) createVolume(ctx context.Context, spec *cnstypes.CnsVol
 					delete(volumeTaskMap, volNameFromInputSpec)
 				}
 			}()
-			log.Errorf("failed to create cns volume %s. createSpec: %q, fault: %q",
-				volNameFromInputSpec, spew.Sdump(spec), spew.Sdump(volumeOperationRes.Fault))
+			if IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+				// Not an error: the caller creates a full clone instead, or fails the request when it is not allowed to.
+				log.Infof("failed to create cns volume %s: %v", volNameFromInputSpec, err)
+			} else {
+				log.Errorf("failed to create cns volume %s. createSpec: %q, fault: %q",
+					volNameFromInputSpec, spew.Sdump(spec), spew.Sdump(volumeOperationRes.Fault))
+			}
 		}
 		return resp, faultType, err
 	}
@@ -1194,8 +1208,15 @@ func (m *defaultManager) CreateVolume(ctx context.Context, spec *cnstypes.CnsVol
 				var cnsVolumeInfo *CnsVolumeInfo
 				cnsVolumeInfo, faultType, err = m.createVolumeWithTransaction(ctx, spec, extraParams)
 				if err != nil {
-					log.Errorf("failed to create volume with VolumeID: %q, faultType: %q, err: %v",
-						spec.VolumeId.Id, faultType, err)
+					if IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+						// Not an error: the caller creates a full clone instead, or fails the request when it is not
+						// allowed to.
+						log.Infof("failed to create volume with VolumeID: %q, faultType: %q, err: %v",
+							spec.VolumeId.Id, faultType, err)
+					} else {
+						log.Errorf("failed to create volume with VolumeID: %q, faultType: %q, err: %v",
+							spec.VolumeId.Id, faultType, err)
+					}
 					if IsCnsVolumeAlreadyExistsFault(ctx, faultType) {
 						// CSI Transaction Support derives VolumeId deterministically from the
 						// PVC UID (see ExtractVolumeIDFromPVName) so a CreateVolume retry after
