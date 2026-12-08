@@ -200,7 +200,8 @@ func CreateBlockVolumeUtil(
 					// TODO: Need to figure out which fault need to return when datastore is empty.
 					// Currently, just return csi.fault.Internal.
 					return nil, csifault.CSIInternalFault,
-						logger.LogNewErrorf(log, "DatastoreURL: %s specified in the create volume spec is not found.",
+						logger.LogNewErrorf(log, "datastore URL %q was not found, or the datastore is "+
+							"suspended, in the datacenters configured for the vCenter",
 							spec.VsanDatastoreURL)
 				}
 			} else {
@@ -1375,14 +1376,16 @@ func QueryVolumeCryptoKeyByID(
 
 	blockVolumeInfo, ok := result.VolumeInfo.(*cnstypes.CnsBlockVolumeInfo)
 	if !ok {
-		return nil, fmt.Errorf("failed to retrieve CNS volume info")
+		return nil, fmt.Errorf("failed to retrieve CNS block volume info for volume %q: "+
+			"CNS did not return block volume info, so the volume may not be a block volume", volumeID)
 	}
 
 	storageObj := blockVolumeInfo.VStorageObject
 
 	diskFileBackingInfo, ok := storageObj.Config.Backing.(*vim25types.BaseConfigInfoDiskFileBackingInfo)
 	if !ok {
-		return nil, fmt.Errorf("failed to retrieve FCD backing info")
+		return nil, fmt.Errorf("failed to retrieve disk backing info for volume %q: "+
+			"the volume does not have a file-backed disk", volumeID)
 	}
 
 	return diskFileBackingInfo.KeyId, nil

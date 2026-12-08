@@ -679,6 +679,9 @@ func (vc *VirtualCenter) Connect(ctx context.Context) error {
 		return nil
 	}
 
+	// The vCenter host is logged, not returned: this error can reach PVC/pod events and CR status,
+	// which tenants can read on Supervisor.
+	log.With("vCenter", vc.Config.Host).Error("Failed to connect to vCenter")
 	wrapped := fmt.Errorf("failed to connect to vCenter: %w", err)
 	if IsInvalidLoginError(ctx, err) {
 		// Stamped before cleanup so the cooldown holds even if cleanup itself
@@ -1417,7 +1420,7 @@ func (vc *VirtualCenter) GetAllVirtualMachines(ctx context.Context,
 	var hostMoList []mo.HostSystem
 	var hostRefs []types.ManagedObjectReference
 	if len(hostObjList) < 1 {
-		msg := "host object list is empty"
+		msg := "no ESXi hosts were provided to look up"
 		log.Errorf(msg+": %v", hostObjList)
 		return nil, fmt.Errorf("%s", msg)
 	}

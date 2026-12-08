@@ -119,7 +119,7 @@ func newResizeReconciler(
 
 	informerFactory.Start(stopCh)
 	if !cache.WaitForCacheSync(stopCh, rc.pvcSynced, rc.pvSynced) {
-		return nil, fmt.Errorf("cannot sync pv/pvc caches")
+		return nil, fmt.Errorf("the PV and PVC informer caches did not sync before the syncer was stopped")
 	}
 	return rc, nil
 
@@ -290,14 +290,14 @@ func patchPVCStatus(ctx context.Context,
 	supervisorClient kubernetes.Interface) (*v1.PersistentVolumeClaim, error) {
 	patchBytes, err := createPVCPatch(oldPVC, newPVC)
 	if err != nil {
-		return nil, fmt.Errorf("failed to patch supervisor cluster PVC %q in namespace %s: %v",
+		return nil, fmt.Errorf("failed to build the status patch for supervisor cluster PVC %q in namespace %s: %v",
 			oldPVC.Name, oldPVC.Namespace, err)
 	}
 
 	updatedClaim, updateErr := supervisorClient.CoreV1().PersistentVolumeClaims(oldPVC.Namespace).
 		Patch(ctx, oldPVC.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{}, "status")
 	if updateErr != nil {
-		return nil, fmt.Errorf("failed to supervisor cluster patch PVC %q in namespace %s: %v",
+		return nil, fmt.Errorf("failed to patch supervisor cluster PVC %q in namespace %s: %v",
 			oldPVC.Name, oldPVC.Namespace, updateErr)
 	}
 	return updatedClaim, nil

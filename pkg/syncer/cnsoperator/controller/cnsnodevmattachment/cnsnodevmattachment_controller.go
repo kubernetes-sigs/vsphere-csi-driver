@@ -314,7 +314,9 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				if err != nil {
 					msg := fmt.Sprintf("failed to add %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
-					instance.Status.Error = err.Error()
+					instance.Status.Error = fmt.Sprintf("Failed to add finalizer %q to PVC %q in namespace %q: %v. "+
+						"The operation is retried.",
+						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
 					err = k8s.UpdateStatus(internalCtx, r.client, instance)
 					if err != nil {
 						log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -335,7 +337,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 		if err != nil {
 			msg := fmt.Sprintf("failed to find datacenter moref from config for CnsNodeVmAttachment "+
 				"request with name: %q on namespace: %q. Err: %+v", request.Name, request.Namespace, err)
-			instance.Status.Error = err.Error()
+			instance.Status.Error = fmt.Sprintf("Failed to find the datacenter moref in the vSphere config "+
+				"to attach volume %q to VM with UUID %q: %v", instance.Spec.VolumeName, instance.Spec.NodeUUID, err)
 			err = k8s.UpdateStatus(internalCtx, r.client, instance)
 			if err != nil {
 				log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -357,7 +360,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 		}
 		if err != nil {
 			msg := fmt.Sprintf("failed to get virtual center instance with error: %v", err)
-			instance.Status.Error = err.Error()
+			instance.Status.Error = fmt.Sprintf("Failed to obtain a vCenter session while processing "+
+				"CnsNodeVmAttachment %s/%s: %v", request.Namespace, request.Name, err)
 			err = k8s.UpdateStatus(internalCtx, r.client, instance)
 			if err != nil {
 				log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -368,7 +372,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 		err = connectToVCenter(internalCtx, vcenter)
 		if err != nil {
 			msg := fmt.Sprintf("failed to connect to VC with error: %v", err)
-			instance.Status.Error = err.Error()
+			instance.Status.Error = fmt.Sprintf("Failed to connect to vCenter while processing "+
+				"CnsNodeVmAttachment %s/%s: %v", request.Namespace, request.Name, err)
 			err = k8s.UpdateStatus(internalCtx, r.client, instance)
 			if err != nil {
 				log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -379,7 +384,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 		dc, err = createDatacenterFromVC(internalCtx, vcenter, dcMoref, host)
 		if err != nil {
 			msg := fmt.Sprintf("failed to create datacenter with error: %v", err)
-			instance.Status.Error = err.Error()
+			instance.Status.Error = fmt.Sprintf("Failed to create datacenter object %q on vCenter %q "+
+				"while processing CnsNodeVmAttachment %s/%s: %v", dcMoref, host, request.Namespace, request.Name, err)
 			err = k8s.UpdateStatus(internalCtx, r.client, instance)
 			if err != nil {
 				log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -447,7 +453,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 			volumeID, faulttype, err := getVolumeID(internalCtx, instance.Spec.VolumeName, instance.Namespace)
 			if err != nil {
 				msg := fmt.Sprintf("Failed to get volumeID. Error: %s", err)
-				instance.Status.Error = err.Error()
+				instance.Status.Error = fmt.Sprintf("Failed to get the CNS volume ID for PVC %q in namespace %q: %v",
+					instance.Spec.VolumeName, instance.Namespace, err)
 				err = k8s.UpdateStatus(internalCtx, r.client, instance)
 				if err != nil {
 					log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -480,9 +487,12 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				log.Errorf("failed to attach disk: %q to nodevm: %+v for CnsNodeVmAttachment "+
 					"request with name: %q on namespace: %q. Err: %+v",
 					volumeID, nodeVM, request.Name, request.Namespace, err)
-				instance.Status.Error = err.Error()
+				instance.Status.Error = fmt.Sprintf("Failed to attach volume %q to VM with UUID %q: %v",
+					volumeID, instance.Spec.NodeUUID, err)
 				_ = k8s.UpdateStatus(internalCtx, r.client, instance)
-				recordEvent(internalCtx, r, instance, v1.EventTypeWarning, "")
+				recordEvent(internalCtx, r, instance, v1.EventTypeWarning,
+					fmt.Sprintf("Failed to attach volume %q to VM with UUID %q for CnsNodeVmAttachment %s/%s: %v",
+						volumeID, instance.Spec.NodeUUID, request.Namespace, request.Name, err))
 				return reconcile.Result{RequeueAfter: timeout}, faulttype, nil
 			}
 
@@ -508,7 +518,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				if err != nil {
 					msg := fmt.Sprintf("failed to add %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
-					instance.Status.Error = err.Error()
+					instance.Status.Error = fmt.Sprintf("Failed to add finalizer %q to PVC %q in namespace %q: %v",
+						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
 					err = k8s.UpdateStatus(internalCtx, r.client, instance)
 					if err != nil {
 						log.Errorf("updateCnsNodeVMAttachment failed. err: %v", err)
@@ -699,7 +710,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				log.Errorf("failed to detach disk: %q to nodevm: %+v for CnsNodeVmAttachment "+
 					"request with name: %q on namespace: %q. Err: %+v",
 					cnsVolumeID, nodeVM, request.Name, request.Namespace, detachErr)
-				instance.Status.Error = detachErr.Error()
+				instance.Status.Error = fmt.Sprintf("Failed to detach volume %q from VM with UUID %q: %v",
+					cnsVolumeID, instance.Spec.NodeUUID, detachErr)
 			} else {
 				if !pvcDeleted {
 					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, pvc)
@@ -721,7 +733,10 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				return reconcile.Result{RequeueAfter: timeout}, csifault.CSIApiServerOperationFault, nil
 			}
 			if detachErr != nil {
-				recordEvent(internalCtx, r, instance, v1.EventTypeWarning, "")
+				recordEvent(internalCtx, r, instance, v1.EventTypeWarning,
+					fmt.Sprintf("Failed to detach volume %q from VM with UUID %q for CnsNodeVmAttachment %s/%s: %v",
+						cnsVolumeID, instance.Spec.NodeUUID,
+						request.Namespace, request.Name, detachErr))
 				return reconcile.Result{RequeueAfter: timeout}, faulttype, nil
 			}
 			msg := fmt.Sprintf("ReconcileCnsNodeVMAttachment: Successfully updated entry in CNS for instance "+
@@ -1034,7 +1049,8 @@ func (r *ReconcileCnsNodeVMAttachment) updateErrorOnInstanceToDisallowAttach(ctx
 	log := logger.GetLogger(ctx)
 
 	log.Infof("Attach should happen via the new CnsNodeVMBatchAttachment CRD. Skipping attach.")
-	msg := "CnsNodeVMAttachment CR is deprecated. Please detach this PVC from the VM and then reattach it."
+	msg := "CnsNodeVmAttachment is deprecated. Detach this PVC from the VM and reattach it " +
+		"so that a CnsNodeVMBatchAttachment is used instead."
 	instance.Status.Error = msg
 	err := k8s.UpdateStatus(ctx, r.client, instance)
 	if err != nil {
@@ -1060,7 +1076,7 @@ func getVCDatacentersFromConfig(cfg *config.Config) (map[string][]string, error)
 		}
 	}
 	if len(vcdcMap) == 0 {
-		err = errors.New("unable get vCenter datacenters from vsphere config")
+		err = errors.New("unable to get vCenter datacenters from the vSphere configuration")
 	}
 	return vcdcMap, err
 }
