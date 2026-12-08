@@ -90,9 +90,10 @@ func guestNFSManifests(t *testing.T) []string {
 }
 
 // CreateVolume and DeleteVolume mount the NFS export inside the controller container, which needs
-// CAP_SYS_ADMIN, a root user for the capability to take effect, and privileged mode: root plus
-// SYS_ADMIN alone was observed to fail the mount with "access denied by server". A manifest that
-// defines the guest NFS feature state but leaves the controller short of any of these would make
+// CAP_SYS_ADMIN, a root user for the capability to take effect, and an unconfined AppArmor profile:
+// under the runtime's default profile the mount fails with "access denied by server". The container is
+// not privileged, which would also grant every capability, host devices and a writable /sys. A manifest
+// that defines the guest NFS feature state but leaves the controller short of any of these would make
 // every NFS CreateVolume fail.
 func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 	for _, manifest := range guestNFSManifests(t) {
@@ -101,8 +102,10 @@ func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 			require.NotNil(t, c)
 			sc := c.SecurityContext
 			require.NotNil(t, sc, "the controller needs an explicit securityContext")
-			require.NotNil(t, sc.Privileged)
-			require.True(t, *sc.Privileged, "root with SYS_ADMIN alone cannot mount the NFS export")
+			require.NotNil(t, sc.AppArmorProfile, "the default AppArmor profile denies the NFS mount")
+			require.Equal(t, corev1.AppArmorProfileTypeUnconfined, sc.AppArmorProfile.Type)
+			require.True(t, sc.Privileged == nil || !*sc.Privileged,
+				"the controller needs an unconfined AppArmor profile, not privileged mode")
 			require.NotNil(t, sc.RunAsNonRoot)
 			require.False(t, *sc.RunAsNonRoot, "a capability does nothing for a non-root process")
 			require.NotNil(t, sc.RunAsUser)
@@ -114,7 +117,7 @@ func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 }
 
 // Only the controller container mounts anything, so no other container in the Deployment, the
-// syncer included, may be given root, privileged or SYS_ADMIN along with it.
+// syncer included, may be given root, privileged, SYS_ADMIN or an unconfined AppArmor profile.
 func TestGuestManifestOnlyControllerContainerGetsMountPermission(t *testing.T) {
 	for _, manifest := range guestNFSManifests(t) {
 		t.Run(manifest, func(t *testing.T) {
@@ -127,6 +130,9 @@ func TestGuestManifestOnlyControllerContainerGetsMountPermission(t *testing.T) {
 				if sc := c.SecurityContext; sc != nil {
 					require.True(t, sc.RunAsUser == nil || *sc.RunAsUser != 0, "%s must not run as root", c.Name)
 					require.True(t, sc.Privileged == nil || !*sc.Privileged, "%s must not be privileged", c.Name)
+					require.True(t, sc.AppArmorProfile == nil ||
+						sc.AppArmorProfile.Type != corev1.AppArmorProfileTypeUnconfined,
+						"%s must not run without AppArmor", c.Name)
 					if sc.Capabilities != nil {
 						require.NotContains(t, sc.Capabilities.Add, corev1.Capability("SYS_ADMIN"),
 							"%s must not get SYS_ADMIN", c.Name)

@@ -1071,7 +1071,7 @@ func TestWithMountHintExplainsAccessDeniedAndKeepsTheCode(t *testing.T) {
 	got := withMountHint(denied)
 	require.Equal(t, codes.Internal, status.Code(got))
 	require.Contains(t, got.Error(), "access denied by server")
-	require.Contains(t, got.Error(), "must run privileged")
+	require.Contains(t, got.Error(), "unconfined AppArmor profile")
 
 	// A retryable code stays retryable.
 	require.Equal(t, codes.Aborted, status.Code(withMountHint(status.Error(codes.Aborted, mountDeniedMessage))))
