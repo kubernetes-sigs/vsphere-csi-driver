@@ -286,10 +286,14 @@ spec:
             - name: X_CSI_SERIAL_VOL_ACCESS_TIMEOUT
               value: 3m
           # Guest NFS volumes (guest-nfs-volume feature state): CreateVolume and DeleteVolume mount the NFS
-          # export inside this container to create or remove a volume's directory. mount(2) needs
-          # CAP_SYS_ADMIN, and a capability only takes effect for a process running as root, so all three
-          # settings below are required together. Nothing else in this container needs them.
+          # export inside this container to create or remove a volume's directory. That needs root,
+          # CAP_SYS_ADMIN and privileged. Root with SYS_ADMIN alone was observed to fail every mount with
+          # "mount.nfs: access denied by server", although the export allowed the client.
+          # A Deployment's securityContext is fixed when it is applied, so it cannot follow the feature state:
+          # every guest controller gets this, NFS user or not. Nothing else in this container needs it, and no
+          # other container in this Deployment may get it.
           securityContext:
+            privileged: true
             runAsNonRoot: false
             runAsUser: 0
             runAsGroup: 0

@@ -1064,3 +1064,20 @@ func TestRemoveFailedSnapshotRemovesSourceRecord(t *testing.T) {
 	removeFailedSnapshot(snapDir, partial, record)
 	require.NoDirExists(t, snapDir)
 }
+
+func TestWithMountHintExplainsAccessDeniedAndKeepsTheCode(t *testing.T) {
+	denied := status.Error(codes.Internal,
+		"mount failed: exit status 32\nmount.nfs: access denied by server while mounting 10.0.0.1:/export")
+	got := withMountHint(denied)
+	require.Equal(t, codes.Internal, status.Code(got))
+	require.Contains(t, got.Error(), "access denied by server")
+	require.Contains(t, got.Error(), "must run privileged")
+
+	// A retryable code stays retryable.
+	require.Equal(t, codes.Aborted, status.Code(withMountHint(status.Error(codes.Aborted, mountDeniedMessage))))
+
+	// Other failures, and no failure, are untouched.
+	other := status.Error(codes.Internal, "mount failed: connection timed out")
+	require.Equal(t, other, withMountHint(other))
+	require.NoError(t, withMountHint(nil))
+}

@@ -90,9 +90,10 @@ func guestNFSManifests(t *testing.T) []string {
 }
 
 // CreateVolume and DeleteVolume mount the NFS export inside the controller container, which needs
-// CAP_SYS_ADMIN and, for the capability to take effect, a root user. A manifest that defines the
-// guest NFS feature state but leaves the controller unprivileged would make every NFS
-// CreateVolume fail with a mount permission error.
+// CAP_SYS_ADMIN, a root user for the capability to take effect, and privileged mode: root plus
+// SYS_ADMIN alone was observed to fail the mount with "access denied by server". A manifest that
+// defines the guest NFS feature state but leaves the controller short of any of these would make
+// every NFS CreateVolume fail.
 func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 	for _, manifest := range guestNFSManifests(t) {
 		t.Run(manifest, func(t *testing.T) {
@@ -100,6 +101,8 @@ func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 			require.NotNil(t, c)
 			sc := c.SecurityContext
 			require.NotNil(t, sc, "the controller needs an explicit securityContext")
+			require.NotNil(t, sc.Privileged)
+			require.True(t, *sc.Privileged, "root with SYS_ADMIN alone cannot mount the NFS export")
 			require.NotNil(t, sc.RunAsNonRoot)
 			require.False(t, *sc.RunAsNonRoot, "a capability does nothing for a non-root process")
 			require.NotNil(t, sc.RunAsUser)
@@ -111,7 +114,7 @@ func TestGuestManifestControllerCanMountNFS(t *testing.T) {
 }
 
 // Only the controller container mounts anything, so no other container in the Deployment, the
-// syncer included, may be given root or SYS_ADMIN along with it.
+// syncer included, may be given root, privileged or SYS_ADMIN along with it.
 func TestGuestManifestOnlyControllerContainerGetsMountPermission(t *testing.T) {
 	for _, manifest := range guestNFSManifests(t) {
 		t.Run(manifest, func(t *testing.T) {
@@ -132,4 +135,25 @@ func TestGuestManifestOnlyControllerContainerGetsMountPermission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The manifests are copies per Kubernetes version. They must not drift: a version whose controller
+// lacks what the others have would break guest NFS on exactly those clusters.
+func TestGuestManifestControllerSecurityContextIsTheSameInEveryVersion(t *testing.T) {
+	var first *corev1.SecurityContext
+	var firstManifest string
+	for _, manifest := range guestNFSManifests(t) {
+		sc := container(controllerDeployment(t, manifest), controllerContainer).SecurityContext
+		if first == nil {
+			first, firstManifest = sc, manifest
+			continue
+		}
+		require.Equal(t, first, sc, "%s differs from %s", manifest, firstManifest)
+	}
+}
+
+// Every manifest that defines the feature state must be among the ones this package checks, so a
+// new Kubernetes version cannot ship without the grant by being skipped here.
+func TestGuestNFSManifestsAreTheOnesWithTheFeatureState(t *testing.T) {
+	require.GreaterOrEqual(t, len(guestNFSManifests(t)), 4)
 }
