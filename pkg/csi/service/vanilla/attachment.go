@@ -33,49 +33,51 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
-// getVMForUnpublish returns nil, nil only when the saved VM reference is gone
-// from the original vCenter. An unsuccessful UUID search is not that evidence.
+// getVMForUnpublish returns nil, nil only when neither the UUID search nor the saved
+// VM reference finds the VM. A failed UUID search alone is not evidence of deletion.
 func (c *controller) getVMForUnpublish(ctx context.Context, volumeID, nodeID string,
 	vcHost commontypes.FQDN) (*vsphere.VirtualMachine, error) {
 	log := logger.GetLogger(ctx).With("volumeID", volumeID, "nodeID", nodeID, "vCenter", vcHost)
 	va, err := commonco.ContainerOrchestratorUtility.GetVolumeAttachment(ctx, volumeID, nodeID)
 	if err != nil && !apierrors.IsNotFound(err) {
 		log.Errorw("Cannot read volume attachment", "error", err)
-		return nil, status.Error(codes.Unavailable, "cannot read volume attachment")
+		return nil, status.Errorf(codes.Unavailable, "cannot read volume attachment: %v", err)
 	}
+	var metadata map[string]string
 	if err == nil && va != nil {
-		metadata := va.Status.AttachmentMetadata
-		// Neither new key is present on attachments created by older drivers.
-		// A partially written identity must not silently use a different VM.
-		if metadata[common.AttributeVmMoRef] != "" || metadata[common.AttributeVCenterInstanceUUID] != "" {
-			if nodeID != va.Spec.NodeName && !strings.EqualFold(nodeID, metadata[common.AttributeVmUUID]) {
-				return nil, status.Error(codes.FailedPrecondition, "attachment VM UUID does not match requested node")
-			}
-			vc, err := getVCenterManagerForVCenter(ctx, c).GetVirtualCenter(ctx, vcHost)
-			if err != nil {
-				log.Errorw("Cannot get vCenter for saved VM", "error", err)
-				return nil, status.Error(codes.Unavailable, "cannot get vCenter for saved VM")
-			}
-			if err := vc.Connect(ctx); err != nil {
-				log.Errorw("Cannot connect to vCenter for saved VM", "error", err)
-				return nil, status.Error(codes.Unavailable, "cannot connect to vCenter for saved VM")
-			}
-			return common.GetSavedAttachmentVM(ctx, vc, metadata, false)
-		}
+		metadata = va.Status.AttachmentMetadata
+	}
+	// Neither new key is present on attachments created by older drivers.
+	// A partially written identity must not silently use a different VM.
+	hasIdentity := metadata[common.AttributeVmMoRef] != "" || metadata[common.AttributeVCenterInstanceUUID] != ""
+	if hasIdentity && nodeID != va.Spec.NodeName && !strings.EqualFold(nodeID, metadata[common.AttributeVmUUID]) {
+		return nil, status.Error(codes.FailedPrecondition, "attachment VM UUID does not match requested node")
 	}
 	vm, err := c.nodeMgr.GetNodeVMByNameOrUUID(ctx, nodeID)
 	if errors.Is(err, node.ErrNodeNotFound) {
 		vm, err = c.nodeMgr.GetNodeVMByUuid(ctx, nodeID)
 	}
-	if errors.Is(err, vsphere.ErrVMNotFound) {
+	if err == nil {
+		if vm == nil {
+			return nil, status.Error(codes.Unavailable, "VM lookup returned no VM")
+		}
+		return vm, nil
+	}
+	if !errors.Is(err, vsphere.ErrVMNotFound) {
+		log.Errorw("Cannot look up VM", "error", err)
+		return nil, status.Errorf(codes.Unavailable, "cannot look up VM: %v", err)
+	}
+	if !hasIdentity {
 		return nil, nil
 	}
+	vc, err := getVCenterManagerForVCenter(ctx, c).GetVirtualCenter(ctx, vcHost)
 	if err != nil {
-		log.Errorw("Cannot verify VM without saved attachment identity", "error", err)
-		return nil, status.Error(codes.Unavailable, "cannot verify VM without saved attachment identity")
+		log.Errorw("Cannot get vCenter for saved VM", "error", err)
+		return nil, status.Errorf(codes.Unavailable, "cannot get vCenter for saved VM: %v", err)
 	}
-	if vm == nil {
-		return nil, status.Error(codes.Unavailable, "VM lookup returned no VM")
+	if err := vc.Connect(ctx); err != nil {
+		log.Errorw("Cannot connect to vCenter for saved VM", "error", err)
+		return nil, status.Errorf(codes.Unavailable, "cannot connect to vCenter for saved VM: %v", err)
 	}
-	return vm, nil
+	return common.GetSavedAttachmentVM(ctx, vc, metadata, false)
 }

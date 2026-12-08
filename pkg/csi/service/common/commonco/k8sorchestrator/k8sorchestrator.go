@@ -484,6 +484,7 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 
 	if controllerClusterFlavor == cnstypes.CnsClusterFlavorVanilla && serviceMode != "node" &&
 		operationMode != operationModeWebHookServer {
+		k8sOrchestratorInstance.informerManager.InitVolumeAttachmentInformer()
 		if err := k8sOrchestratorInstance.informerManager.GetVolumeAttachmentInformer().AddIndexers(
 			cache.Indexers{attachmentNodeIndex: attachmentNodeIndexFunc}); err != nil {
 			log.Errorw("Failed to index volume attachments", "error", err)

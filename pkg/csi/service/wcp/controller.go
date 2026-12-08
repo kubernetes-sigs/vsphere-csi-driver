@@ -2742,7 +2742,8 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		// stop finding the VM when its configuration becomes inaccessible.
 		publishInfo, err := common.AttachmentVMIdentity(vc, podVM)
 		if err != nil {
-			return nil, csifault.CSIInternalFault, err
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+				"failed to build attachment identity for volume %s. Error: %v", req.VolumeId, err)
 		}
 		publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
 		publishInfo[common.AttributeFirstClassDiskUUID] = common.FormatDiskUUID(diskUUID)

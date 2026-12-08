@@ -144,6 +144,8 @@ func TestDeleteWhileVMIsInaccessible(t *testing.T) {
 		origClientFunc := newClientFunc
 		t.Cleanup(func() { newClientFunc = origClientFunc })
 		newClientFunc = func(context.Context) (kubernetes.Interface, error) { return getClientSetWithPvc(), nil }
+		origCO := commonco.ContainerOrchestratorUtility
+		t.Cleanup(func() { commonco.ContainerOrchestratorUtility = origCO })
 		commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 		GetVMFromVcenter = func(context.Context, string, *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine,
 			error) {
@@ -174,7 +176,7 @@ func TestDeleteWhileVMIsInaccessible(t *testing.T) {
 
 		t.Run("released when the VM is really deleted", func(t *testing.T) {
 			r, req := newOwnedEnv(t, true, instanceUUID, string(ownerUID), ref.Value)
-			unittestcommon.MakeSimulatedVMInaccessible(ctx, client, ref)
+			defer unittestcommon.MakeSimulatedVMInaccessible(ctx, client, ref)()
 			simulator.Map(ctx).Remove(simulator.NewContext(), ref)
 
 			_, err := r.Reconcile(ctx, req)

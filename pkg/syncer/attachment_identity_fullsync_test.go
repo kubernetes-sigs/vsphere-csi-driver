@@ -70,6 +70,7 @@ func newAttachmentIdentitySyncer(t *testing.T, flavor cnstypes.CnsClusterFlavor,
 	client := fake.NewClientset(objects...)
 	factory := informers.NewSharedInformerFactory(client, 0)
 	manager := k8s.NewInformerFromFactory(context.Background(), client, factory)
+	manager.InitVolumeAttachmentInformer()
 	indexer := manager.GetVolumeAttachmentInformer().GetIndexer()
 	for _, va := range vas {
 		if err := indexer.Add(va.DeepCopy()); err != nil {

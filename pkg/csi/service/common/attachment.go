@@ -75,7 +75,7 @@ func GetSavedAttachmentVM(ctx context.Context, vc *vsphere.VirtualCenter,
 			return nil, nil
 		}
 		log.Errorw("Cannot inspect saved VM", "error", err)
-		return nil, status.Error(codes.Unavailable, "cannot inspect saved VM")
+		return nil, status.Errorf(codes.Unavailable, "cannot inspect saved VM: %v", err)
 	}
 	var actualUUID string
 	if properties.Config != nil {
@@ -109,7 +109,7 @@ func isAttachmentVMDeleted(err error, ref types.ManagedObjectReference) bool {
 	}
 	if soap.IsVimFault(err) {
 		if fault, ok := soap.ToVimFault(err).(*types.ManagedObjectNotFound); ok {
-			return fault.Obj == ref
+			return fault.Obj.Type == ref.Type && fault.Obj.Value == ref.Value
 		}
 	}
 	return false

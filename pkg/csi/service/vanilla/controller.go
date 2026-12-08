@@ -1858,7 +1858,8 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			log.Debugf("Found VirtualMachine for node:%q.", req.NodeId)
 			vc, err := getVCenterManagerForVCenter(ctx, c).GetVirtualCenter(ctx, nodevm.VirtualCenterHost)
 			if err != nil {
-				return nil, csifault.CSIInternalFault, err
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to get vCenter %q for node %q. Error: %v", nodevm.VirtualCenterHost, req.NodeId, err)
 			}
 			// faultType is returned from manager.AttachVolume.
 			diskUUID, faultType, err := common.AttachVolumeUtil(ctx, volumeManager, nodevm, req.VolumeId,
@@ -1872,7 +1873,8 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 			// without another vCenter lookup or a separate Kubernetes write.
 			identity, err := common.AttachmentVMIdentity(vc, nodevm)
 			if err != nil {
-				return nil, csifault.CSIInternalFault, err
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to build attachment identity for volume %q on node %q. Error: %v", req.VolumeId, req.NodeId, err)
 			}
 			publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
 			publishInfo[common.AttributeFirstClassDiskUUID] = common.FormatDiskUUID(diskUUID)

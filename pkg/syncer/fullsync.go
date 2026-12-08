@@ -2606,8 +2606,6 @@ func annotateSupervisorPVCsWithWorkloadType(ctx context.Context,
 		return
 	}
 
-	// vaLister is only populated if CSI_Backup_API or ImprovedVolumeVisibility was enabled at
-	// syncer startup; a runtime FSS toggle without a restart can leave it nil.
 	attachedPVs := map[string]struct{}{}
 	if metadataSyncer.vaLister == nil {
 		log.Warnf("annotateSupervisorPVCsWithWorkloadType: VolumeAttachment lister not initialized; " +

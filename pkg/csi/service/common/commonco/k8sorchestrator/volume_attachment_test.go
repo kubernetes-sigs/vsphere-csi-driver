@@ -59,6 +59,7 @@ func TestAttachmentLookupByNodeID(t *testing.T) {
 			client := fake.NewClientset(va)
 			factory := informers.NewSharedInformerFactory(client, 0)
 			manager := k8s.NewInformerFromFactory(ctx, client, factory)
+			manager.InitVolumeAttachmentInformer()
 			informer := manager.GetVolumeAttachmentInformer()
 			if err := informer.AddIndexers(cache.Indexers{attachmentNodeIndex: attachmentNodeIndexFunc}); err != nil {
 				logger.GetLogger(t.Context()).Errorw("Test operation failed", "test", t.Name(), "error", err)

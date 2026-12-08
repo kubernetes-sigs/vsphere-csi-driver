@@ -19,6 +19,7 @@ package wcp
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -36,24 +37,25 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
-// getPodVMForUnpublish uses the reference saved at attach time.
+// getPodVMForUnpublish searches by UUID first and uses the reference saved at attach
+// time only when that search finds nothing.
 func getPodVMForUnpublish(ctx context.Context, vc *vsphere.VirtualCenter, datacenter string,
 	metadata map[string]string) (*vsphere.VirtualMachine, error) {
 	log := logger.GetLogger(ctx).With("datacenter", datacenter, "vmUUID", metadata[common.AttributeVmUUID])
-	if metadata[common.AttributeVmMoRef] != "" || metadata[common.AttributeVCenterInstanceUUID] != "" {
-		return common.GetSavedAttachmentVM(ctx, vc, metadata, true)
-	}
 	uuid := metadata[common.AttributeVmUUID]
 	if uuid == "" {
 		return nil, status.Error(codes.FailedPrecondition, "attachment has no PodVM identity")
 	}
 	vm, err := getVMByInstanceUUIDInDatacenter(ctx, vc, datacenter, uuid)
 	if errors.Is(err, vsphere.ErrVMNotFound) {
-		return nil, nil
+		if metadata[common.AttributeVmMoRef] == "" && metadata[common.AttributeVCenterInstanceUUID] == "" {
+			return nil, nil
+		}
+		return common.GetSavedAttachmentVM(ctx, vc, metadata, true)
 	}
 	if err != nil {
-		log.Errorw("Cannot verify PodVM without a saved attachment reference", "error", err)
-		return nil, status.Error(codes.Unavailable, "cannot verify PodVM without a saved attachment reference")
+		log.Errorw("Cannot look up PodVM", "error", err)
+		return nil, status.Errorf(codes.Unavailable, "cannot look up PodVM: %v", err)
 	}
 	if vm == nil {
 		return nil, status.Error(codes.Unavailable, "PodVM UUID lookup returned no VM")
@@ -61,7 +63,7 @@ func getPodVMForUnpublish(ctx context.Context, vc *vsphere.VirtualCenter, datace
 	identity, err := common.AttachmentVMIdentity(vc, vm)
 	if err != nil {
 		log.Errorw("Cannot identify PodVM", "vmMoRef", vm.Reference(), "error", err)
-		return nil, status.Error(codes.Unavailable, "cannot identify PodVM")
+		return nil, status.Errorf(codes.Unavailable, "cannot identify PodVM: %v", err)
 	}
 	return common.GetSavedAttachmentVM(ctx, vc, identity, true)
 }
@@ -78,7 +80,7 @@ func checkPodVMAttachment(ctx context.Context, vc *vsphere.VirtualCenter, datace
 	devices, err := vm.Device(ctx)
 	if err != nil {
 		log.Errorw("Cannot verify volume on PodVM", "error", err)
-		return nil, false, status.Error(codes.Unavailable, "cannot verify volume on PodVM")
+		return nil, false, status.Errorf(codes.Unavailable, "cannot verify volume on PodVM: %v", err)
 	}
 	if len(devices) == 0 {
 		log.Error("Device list is empty for PodVM")
@@ -134,7 +136,7 @@ func (c *controller) unpublishPodVolume(ctx context.Context, req *csi.Controller
 	}
 	if err != nil {
 		log.Errorw("Cannot read VolumeAttachment", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "cannot read VolumeAttachment")
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot read VolumeAttachment: %v", err)
 	}
 	if va == nil {
 		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "VolumeAttachment lookup returned no object")
@@ -153,7 +155,7 @@ func (c *controller) unpublishPodVolume(ctx context.Context, req *csi.Controller
 	vcdcMap, err := getDatacenterFromConfig(c.manager.CnsConfig)
 	if err != nil {
 		log.Errorw("Cannot get configured datacenter", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Internal, "cannot get configured datacenter")
+		return csifault.CSIInternalFault, status.Errorf(codes.Internal, "cannot get configured datacenter: %v", err)
 	}
 	var vcHost, datacenter string
 	for host, dc := range vcdcMap {
@@ -163,11 +165,11 @@ func (c *controller) unpublishPodVolume(ctx context.Context, req *csi.Controller
 	vc, err := c.manager.VcenterManager.GetVirtualCenter(ctx, commontypes.NewFQDN(vcHost))
 	if err != nil {
 		log.Errorw("Cannot get vCenter", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "cannot get vCenter")
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot get vCenter: %v", err)
 	}
 	if err := vc.Connect(ctx); err != nil {
 		log.Errorw("Cannot connect to vCenter", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "cannot connect to vCenter")
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot connect to vCenter: %v", err)
 	}
 	if csiDetachEnabled {
 		vm, err := getPodVMForUnpublish(ctx, vc, datacenter, metadata)
@@ -177,7 +179,7 @@ func (c *controller) unpublishPodVolume(ctx context.Context, req *csi.Controller
 		if vm != nil {
 			if fault, err := common.DetachVolumeUtil(ctx, c.manager.VolumeManager, vm, req.VolumeId); err != nil {
 				log.Errorw("Failed to detach volume", "vmMoRef", vm.Reference(), "error", err)
-				return fault, status.Error(codes.Internal, "failed to detach volume")
+				return fault, status.Errorf(codes.Internal, "failed to detach volume: %v", err)
 			}
 		}
 		return finish()
@@ -195,7 +197,7 @@ func (c *controller) unpublishPodVolume(ctx context.Context, req *csi.Controller
 			return csifault.CSIInternalFault, err
 		}
 		log.Errorw("Could not verify volume detach", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "could not verify volume detach")
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "could not verify volume detach: %v", err)
 	}
 	// The poll's own deadline expired with the disk still attached. Recheck
 	// before considering the existing powered-off VM or relocation fallbacks.
@@ -227,7 +229,7 @@ func (c *controller) detachPodVMAfterTimeout(ctx context.Context,
 		powerState, err := vm.PowerState(ctx)
 		if err != nil {
 			log.Errorw("Cannot read PodVM power state", "error", err)
-			return csifault.CSIInternalFault, status.Error(codes.Unavailable, "cannot read PodVM power state")
+			return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot read PodVM power state: %v", err)
 		}
 		if powerState != types.VirtualMachinePowerStatePoweredOff {
 			log.Errorw("Volume is still attached to PodVM", "powerState", powerState)
@@ -235,7 +237,7 @@ func (c *controller) detachPodVMAfterTimeout(ctx context.Context,
 		}
 		if fault, err := common.DetachVolumeUtil(ctx, c.manager.VolumeManager, vm, req.VolumeId); err != nil {
 			log.Errorw("Failed to detach volume from powered-off PodVM", "error", err)
-			return fault, status.Error(codes.Internal, "failed to detach volume from powered-off PodVM")
+			return fault, status.Errorf(codes.Internal, "failed to detach volume from powered-off PodVM: %v", err)
 		}
 		return "", nil
 	}
@@ -244,14 +246,16 @@ func (c *controller) detachPodVMAfterTimeout(ctx context.Context,
 	host, err := vm.HostSystem(ctx)
 	if err != nil {
 		log.Errorw("Cannot read PodVM host", "error", err)
-		return csifault.CSIInternalFault, status.Error(codes.Unavailable, "cannot read PodVM host")
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot read PodVM host: %v", err)
 	}
-	nodeHosts := commonco.ContainerOrchestratorUtility.GetNodeNameToHostMoIDMap(ctx)
-	for _, name := range nodes {
-		if name != req.NodeId && nodeHosts[name] == host.Reference().Value {
-			log.Infow("PodVM moved; completing unpublish on previous node", "currentNodeID", name)
-			return "", nil
-		}
+	owners, err := commonco.ContainerOrchestratorUtility.GetNodeIDtoNameMap(ctx)
+	if err != nil {
+		log.Errorw("Cannot read ESXi host ownership", "error", err)
+		return csifault.CSIInternalFault, status.Errorf(codes.Unavailable, "cannot read ESXi host ownership: %v", err)
+	}
+	if owner := owners[host.Reference().Value]; owner != req.NodeId && slices.Contains(nodes, owner) {
+		log.Infow("PodVM moved; completing unpublish on previous node", "currentNodeID", owner)
+		return "", nil
 	}
 	log.Errorw("Volume remains attached and PodVM relocation is not verified", "hostMoRef", host.Reference(),
 		"attachmentNodes", nodes)

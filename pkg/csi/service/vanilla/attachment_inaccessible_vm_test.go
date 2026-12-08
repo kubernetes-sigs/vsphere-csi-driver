@@ -112,11 +112,29 @@ func TestVanillaGetVMForUnpublishWithInaccessibleVMWhoseUUIDLookupReturnsNothing
 			}
 		})
 
+		t.Run("VM registered again under a new MoRef is found by UUID", func(t *testing.T) {
+			moved := map[string]string{}
+			for k, v := range identity {
+				moved[k] = v
+			}
+			moved[common.AttributeVmMoRef] = "vm-registered-before"
+			commonco.ContainerOrchestratorUtility = attachmentTestCO{va: &storagev1.VolumeAttachment{
+				Status: storagev1.VolumeAttachmentStatus{AttachmentMetadata: moved},
+			}}
+
+			got, err := c.getVMForUnpublish(ctx, "volume", biosUUID, host)
+
+			assert.NoError(t, err)
+			if assert.NotNil(t, got, "the VM must be found by UUID, not released") {
+				assert.Equal(t, vm.Reference(), got.Reference())
+			}
+		})
+
 		t.Run("VM that is really deleted completes the unpublish", func(t *testing.T) {
 			commonco.ContainerOrchestratorUtility = attachmentTestCO{va: &storagev1.VolumeAttachment{
 				Status: storagev1.VolumeAttachmentStatus{AttachmentMetadata: identity},
 			}}
-			unittestcommon.MakeSimulatedVMInaccessible(ctx, client, vm.Reference())
+			defer unittestcommon.MakeSimulatedVMInaccessible(ctx, client, vm.Reference())()
 			simulator.Map(ctx).Remove(simulator.NewContext(), vm.Reference())
 
 			got, err := c.getVMForUnpublish(ctx, "volume", biosUUID, host)

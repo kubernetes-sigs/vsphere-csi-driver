@@ -49,13 +49,14 @@ import (
 
 type podAttachmentTestCO struct {
 	commonco.COCommonInterface
-	va        *storagev1.VolumeAttachment
-	err       error
-	direct    bool
-	cleared   int
-	clearErr  error
-	nodes     []string
-	hostNodes map[string]string
+	va         *storagev1.VolumeAttachment
+	err        error
+	direct     bool
+	cleared    int
+	clearErr   error
+	nodes      []string
+	hostOwners map[string]string
+	ownersErr  error
 }
 
 func (co *podAttachmentTestCO) GetVolumeAttachment(context.Context, string, string) (
@@ -76,8 +77,8 @@ func (co *podAttachmentTestCO) GetNodesForVolumes(_ context.Context, volumes []s
 	return map[string][]string{volumes[0]: co.nodes}
 }
 
-func (co *podAttachmentTestCO) GetNodeNameToHostMoIDMap(context.Context) map[string]string {
-	return co.hostNodes
+func (co *podAttachmentTestCO) GetNodeIDtoNameMap(context.Context) (map[string]string, error) {
+	return co.hostOwners, co.ownersErr
 }
 
 type podAttachmentTestVCs struct {
@@ -172,6 +173,7 @@ func TestWCPUnpublishAttachmentIdentity(t *testing.T) {
 					missingVM  bool
 					wrongVC    bool
 					wrongUUID  bool
+					staleMoRef bool
 					partial    bool
 					fake       bool
 					noIdentity bool
@@ -190,10 +192,15 @@ func TestWCPUnpublishAttachmentIdentity(t *testing.T) {
 						state: types.VirtualMachineConnectionStateInaccessible, wantCode: codes.Unavailable},
 					{name: "disconnected", state: types.VirtualMachineConnectionStateDisconnected, wantCode: codes.Unavailable},
 					{name: "legacy lookup miss is gone", legacy: true, missingVM: true},
-					{name: "wrong vCenter", wrongVC: true, wantCode: codes.FailedPrecondition},
+					{name: "re-registered VM found by UUID", state: types.VirtualMachineConnectionStateConnected,
+						staleMoRef: true},
+					{name: "wrong vCenter, VM found by UUID", state: types.VirtualMachineConnectionStateConnected,
+						wrongVC: true},
+					{name: "wrong vCenter, VM not found by UUID", missingVM: true, wrongVC: true,
+						wantCode: codes.FailedPrecondition},
 					{name: "wrong instance UUID", state: types.VirtualMachineConnectionStateConnected,
 						wrongUUID: true, wantCode: codes.FailedPrecondition},
-					{name: "partial metadata", partial: true, wantCode: codes.FailedPrecondition},
+					{name: "partial metadata", missingVM: true, partial: true, wantCode: codes.FailedPrecondition},
 					{name: "never attached, no identity", noIdentity: true},
 					{name: "attached, no identity", noIdentity: true, attached: true, wantCode: codes.FailedPrecondition},
 					{name: "fake attachment", fake: true},
@@ -222,6 +229,9 @@ func TestWCPUnpublishAttachmentIdentity(t *testing.T) {
 						}
 						if tc.wrongVC {
 							metadata[common.AttributeVCenterInstanceUUID] = "other-vcenter"
+						}
+						if tc.staleMoRef {
+							metadata[common.AttributeVmMoRef] = "vm-registered-before"
 						}
 						if tc.partial {
 							delete(metadata, common.AttributeVCenterInstanceUUID)
@@ -253,7 +263,8 @@ func TestWCPUnpublishAttachmentIdentity(t *testing.T) {
 							t.FailNow()
 						}
 						wantDetaches := 0
-						if direct && (tc.name == "saved reference" || tc.name == "legacy reference" || tc.detachErr != nil) {
+						if direct && (tc.name == "saved reference" || tc.name == "legacy reference" || tc.staleMoRef ||
+							tc.name == "wrong vCenter, VM found by UUID" || tc.detachErr != nil) {
 							wantDetaches = 1
 						}
 						if volumes.calls != wantDetaches {
@@ -359,6 +370,7 @@ func TestWCPDetachTimeoutFallback(t *testing.T) {
 			actualNode  string
 			poweredOff  bool
 			missingHost bool
+			ownersErr   error
 			detachErr   error
 			wantCode    codes.Code
 			wantDetach  int
@@ -373,6 +385,8 @@ func TestWCPDetachTimeoutFallback(t *testing.T) {
 				wantCode: codes.Unavailable},
 			{name: "verified relocation", nodes: []string{"new"}, actualNode: "new"},
 			{name: "unknown host mapping", nodes: []string{"new"}, wantCode: codes.Unavailable},
+			{name: "host ownership unavailable", nodes: []string{"new"}, actualNode: "new",
+				ownersErr: errors.New("NodeMapping unavailable"), wantCode: codes.Unavailable},
 			{name: "missing host", nodes: []string{"new"}, missingHost: true, wantCode: codes.Unavailable},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -381,9 +395,9 @@ func TestWCPDetachTimeoutFallback(t *testing.T) {
 				if tc.poweredOff {
 					simVM.Summary.Runtime.PowerState = types.VirtualMachinePowerStatePoweredOff
 				}
-				co := &podAttachmentTestCO{nodes: tc.nodes, hostNodes: make(map[string]string)}
+				co := &podAttachmentTestCO{nodes: tc.nodes, hostOwners: make(map[string]string), ownersErr: tc.ownersErr}
 				if tc.actualNode != "" {
-					co.hostNodes[tc.actualNode] = originalHost.Value
+					co.hostOwners[originalHost.Value] = tc.actualNode
 				}
 				if tc.missingHost {
 					simVM.Summary.Runtime.Host = nil

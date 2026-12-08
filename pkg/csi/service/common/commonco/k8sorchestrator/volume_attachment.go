@@ -59,6 +59,9 @@ func (c *K8sOrchestrator) getVolumeAttachmentByNodeID(ctx context.Context, volum
 	*storagev1.VolumeAttachment, error) {
 	log := logger.GetLogger(ctx).With("volumeID", volumeID, "nodeID", nodeID)
 	informer := c.informerManager.GetVolumeAttachmentInformer()
+	if informer == nil {
+		return nil, errors.New("volume attachment informer is not registered")
+	}
 	if !informer.HasSynced() {
 		return nil, errors.New("volume attachment cache has not synced")
 	}
