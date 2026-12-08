@@ -1090,6 +1090,8 @@ func TestExpandFileVolumeInvalidRequestMetric(t *testing.T) {
 	}
 }
 
+// TestMigratedExtendVolume helps test ControllerExpandVolume with VolumeId
+// having migrated volume.
 func TestMigratedExtendVolume(t *testing.T) {
 	ct := getControllerTest(t)
 	reqExpand := &csi.ControllerExpandVolumeRequest{
