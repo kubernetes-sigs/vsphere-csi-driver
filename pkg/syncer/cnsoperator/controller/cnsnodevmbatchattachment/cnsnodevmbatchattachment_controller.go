@@ -960,9 +960,17 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 
 	// A requested volume without a result of its own (e.g. the whole batch call failed) gets an
 	// AttachFailed entry. Without it, the reserved PVC has no status entry, and if the volume is then
-	// removed from spec, its annotation and finalizer are left behind. Its outcome is unknown: if the
-	// disk did get attached, the next reconcile attaches it again, as getVolumesToAttach adds a spec
-	// PVC whose status entry is failed even when its disk is attached.
+	// removed from spec, its annotation and finalizer are left behind.
+	//
+	// Whether the disk got attached is not known. BatchAttachVolumes returns no results when it fails
+	// after the CNS task was submitted (e.g. waiting for the task times out, or its results cannot be
+	// read), and the task may still have attached the disk. So the reservation is kept, and the next
+	// reconcile sorts it out:
+	//   - Volume still in spec: getVolumesToAttach adds a spec PVC whose status entry is failed, even
+	//     if its disk is attached, so CnsAttach is called again and the entry becomes Attached.
+	//   - Volume removed from spec: If its disk is attached, the detach
+	//     path detaches it. If not, the stale-entry path removes the entry. Either way, this VM's
+	//     annotation and the finalizer are removed from the PVC.
 	for _, req := range batchAttachRequest {
 		if gotResult[req.VolumeID] {
 			continue

@@ -1532,14 +1532,8 @@ var errPvcBeingDeleted = errors.New("PVC is being deleted")
 // PVC in a single patch, before its disk is attached. Then the PVC cannot be deleted while an
 // attach of its disk may be in flight, even if CSI crashes right after the attach.
 //
-// The PVC is read from the API server, not the informer cache, so that a PVC that is being deleted
-// is seen. Such a PVC is not reserved (errPvcBeingDeleted): the API server rejects a new finalizer
-// on it, but if it already has the CNS finalizer (e.g. a shared PVC attached to another VM), the
-// patch would only add the annotation and be accepted, and we would attach a PVC being deleted.
-//
-// The patch carries only this VM's annotation key, so other annotations are not written back from
-// a stale copy. It carries the resourceVersion, because a merge patch replaces the whole finalizer
-// list. On a conflict, the PVC is read again and the patch retried.
+// A PVC that is being deleted is not reserved, and errPvcBeingDeleted is returned, so that its disk
+// is not attached.
 func reservePvcForAttach(ctx context.Context, k8sClient kubernetes.Interface,
 	pvcName string, namespace string, vmInstanceUUID string) error {
 	log := logger.GetLogger(ctx)
