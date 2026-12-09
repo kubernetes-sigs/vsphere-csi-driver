@@ -27,6 +27,8 @@ import (
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -37,8 +39,18 @@ import (
 	csicommon "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	ctrlcommoon "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/byokoperator/controller/common"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
+)
+
+const (
+	// eventSourceComponent is the component events from this controller are reported under.
+	eventSourceComponent = "vsphere-csi-byok-operator"
+	// eventReasonEncryptionClassNotApplied is the reason of the event recorded on a PVC whose
+	// encryption-class annotation has no effect because the volume's storage policy does not
+	// encrypt.
+	eventReasonEncryptionClassNotApplied = "EncryptionClassNotApplied"
 )
 
 func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Options) error {
@@ -47,11 +59,21 @@ func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Opt
 		controlledTypeName = reflect.TypeOf(controlledType).Elem().Name()
 	)
 
+	k8sClient, err := k8s.NewClient(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes client: %w", err)
+	}
+	eventBroadcaster := record.NewBroadcaster()
+	eventBroadcaster.StartRecordingToSink(
+		&typedcorev1.EventSinkImpl{Interface: k8sClient.CoreV1().Events("")})
+
 	r := &reconciler{
 		Client:        mgr.GetClient(),
 		logger:        logger.GetLoggerWithNoContext().Named("controllers").Named(controlledTypeName),
 		cryptoClient:  opts.CryptoClient,
 		volumeManager: opts.VolumeManager,
+		recorder: eventBroadcaster.NewRecorder(mgr.GetScheme(),
+			corev1.EventSource{Component: eventSourceComponent}),
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
@@ -68,6 +90,8 @@ type reconciler struct {
 	logger        *zap.SugaredLogger
 	cryptoClient  crypto.Client
 	volumeManager volume.Manager
+	// recorder records events on PVCs. It may be nil, in which case no events are recorded.
+	recorder record.EventRecorder
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -103,6 +127,7 @@ func (r *reconciler) reconcileNormal(ctx context.Context, pvc *corev1.Persistent
 	if err != nil {
 		return err
 	} else if !encrypted {
+		r.recordEncryptionClassNotApplied(pvc)
 		return nil
 	}
 
@@ -176,6 +201,23 @@ func (r *reconciler) reconcileNormal(ctx context.Context, pvc *corev1.Persistent
 	return r.volumeManager.UpdateVolumeCrypto(ctx, updateSpec)
 }
 
+// recordEncryptionClassNotApplied records an event on a PVC that has the encryption-class
+// annotation while the storage policy backing its volume does not encrypt, so that the
+// annotation having no effect is visible to the user. This is a valid state: the annotation
+// can be set ahead of a change to an encryption storage policy, and it is also what is left
+// when such a change is rejected as Infeasible.
+func (r *reconciler) recordEncryptionClassNotApplied(pvc *corev1.PersistentVolumeClaim) {
+	encClassName := crypto.GetEncryptionClassNameForPVC(pvc)
+	if encClassName == "" || r.recorder == nil {
+		return
+	}
+
+	r.recorder.Eventf(pvc, corev1.EventTypeNormal, eventReasonEncryptionClassNotApplied,
+		"EncryptionClass %q from annotation %s is not applied: the storage policy of the volume "+
+			"does not support encryption. It is applied once the volume is on an encryption storage policy",
+		encClassName, crypto.PVCEncryptionClassAnnotationName)
+}
+
 // isVACChangePending reports whether the PVC requests a VolumeAttributesClass that has not
 // yet taken effect and whose change is not settled: the resizer hasn't picked it up yet, or
 // reports it Pending or InProgress. A change rejected as Infeasible is settled. Only applies
@@ -190,9 +232,11 @@ func (r *reconciler) isVACChangePending(ctx context.Context, pvc *corev1.Persist
 	}
 
 	// Infeasible means the change to this VAC was rejected, so the volume keeps its previous
-	// policy, and the external-resizer won't retry until the VAC is edited. Treat it as settled
-	// rather than blocking encryption indefinitely, unless it is for an earlier VAC (the VAC has
-	// since been edited and the new change hasn't started yet).
+	// policy. The external-resizer only retries it from its slow-retry queue (see
+	// ControllerModifyVolume), so treat it as settled rather than blocking encryption
+	// indefinitely; if a retry does go through, the status leaves Infeasible and the change is
+	// pending again. An Infeasible status for an earlier VAC is not settled: the VAC has since
+	// been edited and the new change hasn't started yet.
 	modifyStatus := pvc.Status.ModifyVolumeStatus
 	return modifyStatus == nil ||
 		modifyStatus.Status != corev1.PersistentVolumeClaimModifyVolumeInfeasible ||
