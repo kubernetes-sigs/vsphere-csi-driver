@@ -503,6 +503,31 @@ func TestDeleteVolumeArchiveIsIdempotent(t *testing.T) {
 	require.FileExists(t, filepath.Join(archived, "data.txt"))
 }
 
+// Archiving a volume under a subDir moves <subDir>/<pv name> to the archived- tree. The subDir
+// is removed once it is empty, and kept while another volume still uses it.
+func TestDeleteVolumeArchiveUnderSubDirRemovesEmptyParent(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	a := seedVolume(t, workDir, "pvc-a", "tenant/pvc-a")
+	b := filepath.Join(workDir, "pvc-a", "tenant", "pvc-b")
+	require.NoError(t, os.MkdirAll(b, 0755))
+
+	_, err := cs.DeleteVolume(context.Background(),
+		&csi.DeleteVolumeRequest{VolumeId: "10.0.0.1#export#tenant/pvc-a#pvc-a#archive"})
+	require.NoError(t, err)
+	require.NoDirExists(t, a)
+	require.FileExists(t, filepath.Join(workDir, "pvc-a", "archived-tenant", "pvc-a", "data.txt"))
+	require.DirExists(t, b, "a subDir still used by another volume must stay")
+
+	require.NoError(t, os.Remove(b))
+	c := seedVolume(t, workDir, "pvc-c", "tenant/pvc-c")
+	_, err = cs.DeleteVolume(context.Background(),
+		&csi.DeleteVolumeRequest{VolumeId: "10.0.0.1#export#tenant/pvc-c#pvc-c#archive"})
+	require.NoError(t, err)
+	require.NoDirExists(t, c)
+	require.FileExists(t, filepath.Join(workDir, "pvc-c", "archived-tenant", "pvc-c", "data.txt"))
+	require.NoDirExists(t, filepath.Join(workDir, "pvc-c", "tenant"), "the empty subDir must be removed")
+}
+
 func TestDeleteVolumeRetainLeavesData(t *testing.T) {
 	cs, workDir := newTestControllerServer(t)
 	volDir := seedVolume(t, workDir, "pvc-1", "pvc-1")
@@ -1110,14 +1135,89 @@ func TestNewNFSVolumeGivesEachPVCItsOwnDirectoryUnderSubDir(t *testing.T) {
 	require.Equal(t, "pvc-a", decoded.uuid)
 }
 
-func TestNewNFSVolumeDoesNotNestWhenSubDirUsesPlaceholders(t *testing.T) {
-	params := map[string]string{
-		paramServer: "10.0.0.1", paramShare: "/export",
-		paramSubDir: "tenant/${pv.metadata.name}", pvNameKey: "pvc-1",
+// The PV name is the last path component of every volume directory unless the subDir template
+// already expands ${pv.metadata.name}. A template that expands to the same path for several PVCs
+// would otherwise share one directory, with the same data loss as a literal subDir.
+func TestNewNFSVolumeAppendsPVNameUnlessTemplateHasIt(t *testing.T) {
+	tests := []struct {
+		name, subDir string
+		meta         map[string]string
+		want         string
+	}{
+		{name: "not set", want: "pvc-1"},
+		{name: "literal", subDir: "a14-shared-dir", want: "a14-shared-dir/pvc-1"},
+		{name: "namespace and pvc name", subDir: "${pvc.metadata.namespace}/${pvc.metadata.name}",
+			meta: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "claim", pvNameKey: "pvc-1"},
+			want: "ns/claim/pvc-1"},
+		{name: "namespace alone", subDir: "${pvc.metadata.namespace}",
+			meta: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "claim", pvNameKey: "pvc-1"},
+			want: "ns/pvc-1"},
+		{name: "pvc name alone", subDir: "${pvc.metadata.name}",
+			meta: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "claim", pvNameKey: "pvc-1"},
+			want: "claim/pvc-1"},
+		{name: "pv name in the template", subDir: "tenant/${pv.metadata.name}",
+			meta: map[string]string{pvNameKey: "pvc-1"}, want: "tenant/pvc-1"},
+		{name: "pv name in the middle of the template", subDir: "${pv.metadata.name}/data",
+			meta: map[string]string{pvNameKey: "pvc-1"}, want: "pvc-1/data"},
+		// Without the provisioner's metadata the placeholder is not expanded and would name one
+		// literal directory for every PVC, so the PV name is still appended.
+		{name: "pv name placeholder not expanded", subDir: "tenant/${pv.metadata.name}",
+			want: "tenant/${pv.metadata.name}/pvc-1"},
 	}
-	vol, err := newNFSVolume("pvc-1", 0, params, "")
-	require.NoError(t, err)
-	require.Equal(t, "tenant/pvc-1", vol.subDir)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params := map[string]string{paramServer: "10.0.0.1", paramShare: "/export"}
+			if tt.subDir != "" {
+				params[paramSubDir] = tt.subDir
+			}
+			for k, v := range tt.meta {
+				params[k] = v
+			}
+			vol, err := newNFSVolume("pvc-1", 0, params, "")
+			require.NoError(t, err)
+			require.Equal(t, tt.want, vol.subDir)
+
+			decoded, err := getNfsVolFromID(vol.id)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, decoded.subDir, "the ID must decode to the directory that was created")
+		})
+	}
+}
+
+// Xing's three collision cases: two PVCs that expand a template to the same path still get
+// different directories.
+func TestNewNFSVolumeTemplatesThatCollideGetSeparateDirectories(t *testing.T) {
+	tests := []struct {
+		name, subDir string
+		a, b         map[string]string
+	}{
+		{name: "same namespace", subDir: "${pvc.metadata.namespace}",
+			a: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "one", pvNameKey: "pvc-a"},
+			b: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "two", pvNameKey: "pvc-b"}},
+		{name: "same pvc name in two namespaces", subDir: "${pvc.metadata.name}",
+			a: map[string]string{pvcNamespaceKey: "ns1", pvcNameKey: "data", pvNameKey: "pvc-a"},
+			b: map[string]string{pvcNamespaceKey: "ns2", pvcNameKey: "data", pvNameKey: "pvc-b"}},
+		{name: "same namespace and name in two clusters", subDir: "${pvc.metadata.namespace}/${pvc.metadata.name}",
+			a: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "data", pvNameKey: "pvc-a"},
+			b: map[string]string{pvcNamespaceKey: "ns", pvcNameKey: "data", pvNameKey: "pvc-b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mk := func(name string, meta map[string]string) *nfsVolume {
+				params := map[string]string{paramServer: "10.0.0.1", paramShare: "/export", paramSubDir: tt.subDir}
+				for k, v := range meta {
+					params[k] = v
+				}
+				vol, err := newNFSVolume(name, 0, params, "")
+				require.NoError(t, err)
+				return vol
+			}
+			a, b := mk("pvc-a", tt.a), mk("pvc-b", tt.b)
+			require.NotEqual(t, a.subDir, b.subDir)
+			require.Equal(t, "pvc-a", filepath.Base(a.subDir))
+			require.Equal(t, "pvc-b", filepath.Base(b.subDir))
+		})
+	}
 }
 
 func TestDeleteVolumeOfOnePVCUnderSubDirKeepsTheOthers(t *testing.T) {
