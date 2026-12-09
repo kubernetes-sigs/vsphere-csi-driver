@@ -258,7 +258,12 @@ func (m *MockVolumeManager) BatchAttachVolumes(ctx context.Context,
 			return []cnsvolume.BatchAttachResult{}, "", fmt.Errorf("failed to attach volume")
 		}
 	}
-	return []cnsvolume.BatchAttachResult{}, "", nil
+	// Like CNS, return a result for each volume in the request.
+	results := make([]cnsvolume.BatchAttachResult, 0, len(batchAttachRequest))
+	for _, request := range batchAttachRequest {
+		results = append(results, cnsvolume.BatchAttachResult{VolumeID: request.VolumeID})
+	}
+	return results, "", nil
 }
 
 func (m *MockVolumeManager) SyncVolume(ctx context.Context,

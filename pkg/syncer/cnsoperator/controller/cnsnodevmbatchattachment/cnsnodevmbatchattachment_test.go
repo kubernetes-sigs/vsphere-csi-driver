@@ -60,10 +60,8 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
-	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
-	"github.com/agiledragon/gomonkey/v2"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	"k8s.io/apimachinery/pkg/runtime"
 	v1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
@@ -555,7 +553,23 @@ func TestReconcileWithoutDeletionTimestampWithNoVolumestoAttach(t *testing.T) {
 	})
 }
 
+// stubReservePvcForAttach makes reservePvcForAttach return errs[pvc] (nil if absent) for the
+// duration of the test, and records the PVCs it was called for.
+func stubReservePvcForAttach(t *testing.T, errs map[string]error) *sync.Map {
+	t.Helper()
+	called := &sync.Map{}
+	original := reservePvcForAttachFn
+	reservePvcForAttachFn = func(ctx context.Context, k8sClient kubernetes.Interface,
+		pvcName string, namespace string, vmInstanceUUID string) error {
+		called.Store(pvcName, true)
+		return errs[pvcName]
+	}
+	t.Cleanup(func() { reservePvcForAttachFn = original })
+	return called
+}
+
 func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
+	stubReservePvcForAttach(t, nil)
 
 	t.Run("TestReconcileWithoutDeletionTimestamp", func(t *testing.T) {
 		testCnsNodeVMBatchAttachment := setupTestCnsNodeVMBatchAttachment()
@@ -591,170 +605,6 @@ func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
 		expectedErrorMsg := fmt.Errorf("failed to attach volume")
 		assert.EqualError(t, expectedErrorMsg, err.Error())
 	})
-}
-
-func TestAddPvcAnnotation(t *testing.T) {
-	ctx := context.TODO()
-	vmUUID := "test-vm-uuid"
-	expectedKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
-
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		expectError        bool
-	}{
-		{
-			name:               "PVC with no annotations",
-			initialAnnotations: nil,
-			expectError:        false,
-		},
-		{
-			name:               "PVC with existing annotations",
-			initialAnnotations: map[string]string{"existing": "value"},
-			expectError:        false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sFake.NewClientset()
-
-			// Create PVC in fake cluster
-			pvc := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "test-pvc",
-					Namespace:   "default",
-					Annotations: tt.initialAnnotations,
-				},
-			}
-
-			_, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, pvc, metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("failed to create pvc in fake client: %v", err)
-			}
-
-			// Get PVC from fake client
-			pvcFromClient, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get pvc: %v", err)
-			}
-
-			err = addPvcAnnotation(ctx, client, vmUUID, pvcFromClient)
-
-			if tt.expectError {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			} else if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			// Verify annotation is added
-			updatedPVC, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get updated pvc: %v", err)
-			}
-
-			val, ok := updatedPVC.Annotations[expectedKey]
-			if !ok {
-				t.Errorf("expected annotation %s not found", expectedKey)
-			}
-			if val != "" {
-				t.Errorf("expected annotation value '', got '%s'", val)
-			}
-		})
-	}
-}
-
-func TestRemovePvcAnnotation(t *testing.T) {
-	ctx := context.TODO()
-	vmUUID := "test-vm-uuid"
-	annotationKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
-
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		expectError        bool
-	}{
-		{
-			name:               "PVC with no annotations",
-			initialAnnotations: nil,
-			expectError:        false,
-		},
-		{
-			name:               "PVC without target annotation",
-			initialAnnotations: map[string]string{"some-other": "value"},
-			expectError:        false,
-		},
-		{
-			name:               "PVC with target annotation",
-			initialAnnotations: map[string]string{annotationKey: ""},
-			expectError:        false,
-		},
-		{
-			name: "PVC with multiple annotations including target",
-			initialAnnotations: map[string]string{
-				annotationKey: "",
-				"keep-me":     "yes",
-				"another-key": "value",
-			},
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sFake.NewClientset()
-
-			// Create PVC in fake cluster
-			pvc := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "test-pvc",
-					Namespace:   "default",
-					Annotations: tt.initialAnnotations,
-				},
-			}
-
-			_, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, pvc, metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("failed to create pvc in fake client: %v", err)
-			}
-
-			// Get PVC from fake client to pass to removePvcAnnotation
-			pvcFromClient, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get pvc: %v", err)
-			}
-
-			err = removePvcAnnotation(ctx, client, vmUUID, pvcFromClient)
-			if (err != nil) != tt.expectError {
-				t.Fatalf("unexpected error status: got %v, want error? %v", err, tt.expectError)
-			}
-
-			// Get PVC again to verify annotations
-			updatedPVC, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get updated pvc: %v", err)
-			}
-
-			_, found := updatedPVC.Annotations[annotationKey]
-
-			if found {
-				t.Errorf("annotation not expected after removal. Found annotations: %+v", updatedPVC.Annotations)
-			}
-
-			// Verify that other annotations remain intact
-			for k, v := range tt.initialAnnotations {
-				if k == annotationKey {
-					continue
-				}
-				if updatedPVC.Annotations[k] != v {
-					t.Errorf("annotation %q changed: got %q, want %q", k, updatedPVC.Annotations[k], v)
-				}
-			}
-		})
-	}
 }
 
 func TestPvcHasUsedByAnnotation(t *testing.T) {
@@ -1111,19 +961,11 @@ func TestRemovePvcProtectionFinalizersForTrackedPVCs_NoTrackedPVCs(t *testing.T)
 	clientset := k8sFake.NewClientset()
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
 
-	called := false
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-	patches.ApplyFunc(removePvcFinalizer, func(ctx context.Context, patchClient crclient.Client,
-		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
-		pvcName, namespace, vmInstanceUUID string) error {
-		called = true
-		return nil
-	})
+	removed := stubRemovePvcFinalizer(t)
 
 	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
 	assert.NoError(t, err)
-	assert.False(t, called, "removePvcFinalizer should not run when there are no tracked PVCs")
+	assert.Empty(t, removed.names(), "removePvcFinalizer should not run when there are no tracked PVCs")
 }
 
 func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
@@ -1159,86 +1001,6 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	}
 }
 
-func TestRemovePvcFinalizer_WhenPVCIsPresent(t *testing.T) {
-	ctx := context.Background()
-
-	namespace := "test-ns"
-	pvcName := "mypvc"
-	vmInstanceUUID := "vm-111"
-
-	// Prepare pvc with finalizer and shared annotation
-	pvc := &v1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       pvcName,
-			Namespace:  namespace,
-			Finalizers: []string{cnsoperatortypes.CNSPvcFinalizer},
-			Annotations: map[string]string{
-				"cns.vmware.com/used-by": vmInstanceUUID,
-			},
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	_ = v1.AddToScheme(scheme)
-	_ = cnsopapis.AddToScheme(scheme)
-
-	// fake controller-runtime client (used by PatchFinalizers)
-	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pvc).Build()
-
-	// fake k8s clientset
-	clientset := k8sFake.NewClientset(pvc)
-
-	// fake controller-runtime client for cnsOperatorClient (empty list)
-	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-
-	// ---- Monkey patches ----
-
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-
-	// removePvcAnnotation is expected to succeed
-	patches.ApplyFunc(
-		removePvcAnnotation,
-		func(ctx context.Context, k8sClient interface{}, vmID string, pvcObj *v1.PersistentVolumeClaim) error {
-			return nil
-		})
-
-	// pvcHasUsedByAnnotaion → no: this is last VM
-	patches.ApplyFunc(
-		pvcHasUsedByAnnotaion,
-		func(ctx context.Context, p *v1.PersistentVolumeClaim) bool {
-			return false
-		})
-
-	// PatchFinalizers: expect correct finalizers passed
-	patches.ApplyFunc(
-		k8s.PatchFinalizers,
-		func(ctx context.Context, c crclient.Client, obj crclient.Object, finals []string) error {
-			_, ok := obj.(*v1.PersistentVolumeClaim)
-			if !ok {
-				t.Fatalf("expected PVC object, got %T", obj)
-			}
-
-			if len(finals) != 0 {
-				t.Errorf("expected finalizers to be removed, got %v", finals)
-			}
-
-			return nil
-		},
-	)
-
-	VolumeLock = &sync.Map{}
-	// ---------------------------------------
-	// Run function
-	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
-	// ---------------------------------------
-
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-}
 func TestGetVolumesToDetachFromInstanceWhenAVolumeIsRemoved(t *testing.T) {
 	ctx := context.Background()
 	instance := setupTestCnsNodeVMBatchAttachment()
@@ -1990,20 +1752,7 @@ func TestRemovePvcFinalizer_WhenCnsNodeVmAttachmentExists(t *testing.T) {
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cnsAttachment).Build()
 	clientset := k8sFake.NewClientset(pvc)
 
-	// Monkey patch removePvcAnnotation and pvcHasUsedByAnnotaion
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-
-	patches.ApplyFunc(removePvcAnnotation, func(ctx context.Context, k8sClient interface{},
-		vmID string, pvcObj *v1.PersistentVolumeClaim) error {
-		return nil
-	})
-
-	patches.ApplyFunc(pvcHasUsedByAnnotaion, func(ctx context.Context, pvc *v1.PersistentVolumeClaim) bool {
-		return false // last VM
-	})
 
 	VolumeLock = &sync.Map{}
 
@@ -2570,14 +2319,17 @@ func (m *sharedDiskBatchVolumeManager) ClearVolumeControlFlags(ctx context.Conte
 
 func (m *sharedDiskBatchVolumeManager) BatchAttachVolumes(ctx context.Context,
 	vm *cnsvsphere.VirtualMachine, requests []volumes.BatchAttachRequest) ([]volumes.BatchAttachResult, string, error) {
+	results := make([]volumes.BatchAttachResult, 0, len(requests))
 	for _, request := range requests {
 		m.attachedIDs = append(m.attachedIDs, request.VolumeID)
+		results = append(results, volumes.BatchAttachResult{VolumeID: request.VolumeID})
 	}
-	return nil, "", nil
+	return results, "", nil
 }
 
 func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
 	ctx := context.Background()
+	stubReservePvcForAttach(t, nil)
 	originalCO := commonco.ContainerOrchestratorUtility
 	originalBackupEnabled := isCSIBackupAPIEnabled
 	t.Cleanup(func() {
@@ -4308,8 +4060,7 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 		vm *cnsvsphere.VirtualMachine) (map[string]FCDBackingDetails, map[string]bool, error) {
 		return attached, unmapped, nil
 	}
-	// The finalizer patch is an optimistic-lock patch against the PVC read from the clientset, so
-	// that copy carries the resource version which r.client gives the PVC on create.
+	// The PVC protection is patched with the resource version of the PVC read from the clientset.
 	withVersion := func(pvc *v1.PersistentVolumeClaim) *v1.PersistentVolumeClaim {
 		pvc = pvc.DeepCopy()
 		pvc.ResourceVersion = "1"
@@ -4320,7 +4071,7 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 	r := setTestEnvironment(instance, false)
 	volumeManager := &recordingVolumeManager{}
 	r.volumeManager = volumeManager
-	// The usedby annotation is patched through the clientset, and the finalizer through r.client.
+	// The usedby annotation and the finalizer are patched through the clientset.
 	require.NoError(t, r.client.Create(ctx, pvc1.DeepCopy()))
 	require.NoError(t, r.client.Create(ctx, pvc2.DeepCopy()))
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}}
@@ -4330,10 +4081,8 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 		pvc, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, pvcName, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, want, pvcHasUsedByAnnotaion(ctx, pvc), "usedby annotation of %s", pvcName)
-		withFinalizers := &v1.PersistentVolumeClaim{}
-		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: pvcName},
-			withFinalizers))
-		assert.Equal(t, want, slices.Contains(withFinalizers.Finalizers, cnsoperatortypes.CNSPvcFinalizer),
+		// The annotation and the finalizer are removed in one patch through the clientset.
+		assert.Equal(t, want, slices.Contains(pvc.Finalizers, cnsoperatortypes.CNSPvcFinalizer),
 			"finalizer of %s", pvcName)
 	}
 
