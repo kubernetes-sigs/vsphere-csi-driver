@@ -83,7 +83,7 @@ func newLookupClient(transport *datastoreLookupTransport) *vim25.Client {
 func newPlacementTestManager(store *fakeOperationStore, listView ListViewIf,
 	client *vim25.Client) *defaultManager {
 	m := newDeleteVolumeTestManagerWithListView(store, listView)
-	m.virtualCenter = newTestVirtualCenter(client)
+	m.virtualCenter.Store(newTestVirtualCenter(client))
 	return m
 }
 
@@ -304,7 +304,7 @@ func TestPendingTaskOnAnotherVCenterIsNotMonitored(t *testing.T) {
 
 	view := newTaskUpdateView()
 	m := newPlacementTestManager(store, view, newLookupClient(&datastoreLookupTransport{calls: make(chan struct{}, 1)}))
-	m.virtualCenter.Config.Host = commontypes.NewFQDN("vc-b.example.com")
+	m.vc().Config.Host = commontypes.NewFQDN("vc-b.example.com")
 	m.multivCenterTopologyDeployment = true
 
 	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
@@ -335,7 +335,7 @@ func TestPendingTaskOnSameVCenterIsMonitored(t *testing.T) {
 
 	view := newTaskUpdateView()
 	m := newPlacementTestManager(store, view, newLookupClient(&datastoreLookupTransport{calls: make(chan struct{}, 1)}))
-	m.virtualCenter.Config.Host = commontypes.NewFQDN("vc-a.example.com")
+	m.vc().Config.Host = commontypes.NewFQDN("vc-a.example.com")
 	m.multivCenterTopologyDeployment = true
 
 	done := runCreate(t, ctx, m, view, spec, ref)
