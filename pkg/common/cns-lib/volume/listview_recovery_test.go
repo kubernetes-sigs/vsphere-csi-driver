@@ -111,7 +111,7 @@ func TestCreateVolumeMonitoringInterruptionPreservesTask(t *testing.T) {
 				"pvc-test", "", "", 0, nil, metav1.Now(), ref.Value, "", "",
 				cnsvolumeoperationrequest.TaskInvocationStatusInProgress, "", "")
 			_, _, err := m.MonitorCreateVolumeTask(ctx, &details,
-				object.NewTask(m.virtualCenter.Client.Client, ref), "pvc-test", "cluster")
+				object.NewTask(m.vc().Client.Client, ref), "pvc-test", "cluster")
 			require.ErrorIs(t, err, ErrTaskMonitoring)
 			require.Equal(t, cnsvolumeoperationrequest.TaskInvocationStatusInProgress, details.OperationDetails.TaskStatus)
 			require.Equal(t, ref.Value, details.OperationDetails.TaskID)
@@ -128,7 +128,7 @@ func TestCreateVolumeTerminalTaskFailureIsRecorded(t *testing.T) {
 		"pvc-test", "", "", 0, nil, metav1.Now(), ref.Value, "", "",
 		cnsvolumeoperationrequest.TaskInvocationStatusInProgress, "", "")
 	_, _, err := m.MonitorCreateVolumeTask(ctx, &details,
-		object.NewTask(m.virtualCenter.Client.Client, ref), "pvc-test", "cluster")
+		object.NewTask(m.vc().Client.Client, ref), "pvc-test", "cluster")
 	require.Error(t, err)
 	require.Equal(t, cnsvolumeoperationrequest.TaskInvocationStatusError, details.OperationDetails.TaskStatus)
 }

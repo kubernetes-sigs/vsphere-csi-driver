@@ -68,9 +68,10 @@ type BatchAttachResult struct {
 	FaultType string
 }
 
-func validateManager(ctx context.Context, m *defaultManager) error {
+// validateManager checks the VirtualCenter an operation loaded from its manager with vc().
+func validateManager(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	log := logger.GetLogger(ctx)
-	if m.virtualCenter == nil {
+	if vc == nil {
 		return logger.LogNewError(log, "virtual Center connection not established")
 	}
 	return nil
@@ -194,12 +195,14 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // long query returns (Disconnect on SIGTERM or a configuration reload). The version is then
 // unknown, and on 6.7u3 returning the result unchanged would hand callers entities with an empty
 // ClusterID that look valid, so it returns an error and the caller retries on the new connection.
-func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) (
+//
+// vc is the VirtualCenter the query ran against, as the caller loaded it with defaultManager.vc().
+func updateQueryResult(ctx context.Context, vc *cnsvsphere.VirtualCenter, res *cnstypes.CnsQueryResult) (
 	*cnstypes.CnsQueryResult, error) {
-	version, hasClient := m.virtualCenter.ClientVersion()
+	version, hasClient := vc.ClientVersion()
 	if !hasClient {
 		return nil, fmt.Errorf("vCenter %q has no active client after the query returned, "+
-			"cannot tell whether the result needs its cluster ID populated", m.virtualCenter.Config.Host)
+			"cannot tell whether the result needs its cluster ID populated", vc.Config.Host)
 	}
 	if version == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)

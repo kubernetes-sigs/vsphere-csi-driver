@@ -116,12 +116,11 @@ func newDeleteVolumeTestManager(store *fakeOperationStore, waitErr error) *defau
 // caller supplied listview.
 func newDeleteVolumeTestManagerWithListView(store *fakeOperationStore,
 	listView ListViewIf) *defaultManager {
-	return &defaultManager{
-		virtualCenter:              newTestVirtualCenter(&vim25.Client{}),
+	return withVC(&defaultManager{
 		operationStore:             store,
 		listViewIf:                 listView,
 		idempotencyHandlingEnabled: true,
-	}
+	}, newTestVirtualCenter(&vim25.Client{}))
 }
 
 // seedPendingDelete stores an "InProgress" record carrying taskID, which is what
