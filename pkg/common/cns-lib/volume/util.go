@@ -68,9 +68,10 @@ type BatchAttachResult struct {
 	FaultType string
 }
 
-func validateManager(ctx context.Context, m *defaultManager) error {
+// validateManager checks the VirtualCenter an operation loaded from its manager with vc().
+func validateManager(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	log := logger.GetLogger(ctx)
-	if m.virtualCenter == nil {
+	if vc == nil {
 		return logger.LogNewError(log, "virtual Center connection not established")
 	}
 	return nil
@@ -189,8 +190,11 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // volume.Metadata.EntityMetadata.ClusterID with value from
 // volume.Metadata.ContainerCluster.ClusterId. This is required to make
 // driver code compatible to vSphere 67 release.
-func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
-	if m.virtualCenter.Client.Version == cns.ReleaseVSAN67u3 {
+//
+// vc is the VirtualCenter the query ran against, as the caller loaded it with defaultManager.vc().
+func updateQueryResult(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
+	if vc.Client.Version == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)
 		for volumeIndex, volume := range res.Volumes {
 			for metadataIndex, metadata := range volume.Metadata.EntityMetadata {
