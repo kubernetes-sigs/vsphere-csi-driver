@@ -340,7 +340,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	} else {
 		// If VM was found on vCenter, find the volumes to be attached and detached.
 		volumesToAttach, volumesToDetach, attachedFCDs, disksOnVM, volumeErr, err =
-			getVolumesToAttachAndDetachWithDisksOnVM(batchAttachCtx, instance, vm, r.client, k8sClient,
+			getVolumesToAttachAndDetachWithDisksOnVM(batchAttachCtx, instance, vm, k8sClient,
 				r.cnsOperatorClient)
 		if err != nil {
 			log.Errorf("failed to find volumes to detach for instance %s. Err: %s",
@@ -352,7 +352,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	// Clean up PVCs reserved for an attach to this VM that was never recorded (see
 	// sweepOrphanedPvcReservations). The disks on the VM are known here: if they could not be listed,
 	// the reconcile has already returned with an error and retries.
-	if sweepErr := sweepOrphanedPvcReservations(batchAttachCtx, r.client, k8sClient, r.cnsOperatorClient,
+	if sweepErr := sweepOrphanedPvcReservations(batchAttachCtx, k8sClient, r.cnsOperatorClient,
 		instance, disksOnVM); sweepErr != nil {
 		if instance.DeletionTimestamp != nil {
 			// Once the instance is gone, nothing else removes this VM's annotation from these PVCs, so
@@ -755,7 +755,7 @@ func (r *Reconciler) detachVolumes(ctx context.Context,
 			continue
 		}
 		// The detach succeeded, so clean up the PVC.
-		removeFinalizerAndStatusEntry(ctx, r.client, k8sClient, r.cnsOperatorClient,
+		removeFinalizerAndStatusEntry(ctx, k8sClient, r.cnsOperatorClient,
 			instance, volumeID, volume, volumesThatFailedToDetach)
 		log.Infof("Detach call ended for volume %s of PVC %s in namespace %s for instance %s",
 			volumeID, volume.pvc, instance.Namespace, instance.Name)
@@ -817,7 +817,7 @@ func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 //
 // If the finalizer cannot be removed, the volume is added to volumesThatFailedToDetach so that the
 // next reconcile tries again.
-func removeFinalizerAndStatusEntry(ctx context.Context, client client.Client, k8sClient kubernetes.Interface,
+func removeFinalizerAndStatusEntry(ctx context.Context, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string, volume volumeToDetach,
 	volumesThatFailedToDetach map[string]error) {
@@ -832,7 +832,7 @@ func removeFinalizerAndStatusEntry(ctx context.Context, client client.Client, k8
 		return
 	}
 
-	err := removePvcFinalizer(ctx, client, k8sClient, cnsOperatorClient,
+	err := removePvcFinalizer(ctx, k8sClient, cnsOperatorClient,
 		pvc, instance.Namespace, instance.Spec.InstanceUUID)
 	if err != nil {
 		log.Errorf("failed to remove finalizer from PVC %s. Err: %s", pvc, err)

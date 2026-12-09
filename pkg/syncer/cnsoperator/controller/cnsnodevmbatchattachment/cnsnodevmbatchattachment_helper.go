@@ -143,7 +143,6 @@ func trimMessage(err error) error {
 // caller can retry the remaining failures on the next reconcile.
 func removePvcProtectionFinalizersForTrackedPVCs(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
-	c client.Client,
 	k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client) error {
 	log := logger.GetLogger(ctx)
@@ -166,7 +165,7 @@ func removePvcProtectionFinalizersForTrackedPVCs(ctx context.Context,
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			err := removePvcFinalizerFn(ctx, c, k8sClient, cnsOperatorClient,
+			err := removePvcFinalizerFn(ctx, k8sClient, cnsOperatorClient,
 				pvcName, instance.Namespace, instance.Spec.InstanceUUID)
 			results <- pvcResult{pvcName, volumeName, err}
 		}()
@@ -203,7 +202,7 @@ func removeFinalizerFromCRDInstance(ctx context.Context,
 	log := logger.GetLogger(ctx)
 
 	// First ensure that none of the PVCs have CNS PVC protection finalizer.
-	if err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, c, k8sClient, cnsOperatorClient); err != nil {
+	if err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, k8sClient, cnsOperatorClient); err != nil {
 		return err
 	}
 
@@ -533,7 +532,6 @@ func isSharedPvc(pvcObj v1.PersistentVolumeClaim) bool {
 // fails, the entry is kept with the error and the PVC is returned in failedPVCs, so it is retried
 // next time. Other PVCs are still cleaned up.
 func removeStaleEntriesFromInstanceStatus(ctx context.Context,
-	client client.Client,
 	k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
@@ -557,7 +555,7 @@ func removeStaleEntriesFromInstanceStatus(ctx context.Context,
 			pvcsCleanedUpByDetach[volume.pvc] = true
 		}
 	}
-	removeStaleEntriesAndCleanUpPVCs(ctx, client, k8sClient, cnsOperatorClient, instance, scan.staleEntries,
+	removeStaleEntriesAndCleanUpPVCs(ctx, k8sClient, cnsOperatorClient, instance, scan.staleEntries,
 		pvcsCleanedUpByDetach, failedPVCs)
 	return failedPVCs, waitingVolumes, unmappedToDetach
 }
@@ -717,7 +715,7 @@ func removeStaleEntriesOfSpecPVCs(ctx context.Context, instance *v1alpha1.CnsNod
 //
 // If the cleanup fails, the entries are kept with the error, and the PVC is added to failedPVCs so
 // that it is retried. Other PVCs are still cleaned up.
-func removeStaleEntriesAndCleanUpPVCs(ctx context.Context, client client.Client, k8sClient kubernetes.Interface,
+func removeStaleEntriesAndCleanUpPVCs(ctx context.Context, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client, instance *v1alpha1.CnsNodeVMBatchAttachment,
 	staleEntries map[string][]string, pvcsCleanedUpByDetach map[string]bool, failedPVCs map[string]error) {
 	log := logger.GetLogger(ctx)
@@ -731,7 +729,7 @@ func removeStaleEntriesAndCleanUpPVCs(ctx context.Context, client client.Client,
 			}
 			continue
 		}
-		err := removePvcFinalizer(ctx, client, k8sClient, cnsOperatorClient, pvc, instance.Namespace,
+		err := removePvcFinalizer(ctx, k8sClient, cnsOperatorClient, pvc, instance.Namespace,
 			instance.Spec.InstanceUUID)
 		if err != nil {
 			err = fmt.Errorf("failed to remove finalizer %s from PVC %s of stale status entry: %w",
@@ -768,7 +766,6 @@ func deleteVolumeEntriesByVolumeIDFromStatus(volumeID string, instance *v1alpha1
 // It also returns the PVCs whose detach cannot be finished in this reconcile, with their errors.
 func getVolumesToDetachForVmFromVC(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
-	client client.Client,
 	k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	attachedFCDs map[string]FCDBackingDetails,
@@ -811,7 +808,7 @@ func getVolumesToDetachForVmFromVC(ctx context.Context,
 
 	// Clean up entries left over from earlier reconciles.
 	pvcsStaleEntryNotRemoved, waitingVolumes, unmappedToDetach := removeStaleEntriesFromInstanceStatus(ctx,
-		client, k8sClient, cnsOperatorClient, instance, volumesToDetach, pvcsNotDetached, volumeNamesInSpec,
+		k8sClient, cnsOperatorClient, instance, volumesToDetach, pvcsNotDetached, volumeNamesInSpec,
 		unresolvedSpecPVCs, unmappedVolumesOnVM)
 	// Also detach the disks of deleted PVCs that the stale-entry check found.
 	maps.Copy(volumesToDetach, unmappedToDetach)
@@ -1343,12 +1340,12 @@ func getVmUniqueID(ctx context.Context, vmOperatorClient client.Client,
 //
 // err is only returned when the lists cannot be built at all.
 func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
-	vm *cnsvsphere.VirtualMachine, client client.Client, k8sClient kubernetes.Interface,
+	vm *cnsvsphere.VirtualMachine, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client) (pvcsToAttach map[string]string,
 	volumesToDetach map[string]volumeToDetach, attachedFCDs map[string]FCDBackingDetails,
 	volumeErr error, err error) {
 	pvcsToAttach, volumesToDetach, attachedFCDs, _, volumeErr, err = getVolumesToAttachAndDetachWithDisksOnVM(
-		ctx, instance, vm, client, k8sClient, cnsOperatorClient)
+		ctx, instance, vm, k8sClient, cnsOperatorClient)
 	return pvcsToAttach, volumesToDetach, attachedFCDs, volumeErr, err
 }
 
@@ -1356,7 +1353,7 @@ func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNode
 // disksOnVM: the volumeIDs of all disks on the VM, including the ones the cache does not know
 // (unmapped). It is nil when err is returned, as the disks on the VM are then not known.
 func getVolumesToAttachAndDetachWithDisksOnVM(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
-	vm *cnsvsphere.VirtualMachine, client client.Client, k8sClient kubernetes.Interface,
+	vm *cnsvsphere.VirtualMachine, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client) (pvcsToAttach map[string]string,
 	volumesToDetach map[string]volumeToDetach, attachedFCDs map[string]FCDBackingDetails,
 	disksOnVM map[string]bool, volumeErr error, err error) {
@@ -1414,7 +1411,7 @@ func getVolumesToAttachAndDetachWithDisksOnVM(ctx context.Context, instance *v1a
 		specVolumes.volumeNamesInSpec, specVolumes.pvcNameToVolumeIDInSpec, specVolumes.unresolvedPVCs
 
 	// Find the volumes to detach from the vCenter.
-	detach := getVolumesToDetach(ctx, client, k8sClient, cnsOperatorClient,
+	detach := getVolumesToDetach(ctx, k8sClient, cnsOperatorClient,
 		instance, vm, attachedFcdList, unmappedVolumeIDs, volumeIdsInSpec, volumeNamesInSpec, unresolvedSpecPVCs)
 	volumesToDetach, pvcsNotDetached, unknownVolumes := detach.volumesToDetach, detach.pvcsNotDetached,
 		detach.unknownVolumes
@@ -1494,7 +1491,7 @@ func getVolumesToAttachAndDetachWithDisksOnVM(ctx context.Context, instance *v1a
 
 // getVolumesToDetach queries vCenter to find the list of FCDs
 // which have to be detached from the VM.
-func getVolumesToDetach(ctx context.Context, client client.Client,
+func getVolumesToDetach(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
@@ -1503,7 +1500,7 @@ func getVolumesToDetach(ctx context.Context, client client.Client,
 	volumeIdsInSpec map[string]FCDBackingDetails, volumeNamesInSpec map[string]string,
 	unresolvedSpecPVCs map[string]error) detachResult {
 	// Find volumes to be detached from the VM by takinga diff with FCDs attached to VM on vCenter.
-	return getVolumesToDetachForVmFromVC(ctx, instance, client, k8sClient,
+	return getVolumesToDetachForVmFromVC(ctx, instance, k8sClient,
 		cnsOperatorClient, attachedFcdList, unmappedVolumeIDs, volumeIdsInSpec, volumeNamesInSpec, unresolvedSpecPVCs)
 }
 
@@ -1608,20 +1605,13 @@ func reservePvcForAttach(ctx context.Context, k8sClient kubernetes.Interface,
 // sweepOrphanedPvcReservations removes this VM's used-by annotation (and the CNS PVC protection
 // finalizer, if no one else uses the PVC) from PVCs that were reserved for an attach that never
 // got recorded. This happens when CSI crashes, or the status update at the end of the reconcile
-// fails, after reservePvcForAttach but before the volume's status entry was written. If the
-// volume is then removed from spec, nothing else finds the PVC: the detach path works from the
-// disks on the VM, the stale-entry path from status entries, and CR deletion from spec and status.
+// fails, after reservePvcForAttach but before the volume's status entry was written.
 //
 // A PVC is cleaned up when it has this VM's used-by annotation, is in neither the spec nor the
 // status of the instance, and its disk is not in disksOnVM (all disks on the VM, including the
 // ones the cache does not know). A PVC whose volumeID cannot be resolved is skipped, as we cannot
-// prove that its disk is not attached. The caller must not call this if the disks on the VM could
-// not be listed. If the VM no longer exists, disksOnVM is empty.
-//
-// removePvcFinalizer is used, so the finalizer stays while another VM's annotation or a legacy
-// CnsNodeVmAttachment remains. The PVCs are listed from the informer cache, so API calls are made
-// only for orphans.
-func sweepOrphanedPvcReservations(ctx context.Context, c client.Client, k8sClient kubernetes.Interface,
+// prove that its disk is not attached.
+func sweepOrphanedPvcReservations(ctx context.Context, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client, instance *v1alpha1.CnsNodeVMBatchAttachment,
 	disksOnVM map[string]bool) error {
 	log := logger.GetLogger(ctx)
@@ -1650,7 +1640,7 @@ func sweepOrphanedPvcReservations(ctx context.Context, c client.Client, k8sClien
 		log.Infof("PVC %s has annotation %s but is not in spec or status of instance %s, and its volume %s "+
 			"is not attached to the VM. Removing the annotation and the finalizer.",
 			pvc.Name, annotationKey, instance.Name, volumeID)
-		if err := removePvcFinalizerFn(ctx, c, k8sClient, cnsOperatorClient, pvc.Name, pvc.Namespace,
+		if err := removePvcFinalizerFn(ctx, k8sClient, cnsOperatorClient, pvc.Name, pvc.Namespace,
 			instance.Spec.InstanceUUID); err != nil {
 			sweepErr = errors.Join(sweepErr, fmt.Errorf("failed to clean up PVC %s, which was reserved for "+
 				"an attach to VM %s that was never recorded: %w", pvc.Name, instance.Spec.InstanceUUID, err))
@@ -1660,15 +1650,13 @@ func sweepOrphanedPvcReservations(ctx context.Context, c client.Client, k8sClien
 }
 
 // removePvcFinalizer removes the given VM's used-by annotation from the PVC and, if no one else
-// uses the PVC, also the CNS PVC protection finalizer, in a single patch.
+// uses the PVC, also the CNS PVC protection finalizer.
 //
 // The PVC is read from the API server. The finalizer is removed only if no other VM's used-by
 // annotation remains and the PVC is not attached through a legacy CnsNodeVmAttachment. The patch
 // carries the resourceVersion, so if another VM reserves the PVC between the read and the patch,
 // the patch fails with a conflict, and the retry sees that VM's annotation and keeps the finalizer.
-//
-// patchClient is not used any more. It is kept so that the signature matches removePvcFinalizerFn.
-func removePvcFinalizer(ctx context.Context, patchClient client.Client,
+func removePvcFinalizer(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	pvcName string, namespace string, vmInstanceUUID string) error {

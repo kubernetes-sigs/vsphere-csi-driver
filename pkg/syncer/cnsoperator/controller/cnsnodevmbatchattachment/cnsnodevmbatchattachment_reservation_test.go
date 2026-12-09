@@ -223,7 +223,7 @@ func stubRemovePvcFinalizer(t *testing.T) *recordedPVCs {
 	t.Helper()
 	recorded := &recordedPVCs{}
 	original := removePvcFinalizerFn
-	removePvcFinalizerFn = func(ctx context.Context, patchClient client.Client, k8sClient kubernetes.Interface,
+	removePvcFinalizerFn = func(ctx context.Context, k8sClient kubernetes.Interface,
 		cnsOperatorClient client.Client, pvcName string, namespace string, vmInstanceUUID string) error {
 		recorded.mu.Lock()
 		defer recorded.mu.Unlock()
@@ -265,7 +265,7 @@ func TestSweepOrphanedPvcReservations(t *testing.T) {
 	})
 	removed := stubRemovePvcFinalizer(t)
 
-	err := sweepOrphanedPvcReservations(ctx, nil, k8sFake.NewClientset(), nil, &instance,
+	err := sweepOrphanedPvcReservations(ctx, k8sFake.NewClientset(), nil, &instance,
 		map[string]bool{"vol-attached": true})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"orphan"}, removed.names())
@@ -281,7 +281,7 @@ func TestSweepOrphanedPvcReservationsVMDeleted(t *testing.T) {
 		batchTestPVC("orphan", true, cnsoperatortypes.CNSPvcFinalizer)})
 	removed := stubRemovePvcFinalizer(t)
 
-	require.NoError(t, sweepOrphanedPvcReservations(context.TODO(), nil, k8sFake.NewClientset(), nil,
+	require.NoError(t, sweepOrphanedPvcReservations(context.TODO(), k8sFake.NewClientset(), nil,
 		&instance, map[string]bool{}))
 	assert.Equal(t, []string{"orphan"}, removed.names())
 }
@@ -303,7 +303,7 @@ func TestRemovePvcFinalizerRemovesAnnotationAndFinalizerTogether(t *testing.T) {
 	pvc.Annotations["other"] = "value"
 	clientset := k8sFake.NewClientset(pvc)
 
-	require.NoError(t, removePvcFinalizer(ctx, nil, clientset, newRemovalTestCnsOperatorClient(t),
+	require.NoError(t, removePvcFinalizer(ctx, clientset, newRemovalTestCnsOperatorClient(t),
 		"pvc-1", testNamespace, reservationTestVM))
 
 	got, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "pvc-1", metav1.GetOptions{})
@@ -322,7 +322,7 @@ func TestRemovePvcFinalizerKeepsFinalizerForOtherVM(t *testing.T) {
 	pvc.Annotations[otherKey] = ""
 	clientset := k8sFake.NewClientset(pvc)
 
-	require.NoError(t, removePvcFinalizer(ctx, nil, clientset, newRemovalTestCnsOperatorClient(t),
+	require.NoError(t, removePvcFinalizer(ctx, clientset, newRemovalTestCnsOperatorClient(t),
 		"pvc-1", testNamespace, reservationTestVM))
 
 	got, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "pvc-1", metav1.GetOptions{})
@@ -342,7 +342,7 @@ func TestRemovePvcFinalizerKeepsFinalizerForLegacyAttachment(t *testing.T) {
 	legacy := &cnsopv1.CnsNodeVmAttachment{ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: testNamespace,
 		Labels: map[string]string{common.PvcUIDLabelKey: "pvc-uid"}}}
 
-	require.NoError(t, removePvcFinalizer(ctx, nil, clientset, newRemovalTestCnsOperatorClient(t, legacy),
+	require.NoError(t, removePvcFinalizer(ctx, clientset, newRemovalTestCnsOperatorClient(t, legacy),
 		"pvc-1", testNamespace, reservationTestVM))
 
 	got, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "pvc-1", metav1.GetOptions{})
@@ -357,7 +357,7 @@ func TestRemovePvcFinalizerNothingToRemove(t *testing.T) {
 	VolumeLock = &sync.Map{}
 	clientset := k8sFake.NewClientset(batchTestPVC("pvc-1", false))
 
-	require.NoError(t, removePvcFinalizer(ctx, nil, clientset, newRemovalTestCnsOperatorClient(t),
+	require.NoError(t, removePvcFinalizer(ctx, clientset, newRemovalTestCnsOperatorClient(t),
 		"pvc-1", testNamespace, reservationTestVM))
 	for _, action := range clientset.Actions() {
 		assert.NotEqual(t, "patch", action.GetVerb(), "no patch must be sent")
@@ -366,6 +366,6 @@ func TestRemovePvcFinalizerNothingToRemove(t *testing.T) {
 
 func TestRemovePvcFinalizerPvcNotFound(t *testing.T) {
 	VolumeLock = &sync.Map{}
-	require.NoError(t, removePvcFinalizer(context.TODO(), nil, k8sFake.NewClientset(),
+	require.NoError(t, removePvcFinalizer(context.TODO(), k8sFake.NewClientset(),
 		newRemovalTestCnsOperatorClient(t), "pvc-1", testNamespace, reservationTestVM))
 }
