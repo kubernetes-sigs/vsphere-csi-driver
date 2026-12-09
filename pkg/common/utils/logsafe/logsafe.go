@@ -59,6 +59,17 @@ var rules = []rule{
 	// govc single-dash password flag on the SSO user commands: govc sso.user.create -p X user
 	{regexp.MustCompile(`(?i)(\bgovc\s+sso\.user\.\w+\b[^;\n|&]*?\s-p(?:=|\s+))('[^']*'|"[^"]*"|\S+)`),
 		"${1}" + Mask},
+	// curl basic-auth: -u user:password and --user user:password, in single quotes, double quotes or
+	// bare. The user is kept so the log still shows which account was used. HTTP basic auth cannot have
+	// a ':' in the user name but can in the password, so everything after the FIRST ':' is masked.
+	// A bare -u user (no password, curl would prompt) has no ':' and is left alone.
+	{regexp.MustCompile(`(?i)(\bcurl\b[^;\n|]*?\s(?:-u|--user)(?:=|\s+)')([^:']*):[^']*'`), "${1}${2}:" + Mask + "'"},
+	{regexp.MustCompile(`(?i)(\bcurl\b[^;\n|]*?\s(?:-u|--user)(?:=|\s+)")([^:"]*):[^"]*"`), "${1}${2}:" + Mask + "\""},
+	{regexp.MustCompile(`(?i)(\bcurl\b[^;\n|]*?\s(?:-u|--user)(?:=|\s+))([^:\s'"]+):\S+`), "${1}${2}:" + Mask},
+	// HTTP headers that carry a secret, as passed to curl: -H 'vmware-api-session-id: X',
+	// -H "Authorization: Bearer X", --header 'Cookie: X'. The header name is kept, the value masked.
+	{regexp.MustCompile(`(?i)((?:-H|--header)(?:=|\s+)['"]?(?:vmware-api-session-id|authorization|proxy-authorization|` +
+		`csp-auth-token|x-api-key|x-auth-token|cookie|set-cookie)\s*:\s*)[^'"\n]*`), "${1}" + Mask},
 	// Command-line flags: sshpass -p X, --password X, --password=X
 	{regexp.MustCompile(`(?i)(\bsshpass\s+-p\s+)('[^']*'|"[^"]*"|\S+)`), "${1}" + Mask},
 	{regexp.MustCompile(`(?i)(--(?:password|passwd|token)(?:=|\s+))('[^']*'|"[^"]*"|\S+)`), "${1}" + Mask},
