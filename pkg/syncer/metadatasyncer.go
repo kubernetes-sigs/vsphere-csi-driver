@@ -826,12 +826,10 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	metadataSyncer.pvcLister = metadataSyncer.k8sInformerManager.GetPVCLister()
 	metadataSyncer.podLister = metadataSyncer.k8sInformerManager.GetPodLister()
 
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload &&
-		(metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSI_Backup_API) ||
-			metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.ImprovedVolumeVisibility)) {
-		// Initialize the VolumeAttachment informer and get the lister. This is needed
-		// for cbtsync (CSI_Backup_API) and for annotateSupervisorPVCsWithWorkloadType
-		// (ImprovedVolumeVisibility) to watch on VolumeAttachment resources.
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload ||
+		metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
+		// Full sync backfills attachment VM identity after upgrades. Supervisor
+		// CBT and workload-type reconciliation also reuse this informer.
 		metadataSyncer.k8sInformerManager.InitVolumeAttachmentInformer()
 		metadataSyncer.vaLister = metadataSyncer.k8sInformerManager.GetVolumeAttachmentLister()
 	}

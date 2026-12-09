@@ -296,7 +296,17 @@ func (im *InformerManager) InitVolumeAttachmentInformer() {
 		return
 	}
 	im.volumeAttachmentInformer = im.informerFactory.Storage().V1().VolumeAttachments().Informer()
+	if err := im.volumeAttachmentInformer.SetTransform(TransformStripManagedFields); err != nil {
+		logger.GetLoggerWithNoContext().Warnf(
+			"failed to set managedFields-stripping transform on VolumeAttachment informer: %v", err)
+	}
 	im.volumeAttachmentSynced = im.volumeAttachmentInformer.HasSynced
+}
+
+// GetVolumeAttachmentInformer returns the registered VolumeAttachment informer, or nil if
+// InitVolumeAttachmentInformer was not called before Listen.
+func (im *InformerManager) GetVolumeAttachmentInformer() cache.SharedIndexInformer {
+	return im.volumeAttachmentInformer
 }
 
 // AddVolumeAttachmentListener hooks up add, update, delete callbacks.
