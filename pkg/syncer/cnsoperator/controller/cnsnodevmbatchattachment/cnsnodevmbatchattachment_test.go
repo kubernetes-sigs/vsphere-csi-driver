@@ -60,10 +60,8 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
-	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
-	"github.com/agiledragon/gomonkey/v2"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	"k8s.io/apimachinery/pkg/runtime"
 	v1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
@@ -555,7 +553,23 @@ func TestReconcileWithoutDeletionTimestampWithNoVolumestoAttach(t *testing.T) {
 	})
 }
 
+// stubReservePvcForAttach makes reservePvcForAttach return errs[pvc] (nil if absent) for the
+// duration of the test, and records the PVCs it was called for.
+func stubReservePvcForAttach(t *testing.T, errs map[string]error) *sync.Map {
+	t.Helper()
+	called := &sync.Map{}
+	original := reservePvcForAttachFn
+	reservePvcForAttachFn = func(ctx context.Context, k8sClient kubernetes.Interface,
+		pvcName string, namespace string, vmInstanceUUID string) error {
+		called.Store(pvcName, true)
+		return errs[pvcName]
+	}
+	t.Cleanup(func() { reservePvcForAttachFn = original })
+	return called
+}
+
 func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
+	stubReservePvcForAttach(t, nil)
 
 	t.Run("TestReconcileWithoutDeletionTimestamp", func(t *testing.T) {
 		testCnsNodeVMBatchAttachment := setupTestCnsNodeVMBatchAttachment()
@@ -591,170 +605,6 @@ func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
 		expectedErrorMsg := fmt.Errorf("failed to attach volume")
 		assert.EqualError(t, expectedErrorMsg, err.Error())
 	})
-}
-
-func TestAddPvcAnnotation(t *testing.T) {
-	ctx := context.TODO()
-	vmUUID := "test-vm-uuid"
-	expectedKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
-
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		expectError        bool
-	}{
-		{
-			name:               "PVC with no annotations",
-			initialAnnotations: nil,
-			expectError:        false,
-		},
-		{
-			name:               "PVC with existing annotations",
-			initialAnnotations: map[string]string{"existing": "value"},
-			expectError:        false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sFake.NewClientset()
-
-			// Create PVC in fake cluster
-			pvc := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "test-pvc",
-					Namespace:   "default",
-					Annotations: tt.initialAnnotations,
-				},
-			}
-
-			_, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, pvc, metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("failed to create pvc in fake client: %v", err)
-			}
-
-			// Get PVC from fake client
-			pvcFromClient, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get pvc: %v", err)
-			}
-
-			err = addPvcAnnotation(ctx, client, vmUUID, pvcFromClient)
-
-			if tt.expectError {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			} else if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			// Verify annotation is added
-			updatedPVC, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get updated pvc: %v", err)
-			}
-
-			val, ok := updatedPVC.Annotations[expectedKey]
-			if !ok {
-				t.Errorf("expected annotation %s not found", expectedKey)
-			}
-			if val != "" {
-				t.Errorf("expected annotation value '', got '%s'", val)
-			}
-		})
-	}
-}
-
-func TestRemovePvcAnnotation(t *testing.T) {
-	ctx := context.TODO()
-	vmUUID := "test-vm-uuid"
-	annotationKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
-
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		expectError        bool
-	}{
-		{
-			name:               "PVC with no annotations",
-			initialAnnotations: nil,
-			expectError:        false,
-		},
-		{
-			name:               "PVC without target annotation",
-			initialAnnotations: map[string]string{"some-other": "value"},
-			expectError:        false,
-		},
-		{
-			name:               "PVC with target annotation",
-			initialAnnotations: map[string]string{annotationKey: ""},
-			expectError:        false,
-		},
-		{
-			name: "PVC with multiple annotations including target",
-			initialAnnotations: map[string]string{
-				annotationKey: "",
-				"keep-me":     "yes",
-				"another-key": "value",
-			},
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sFake.NewClientset()
-
-			// Create PVC in fake cluster
-			pvc := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "test-pvc",
-					Namespace:   "default",
-					Annotations: tt.initialAnnotations,
-				},
-			}
-
-			_, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, pvc, metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("failed to create pvc in fake client: %v", err)
-			}
-
-			// Get PVC from fake client to pass to removePvcAnnotation
-			pvcFromClient, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get pvc: %v", err)
-			}
-
-			err = removePvcAnnotation(ctx, client, vmUUID, pvcFromClient)
-			if (err != nil) != tt.expectError {
-				t.Fatalf("unexpected error status: got %v, want error? %v", err, tt.expectError)
-			}
-
-			// Get PVC again to verify annotations
-			updatedPVC, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get updated pvc: %v", err)
-			}
-
-			_, found := updatedPVC.Annotations[annotationKey]
-
-			if found {
-				t.Errorf("annotation not expected after removal. Found annotations: %+v", updatedPVC.Annotations)
-			}
-
-			// Verify that other annotations remain intact
-			for k, v := range tt.initialAnnotations {
-				if k == annotationKey {
-					continue
-				}
-				if updatedPVC.Annotations[k] != v {
-					t.Errorf("annotation %q changed: got %q, want %q", k, updatedPVC.Annotations[k], v)
-				}
-			}
-		})
-	}
 }
 
 func TestPvcHasUsedByAnnotation(t *testing.T) {
@@ -1043,13 +893,12 @@ func TestRemovePvcProtectionFinalizersForTrackedPVCs_AllSucceed(t *testing.T) {
 	instance := base.DeepCopy()
 
 	s := schemeForCnsBatchAttachTests()
-	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).WithStatusSubresource(instance).Build()
 	clientset := k8sFake.NewClientset()
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
 
 	origRemovePvcFinalizerFn := removePvcFinalizerFn
 	defer func() { removePvcFinalizerFn = origRemovePvcFinalizerFn }()
-	removePvcFinalizerFn = func(ctx context.Context, patchClient crclient.Client,
+	removePvcFinalizerFn = func(ctx context.Context,
 		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
 		pvcName, namespace, vmInstanceUUID string) error {
 		assert.Equal(t, testNamespace, namespace)
@@ -1058,7 +907,7 @@ func TestRemovePvcProtectionFinalizersForTrackedPVCs_AllSucceed(t *testing.T) {
 		return nil
 	}
 
-	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, clientset, cnsOperatorClient)
 	assert.NoError(t, err)
 
 	for _, vol := range instance.Status.VolumeStatus {
@@ -1076,20 +925,19 @@ func TestRemovePvcProtectionFinalizersForTrackedPVCs_RemoveFinalizerErrorUpdates
 	instance := base.DeepCopy()
 
 	s := schemeForCnsBatchAttachTests()
-	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).WithStatusSubresource(instance).Build()
 	clientset := k8sFake.NewClientset()
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
 
 	wantErr := errors.New("mock removePvcFinalizer failure")
 	origRemovePvcFinalizerFn := removePvcFinalizerFn
 	defer func() { removePvcFinalizerFn = origRemovePvcFinalizerFn }()
-	removePvcFinalizerFn = func(ctx context.Context, patchClient crclient.Client,
+	removePvcFinalizerFn = func(ctx context.Context,
 		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
 		pvcName, namespace, vmInstanceUUID string) error {
 		return wantErr
 	}
 
-	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, clientset, cnsOperatorClient)
 	assert.ErrorIs(t, err, wantErr)
 
 	require.Len(t, instance.Status.VolumeStatus, 1)
@@ -1107,23 +955,14 @@ func TestRemovePvcProtectionFinalizersForTrackedPVCs_NoTrackedPVCs(t *testing.T)
 	instance := base.DeepCopy()
 
 	s := schemeForCnsBatchAttachTests()
-	crClient := fake.NewClientBuilder().WithScheme(s).WithObjects(instance).Build()
 	clientset := k8sFake.NewClientset()
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(s).Build()
 
-	called := false
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-	patches.ApplyFunc(removePvcFinalizer, func(ctx context.Context, patchClient crclient.Client,
-		k8sClient kubernetes.Interface, cnsOpClient crclient.Client,
-		pvcName, namespace, vmInstanceUUID string) error {
-		called = true
-		return nil
-	})
+	removed := stubRemovePvcFinalizer(t)
 
-	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, crClient, clientset, cnsOperatorClient)
+	err := removePvcProtectionFinalizersForTrackedPVCs(ctx, instance, clientset, cnsOperatorClient)
 	assert.NoError(t, err)
-	assert.False(t, called, "removePvcFinalizer should not run when there are no tracked PVCs")
+	assert.Empty(t, removed.names(), "removePvcFinalizer should not run when there are no tracked PVCs")
 }
 
 func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
@@ -1137,9 +976,6 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	_ = v1.AddToScheme(scheme)
 	_ = cnsopapis.AddToScheme(scheme)
 
-	// fake controller-runtime client (used by PatchFinalizers)
-	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects().Build()
-
 	// fake k8s clientset
 	clientset := k8sFake.NewClientset()
 
@@ -1150,7 +986,7 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	VolumeLock = &sync.Map{}
 	// ---------------------------------------
 	// Run function
-	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient,
+	err := removePvcFinalizer(ctx, clientset, cnsOperatorClient,
 		pvcName, namespace, vmInstanceUUID)
 	// ---------------------------------------
 
@@ -1159,86 +995,6 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	}
 }
 
-func TestRemovePvcFinalizer_WhenPVCIsPresent(t *testing.T) {
-	ctx := context.Background()
-
-	namespace := "test-ns"
-	pvcName := "mypvc"
-	vmInstanceUUID := "vm-111"
-
-	// Prepare pvc with finalizer and shared annotation
-	pvc := &v1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       pvcName,
-			Namespace:  namespace,
-			Finalizers: []string{cnsoperatortypes.CNSPvcFinalizer},
-			Annotations: map[string]string{
-				"cns.vmware.com/used-by": vmInstanceUUID,
-			},
-		},
-	}
-
-	scheme := runtime.NewScheme()
-	_ = v1.AddToScheme(scheme)
-	_ = cnsopapis.AddToScheme(scheme)
-
-	// fake controller-runtime client (used by PatchFinalizers)
-	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pvc).Build()
-
-	// fake k8s clientset
-	clientset := k8sFake.NewClientset(pvc)
-
-	// fake controller-runtime client for cnsOperatorClient (empty list)
-	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-
-	// ---- Monkey patches ----
-
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
-	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-
-	// removePvcAnnotation is expected to succeed
-	patches.ApplyFunc(
-		removePvcAnnotation,
-		func(ctx context.Context, k8sClient interface{}, vmID string, pvcObj *v1.PersistentVolumeClaim) error {
-			return nil
-		})
-
-	// pvcHasUsedByAnnotaion → no: this is last VM
-	patches.ApplyFunc(
-		pvcHasUsedByAnnotaion,
-		func(ctx context.Context, p *v1.PersistentVolumeClaim) bool {
-			return false
-		})
-
-	// PatchFinalizers: expect correct finalizers passed
-	patches.ApplyFunc(
-		k8s.PatchFinalizers,
-		func(ctx context.Context, c crclient.Client, obj crclient.Object, finals []string) error {
-			_, ok := obj.(*v1.PersistentVolumeClaim)
-			if !ok {
-				t.Fatalf("expected PVC object, got %T", obj)
-			}
-
-			if len(finals) != 0 {
-				t.Errorf("expected finalizers to be removed, got %v", finals)
-			}
-
-			return nil
-		},
-	)
-
-	VolumeLock = &sync.Map{}
-	// ---------------------------------------
-	// Run function
-	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
-	// ---------------------------------------
-
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-}
 func TestGetVolumesToDetachFromInstanceWhenAVolumeIsRemoved(t *testing.T) {
 	ctx := context.Background()
 	instance := setupTestCnsNodeVMBatchAttachment()
@@ -1986,29 +1742,15 @@ func TestRemovePvcFinalizer_WhenCnsNodeVmAttachmentExists(t *testing.T) {
 	_ = cnsopapis.AddToScheme(scheme)
 
 	// Fake clients
-	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pvc).Build()
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cnsAttachment).Build()
 	clientset := k8sFake.NewClientset(pvc)
 
-	// Monkey patch removePvcAnnotation and pvcHasUsedByAnnotaion
-	patches := gomonkey.NewPatches()
-	defer patches.Reset()
-
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-
-	patches.ApplyFunc(removePvcAnnotation, func(ctx context.Context, k8sClient interface{},
-		vmID string, pvcObj *v1.PersistentVolumeClaim) error {
-		return nil
-	})
-
-	patches.ApplyFunc(pvcHasUsedByAnnotaion, func(ctx context.Context, pvc *v1.PersistentVolumeClaim) bool {
-		return false // last VM
-	})
 
 	VolumeLock = &sync.Map{}
 
 	// Call removePvcFinalizer
-	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
+	err := removePvcFinalizer(ctx, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -2570,14 +2312,17 @@ func (m *sharedDiskBatchVolumeManager) ClearVolumeControlFlags(ctx context.Conte
 
 func (m *sharedDiskBatchVolumeManager) BatchAttachVolumes(ctx context.Context,
 	vm *cnsvsphere.VirtualMachine, requests []volumes.BatchAttachRequest) ([]volumes.BatchAttachResult, string, error) {
+	results := make([]volumes.BatchAttachResult, 0, len(requests))
 	for _, request := range requests {
 		m.attachedIDs = append(m.attachedIDs, request.VolumeID)
+		results = append(results, volumes.BatchAttachResult{VolumeID: request.VolumeID})
 	}
-	return nil, "", nil
+	return results, "", nil
 }
 
 func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
 	ctx := context.Background()
+	stubReservePvcForAttach(t, nil)
 	originalCO := commonco.ContainerOrchestratorUtility
 	originalBackupEnabled := isCSIBackupAPIEnabled
 	t.Cleanup(func() {
@@ -3407,7 +3152,7 @@ func TestGetVolumesToAttachAndDetachSkipsUnresolvablePVCs(t *testing.T) {
 	clientset.PrependReactor("get", "persistentvolumeclaims", failPVCRequest("pvc-7"))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Equal(t, detachPVCs(map[string]string{"pvc-2": "vol-2", "pvc-5": "vol-5"}), pvcsToDetach,
 		"the volumes removed from spec must be detached, including the one whose PVC has been deleted")
@@ -3478,7 +3223,7 @@ func TestGetVolumesToAttachAndDetachKeepsAttachedStatusOfUnresolvablePVC(t *test
 	clientset := k8sFake.NewClientset(batchTestPVC("pvc-1", true, cnsoperatortypes.CNSPvcFinalizer))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, pvcsToAttach)
 	assert.Empty(t, pvcsToDetach, "the attached volume of pvc-1 must not be detached")
@@ -3497,7 +3242,7 @@ func TestGetVolumesToAttachAndDetachKeepsAttachedStatusOfUnresolvablePVC(t *test
 		pvcNames:  map[string]string{"vol-1": "test-ns/pvc-1"},
 	})
 	pvcsToAttach, pvcsToDetach, _, _, err = getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, pvcsToDetach)
 	assert.NotContains(t, pvcsToAttach, "pvc-1", "the attached volume of pvc-1 must not be attached again")
@@ -3623,7 +3368,7 @@ func TestGetVolumesToAttachAndDetachContinuesWhenStaleEntryCleanupFails(t *testi
 	clientset.PrependReactor("patch", "persistentvolumeclaims", failPVCRequest("pvc-10"))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err, "a failed stale entry cleanup must not fail the whole reconcile")
 	assert.Equal(t, detachPVCs(map[string]string{"pvc-5": "vol-5"}), pvcsToDetach)
 	assert.Equal(t, map[string]string{"pvc-4": "vol-4", "pvc-8": "vol-8"}, pvcsToAttach)
@@ -3672,7 +3417,7 @@ func TestRemoveStaleEntryOfRenamedVolumeKeepsPVCProtection(t *testing.T) {
 	clientset := k8sFake.NewClientset(batchTestPVC("pvc-1", true, cnsoperatortypes.CNSPvcFinalizer))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Empty(t, pvcsToDetach)
@@ -3720,7 +3465,7 @@ func TestRemoveStaleEntriesKeepsEntryOfAttachedVolumeWithoutPV(t *testing.T) {
 		pvc2Obj, batchTestPV("pv-2", "vol-2", "pvc-2", "uid-2", v1.VolumeBound))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, pvcsToDetach)
 	assert.Empty(t, pvcsToAttach)
@@ -3800,7 +3545,7 @@ func TestStaleEntryOfPreviousPVCOfVolumeNameIsRemoved(t *testing.T) {
 	clientset := k8sFake.NewClientset()
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, pvcsToAttach)
 	assert.Empty(t, pvcsToDetach)
@@ -3829,8 +3574,7 @@ func TestKeptEntryOfPreviousPVCOfVolumeNameIsMovedAside(t *testing.T) {
 	clientset := k8sFake.NewClientset(batchTestPVC("pvc-old", true, cnsoperatortypes.CNSPvcFinalizer))
 	clientset.PrependReactor("patch", "persistentvolumeclaims", failPVCRequest("pvc-old"))
 
-	_, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+	_, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(), clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.Error(t, volumeErr)
 	assert.Contains(t, volumeErr.Error(), "from PVC pvc-old")
@@ -3881,7 +3625,7 @@ func TestTwoVolumesOfSamePVCNameAreBothDetached(t *testing.T) {
 	clientset := k8sFake.NewClientset(newPVC.DeepCopy())
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Equal(t, map[string]volumeToDetach{
@@ -3925,7 +3669,7 @@ func TestGetVolumesToAttachAndDetachIgnoresVolumeOfPVCInOtherNamespace(t *testin
 	clientset := k8sFake.NewClientset(batchTestPVC("data", true, cnsoperatortypes.CNSPvcFinalizer))
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Empty(t, pvcsToDetach, "the volume of the PVC in another namespace must not be detached")
@@ -4023,7 +3767,7 @@ func TestDetachOfVolumeOfPreviousPVCWithSameNameKeepsNewPVC(t *testing.T) {
 	clientset := k8sFake.NewClientset(newPVC.DeepCopy())
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Equal(t, map[string]volumeToDetach{"vol-old": {pvc: "data"}}, pvcsToDetach)
@@ -4064,7 +3808,7 @@ func TestVolumeOfPreviousPVCWithSameNameIsReplacedByVolumeOfNewPVC(t *testing.T)
 	clientset := k8sFake.NewClientset(newPVC.DeepCopy())
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Equal(t, map[string]volumeToDetach{"vol-old": {pvc: "data"}}, pvcsToDetach)
@@ -4134,7 +3878,7 @@ func TestVolumeOfPreviousPVCWithSameNameIsDetachedWhenNewPVCIsNotUsedByVM(t *tes
 	clientset := k8sFake.NewClientset(newPVC.DeepCopy())
 
 	pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Empty(t, pvcsToAttach)
@@ -4221,7 +3965,7 @@ func TestGetVolumesToAttachAndDetachOnDeletionDetachesUnmappedVolumes(t *testing
 				map[string]bool{"vol-unmapped": true})
 
 			pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(context.TODO(), &instance,
-				testVM(), r.client, k8sFake.NewClientset(tc.objects...), r.cnsOperatorClient)
+				testVM(), k8sFake.NewClientset(tc.objects...), r.cnsOperatorClient)
 			require.NoError(t, err)
 			require.NoError(t, volumeErr)
 			assert.Empty(t, pvcsToAttach)
@@ -4308,8 +4052,7 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 		vm *cnsvsphere.VirtualMachine) (map[string]FCDBackingDetails, map[string]bool, error) {
 		return attached, unmapped, nil
 	}
-	// The finalizer patch is an optimistic-lock patch against the PVC read from the clientset, so
-	// that copy carries the resource version which r.client gives the PVC on create.
+	// The PVC protection is patched with the resource version of the PVC read from the clientset.
 	withVersion := func(pvc *v1.PersistentVolumeClaim) *v1.PersistentVolumeClaim {
 		pvc = pvc.DeepCopy()
 		pvc.ResourceVersion = "1"
@@ -4320,7 +4063,7 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 	r := setTestEnvironment(instance, false)
 	volumeManager := &recordingVolumeManager{}
 	r.volumeManager = volumeManager
-	// The usedby annotation is patched through the clientset, and the finalizer through r.client.
+	// The usedby annotation and the finalizer are patched through the clientset.
 	require.NoError(t, r.client.Create(ctx, pvc1.DeepCopy()))
 	require.NoError(t, r.client.Create(ctx, pvc2.DeepCopy()))
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}}
@@ -4330,10 +4073,8 @@ func TestReconcileKeepsProtectionWhenBothCacheLookupsMiss(t *testing.T) {
 		pvc, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, pvcName, metav1.GetOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, want, pvcHasUsedByAnnotaion(ctx, pvc), "usedby annotation of %s", pvcName)
-		withFinalizers := &v1.PersistentVolumeClaim{}
-		require.NoError(t, r.client.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: pvcName},
-			withFinalizers))
-		assert.Equal(t, want, slices.Contains(withFinalizers.Finalizers, cnsoperatortypes.CNSPvcFinalizer),
+		// The annotation and the finalizer are removed in one patch through the clientset.
+		assert.Equal(t, want, slices.Contains(pvc.Finalizers, cnsoperatortypes.CNSPvcFinalizer),
 			"finalizer of %s", pvcName)
 	}
 
@@ -4520,7 +4261,7 @@ func TestGetVolumesToAttachAndDetachStaleEntryOfUnmappedVolume(t *testing.T) {
 			clientset := k8sFake.NewClientset(objects...)
 
 			pvcsToAttach, pvcsToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-				r.client, clientset, r.cnsOperatorClient)
+				clientset, r.cnsOperatorClient)
 			require.NoError(t, err)
 			assert.Empty(t, pvcsToAttach)
 
@@ -4652,7 +4393,7 @@ func TestStaleEntryOfOtherVolumeOfPVCNameIsRemovedWhileVolumeIsDetached(t *testi
 	clientset := k8sFake.NewClientset(newPVC.DeepCopy())
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Equal(t, map[string]volumeToDetach{"vol-old": {pvc: "data"}}, volumesToDetach)
@@ -4742,7 +4483,7 @@ func TestUnmappedVolumesListPVsOnce(t *testing.T) {
 		clientset := k8sFake.NewClientset(pvObjects...)
 
 		_, volumesToDetach, _, _, err := getVolumesToAttachAndDetach(context.TODO(), &instance, testVM(),
-			r.client, clientset, r.cnsOperatorClient)
+			clientset, r.cnsOperatorClient)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]volumeToDetach{"vol-a": {}, "vol-b": {}}, volumesToDetach)
 		assert.Equal(t, 1, countPVLists(clientset))
@@ -4762,7 +4503,7 @@ func TestUnmappedVolumesListPVsOnce(t *testing.T) {
 		clientset := k8sFake.NewClientset(pvObjects...)
 
 		_, volumesToDetach, _, _, err := getVolumesToAttachAndDetach(context.TODO(), &instance, testVM(),
-			r.client, clientset, r.cnsOperatorClient)
+			clientset, r.cnsOperatorClient)
 		require.NoError(t, err)
 		// vol-c has neither a PV nor a PVC, so it is a leftover of this instance and is detached too.
 		assert.Equal(t, map[string]volumeToDetach{"vol-a": {pvc: "data-a"}, "vol-b": {pvc: "data-b"},
@@ -4816,7 +4557,7 @@ func TestStaleEntryOfSpecPVCWithAttachedUnmappedDiskIsKept(t *testing.T) {
 		batchTestPV("pv-new", "vol-new", "data", "uid-data", v1.VolumeBound))
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(context.TODO(), &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, volumesToDetach)
 	require.Error(t, volumeErr, "the instance must be requeued to look at vol-old again")
@@ -4837,8 +4578,7 @@ func TestStaleEntryDoesNotUnprotectPVCWithKeptEntry(t *testing.T) {
 	}
 	r, clientset := staleEntryGapEnv(t, &instance)
 
-	_, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+	_, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(), clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.Error(t, volumeErr)
 	assert.Nil(t, findVolumeStatus(&instance, "disk-2"), "the stale entry must be removed")
@@ -4870,7 +4610,7 @@ func TestStaleEntryDoesNotUnprotectPVCBeingDetached(t *testing.T) {
 	clientset := k8sFake.NewClientset(dataPVC.DeepCopy())
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	assert.Equal(t, map[string]volumeToDetach{"vol-1": {pvc: "data", cleanUpPVC: true}}, volumesToDetach)
@@ -4936,10 +4676,9 @@ func TestRemoveFinalizerAndStatusEntryKeepsEntryOfOtherDiskWithSamePVCName(t *te
 		pvNames: map[string]string{"vol-new": "pv-new"},
 	})
 	clientset := k8sFake.NewClientset(dataPVC.DeepCopy())
-	patchClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(dataPVC.DeepCopy()).Build()
 
 	failed := map[string]error{}
-	removeFinalizerAndStatusEntry(ctx, patchClient, clientset, r.cnsOperatorClient, &instance, "vol-new",
+	removeFinalizerAndStatusEntry(ctx, clientset, r.cnsOperatorClient, &instance, "vol-new",
 		volumeToDetach{pvc: "data", cleanUpPVC: true}, failed)
 
 	require.Empty(t, failed)
@@ -4986,7 +4725,7 @@ func TestBackingChangeDetachKeepsPVCProtection(t *testing.T) {
 	clientset := k8sFake.NewClientset(dataPVC.DeepCopy())
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.NoError(t, volumeErr)
 	require.Equal(t, map[string]volumeToDetach{"vol-1": {pvc: "data"}}, volumesToDetach)
@@ -5036,7 +4775,7 @@ func TestPVCReadErrorForOldDiskDoesNotTouchLiveEntryOfSamePVCName(t *testing.T) 
 			clientset.PrependReactor("get", "persistentvolumeclaims", failPVCRequest("data"))
 
 			pvcsToAttach, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-				r.client, clientset, r.cnsOperatorClient)
+				clientset, r.cnsOperatorClient)
 			require.NoError(t, err)
 			require.Error(t, volumeErr, "the failed read must requeue")
 			assert.Empty(t, pvcsToAttach, "vol-new is already attached")
@@ -5085,7 +4824,7 @@ func TestPVCReadErrorForOldDiskDoesNotSkipAttachOfNewDisk(t *testing.T) {
 	clientset.PrependReactor("get", "persistentvolumeclaims", failPVCRequest("data"))
 
 	pvcsToAttach, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.Error(t, volumeErr)
 	assert.Equal(t, map[string]string{"data": "vol-new"}, pvcsToAttach)
@@ -5162,7 +4901,7 @@ func TestPVCReadErrorForOldDiskInSameSlotSkipsAttachOfNewDisk(t *testing.T) {
 	clientset.PrependReactor("get", "persistentvolumeclaims", failPVCRequest("data"))
 
 	pvcsToAttach, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.Error(t, volumeErr)
 	assert.Empty(t, pvcsToAttach, "vol-old is still in unit 1, so vol-new cannot be attached there")
@@ -5199,7 +4938,7 @@ func TestUnmappedWaitOfOldDiskDoesNotBlockAttachOfNewDiskOfSamePVCName(t *testin
 	failPVList(clientset)
 
 	pvcsToAttach, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"data": "vol-new"}, pvcsToAttach, "vol-new must still be attached")
 	assert.Empty(t, volumesToDetach)
@@ -5229,7 +4968,7 @@ func TestUnmappedWaitOfDiskHoldsBackAttachOfSameDisk(t *testing.T) {
 	failPVList(clientset)
 
 	pvcsToAttach, _, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	require.Error(t, volumeErr)
 	assert.Empty(t, pvcsToAttach, "vol-old is still attached, so it is not attached again")
@@ -5277,7 +5016,7 @@ func TestOnDeletionUnmappedDiskIsNotDetachedWhenPVLookupFails(t *testing.T) {
 	failPVList(clientset)
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(context.TODO(), &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Equal(t, detachPVCs(map[string]string{"data": "vol-1"}), volumesToDetach,
 		"vol-x must not be detached; vol-1 still is")
@@ -5523,7 +5262,7 @@ func TestStaleEntriesOfSameUnmappedDiskAreClassifiedEach(t *testing.T) {
 			clientset := k8sFake.NewClientset(batchTestPV("pv-x", "vol-x", "data-a", "uid-a", v1.VolumeReleased))
 
 			_, volumesToDetach, _, _, _ := getVolumesToAttachAndDetach(context.TODO(), &instance, testVM(),
-				r.client, clientset, r.cnsOperatorClient)
+				clientset, r.cnsOperatorClient)
 			assert.NotContains(t, volumesToDetach, "vol-x")
 			entry := findVolumeStatus(&instance, "disk-b")
 			require.NotNil(t, entry)
@@ -5555,7 +5294,7 @@ func TestPVCReadErrorOfDisksWithSamePVCNameKeepsErrorPerDisk(t *testing.T) {
 	clientset.PrependReactor("get", "persistentvolumeclaims", failPVCRequest("data"))
 
 	_, volumesToDetach, _, volumeErr, err := getVolumesToAttachAndDetach(ctx, &instance, testVM(),
-		r.client, clientset, r.cnsOperatorClient)
+		clientset, r.cnsOperatorClient)
 	require.NoError(t, err)
 	assert.Empty(t, volumesToDetach)
 	require.Error(t, volumeErr)
