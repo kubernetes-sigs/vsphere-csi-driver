@@ -103,7 +103,6 @@ func validatePVCCreateCrypto(
 	}
 
 	var (
-		allErrs          field.ErrorList
 		encClassNamePath = field.NewPath("annotations", crypto.PVCEncryptionClassAnnotationName)
 		vacPath          = field.NewPath("spec", "volumeAttributesClassName")
 	)
@@ -117,10 +116,10 @@ func validatePVCCreateCrypto(
 			// Clusters older than 1.34 don't serve the VolumeAttributesClass v1 API; keep the
 			// StorageClass-only behavior there.
 		case apierrors.IsNotFound(err):
-			// The VolumeAttributesClass doesn't exist yet, so its policy is unknown. Only the
-			// StorageClass can vouch for the annotation; name the VolumeAttributesClass too if
-			// it doesn't.
-			allErrs = append(allErrs, field.NotFound(vacPath, vacName))
+			// The VolumeAttributesClass doesn't exist yet, so the policy the volume will be
+			// provisioned with is unknown. The StorageClass can't vouch for the annotation:
+			// CreateVolume uses the VolumeAttributesClass's policy once it is created.
+			return field.ErrorList{field.NotFound(vacPath, vacName)}
 		case err != nil:
 			return field.ErrorList{field.InternalError(vacPath, err)}
 		case !ok:
@@ -135,10 +134,10 @@ func validatePVCCreateCrypto(
 	case err != nil:
 		return field.ErrorList{field.InternalError(encClassNamePath, err)}
 	case !ok:
-		return append(field.ErrorList{field.Invalid(
+		return field.ErrorList{field.Invalid(
 			encClassNamePath,
 			encClassName,
-			"requires spec.storageClassName specify an encryption storage class")}, allErrs...)
+			"requires spec.storageClassName specify an encryption storage class")}
 	}
 
 	return nil

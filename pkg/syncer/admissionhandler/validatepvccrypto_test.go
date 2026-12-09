@@ -327,6 +327,7 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 		encryptedCurrentVAC *bool // policy of test-vac; nil means it must not be looked up
 		encryptedTargetVAC  *bool // policy of target-vac; nil means it must not be looked up
 		targetVACErr        error // returned when looking up the policy of target-vac
+		currentPolicyErr    error // returned when looking up the policy currently backing the volume
 		expectedResult      bool
 		expectedReasonMatch string // substring of the denial reason
 	}{
@@ -418,6 +419,28 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 			expectedReasonMatch: "spec.volumeAttributesClassName: Internal error: pbm unavailable",
 		},
 		{
+			name:                "Annotated PVC switching VAC is denied when the storage class policy lookup fails",
+			vacFeatureEnabled:   true,
+			oldObject:           newCryptoTestPVC(t, "enc-class", nil),
+			newObject:           newCryptoTestPVCWithVAC(t, "enc-class", "target-vac", false),
+			encryptedSC:         ptr.To(false),
+			encryptedTargetVAC:  ptr.To(false),
+			currentPolicyErr:    errors.New("apiserver unavailable"),
+			expectedResult:      false,
+			expectedReasonMatch: "spec.volumeAttributesClassName: Internal error: apiserver unavailable",
+		},
+		{
+			name:                "Annotated PVC switching VAC is denied when the current VAC policy lookup fails",
+			vacFeatureEnabled:   true,
+			oldObject:           newCryptoTestPVCWithVAC(t, "enc-class", "test-vac", true),
+			newObject:           newCryptoTestPVCWithRejectedVAC(t, "enc-class", "test-vac", "target-vac"),
+			encryptedCurrentVAC: ptr.To(false),
+			encryptedTargetVAC:  ptr.To(false),
+			currentPolicyErr:    errors.New("apiserver unavailable"),
+			expectedResult:      false,
+			expectedReasonMatch: "spec.volumeAttributesClassName: Internal error: apiserver unavailable",
+		},
+		{
 			name:              "Unannotated PVC switching to non-encrypted VAC is allowed",
 			vacFeatureEnabled: true,
 			oldObject:         newCryptoTestPVC(t, "", nil),
@@ -460,11 +483,11 @@ func TestValidatePVCRequestForCryptoVACChange(t *testing.T) {
 				newCryptoTestVAC("target-vac", "target-profile-id"))
 			if tt.encryptedSC != nil {
 				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "test-sc").
-					Return(*tt.encryptedSC, "", nil)
+					Return(*tt.encryptedSC, "", tt.currentPolicyErr)
 			}
 			if tt.encryptedCurrentVAC != nil {
 				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "vac-profile-id").
-					Return(*tt.encryptedCurrentVAC, nil)
+					Return(*tt.encryptedCurrentVAC, tt.currentPolicyErr)
 			}
 			if tt.encryptedTargetVAC != nil {
 				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, "target-profile-id").
@@ -546,21 +569,15 @@ func TestValidatePVCRequestForCryptoCreateWithVAC(t *testing.T) {
 			unexpectedReason:   scReason,
 		},
 		{
-			name:              "Non-encrypted storage class with a VAC that doesn't exist yet is denied",
+			// The storage class is not consulted: CreateVolume provisions with the VAC's policy
+			// once the VAC exists, whatever the storage class's policy is.
+			name:              "VAC that doesn't exist yet is denied without consulting the storage class",
 			vacFeatureEnabled: true,
 			encClassName:      "enc-class",
 			vacName:           "missing-vac",
-			encryptedSC:       ptr.To(false),
 			expectedResult:    false,
-			expectedReasons:   []string{scReason, `spec.volumeAttributesClassName: Not found: "missing-vac"`},
-		},
-		{
-			name:              "Encrypted storage class with a VAC that doesn't exist yet is allowed",
-			vacFeatureEnabled: true,
-			encClassName:      "enc-class",
-			vacName:           "missing-vac",
-			encryptedSC:       ptr.To(true),
-			expectedResult:    true,
+			expectedReasons:   []string{`spec.volumeAttributesClassName: Not found: "missing-vac"`},
+			unexpectedReason:  scReason,
 		},
 		{
 			name:              "Non-encrypted storage class is denied when VAC API not served",
