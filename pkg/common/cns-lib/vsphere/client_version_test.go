@@ -39,24 +39,60 @@ func TestClientVersionAfterDisconnectDoesNotPanic(t *testing.T) {
 	ctx := context.Background()
 	vc := newConnectedVC(t, ctx)
 
-	assert.NotEmpty(t, vc.ClientVersion(), "a connected vCenter reports its version")
-	assert.Equal(t, vc.Client.Version, vc.ClientVersion())
+	version, ok := vc.ClientVersion()
+	assert.True(t, ok)
+	assert.NotEmpty(t, version, "a connected vCenter reports its version")
+	assert.Equal(t, vc.Client.Version, version)
 
 	require.NoError(t, vc.Disconnect(ctx))
 	require.Nil(t, vc.Client)
-	assert.NotPanics(t, func() { assert.Equal(t, "", vc.ClientVersion()) })
+	assert.NotPanics(t, func() {
+		version, ok = vc.ClientVersion()
+		assert.False(t, ok, "after Disconnect there is no client, so the version is unknown")
+		assert.Equal(t, "", version)
+	})
 }
 
 func TestClientVersionWithoutAClient(t *testing.T) {
-	assert.Equal(t, "", (&VirtualCenter{ClientMutex: &sync.Mutex{}}).ClientVersion(),
-		"before the first Connect")
-	assert.Equal(t, "", (&VirtualCenter{}).ClientVersion(), "without a ClientMutex")
-	assert.Equal(t, "", (&VirtualCenter{ClientMutex: &sync.Mutex{}, Client: &govmomi.Client{}}).ClientVersion(),
-		"a govmomi client with no vim25 client")
-	assert.Equal(t, "", (&VirtualCenter{ClientMutex: &sync.Mutex{},
-		Client: &govmomi.Client{Client: &vim25.Client{}}}).ClientVersion(), "a vim25 client with no soap client")
-	assert.Equal(t, "7.0.3", (&VirtualCenter{ClientMutex: &sync.Mutex{},
-		Client: &govmomi.Client{Client: &vim25.Client{Client: &soap.Client{Version: "7.0.3"}}}}).ClientVersion())
+	for name, vc := range map[string]*VirtualCenter{
+		"before the first Connect":              {ClientMutex: &sync.Mutex{}},
+		"without a ClientMutex":                 {},
+		"a govmomi client with no vim25 client": {ClientMutex: &sync.Mutex{}, Client: &govmomi.Client{}},
+		"a vim25 client with no soap client": {ClientMutex: &sync.Mutex{},
+			Client: &govmomi.Client{Client: &vim25.Client{}}},
+	} {
+		version, ok := vc.ClientVersion()
+		assert.False(t, ok, name)
+		assert.Equal(t, "", version, name)
+	}
+
+	version, ok := (&VirtualCenter{ClientMutex: &sync.Mutex{},
+		Client: &govmomi.Client{Client: &vim25.Client{Client: &soap.Client{Version: "7.0.3"}}}}).ClientVersion()
+	assert.True(t, ok)
+	assert.Equal(t, "7.0.3", version)
+}
+
+// A connected client whose Version is empty (for example UseServiceVersion decoding an empty
+// <version/>) is a known client with an unknown-looking string. ok stays true, so callers do not
+// report "no active client" for it, and every volume expansion does not fail forever.
+func TestClientVersionDistinguishesAnEmptyVersionFromNoClient(t *testing.T) {
+	ctx := context.Background()
+	host := commontypes.NewFQDN("vc-empty")
+	m := &defaultVirtualCenterManager{}
+	m.virtualCenters.Store(host, &VirtualCenter{ClientMutex: &sync.Mutex{},
+		Client: &govmomi.Client{Client: &vim25.Client{Client: &soap.Client{Version: ""}}}})
+
+	vc, _ := m.GetVirtualCenter(ctx, host)
+	version, ok := vc.ClientVersion()
+	assert.True(t, ok, "the client exists")
+	assert.Equal(t, "", version)
+
+	supported, err := m.IsOnlineExtendVolumeSupported(ctx, host)
+	require.NoError(t, err, "an empty version is treated as before: a modern vCenter")
+	assert.True(t, supported)
+	is67u3, err := isVsan67u3Release(ctx, m, host)
+	require.NoError(t, err)
+	assert.False(t, is67u3)
 }
 
 // ClientVersion must wait for ClientMutex, like Disconnect and Connect, so it cannot see vc.Client
@@ -67,7 +103,10 @@ func TestClientVersionWaitsForClientMutex(t *testing.T) {
 
 	vc.ClientMutex.Lock()
 	done := make(chan string, 1)
-	go func() { done <- vc.ClientVersion() }()
+	go func() {
+		version, _ := vc.ClientVersion()
+		done <- version
+	}()
 
 	select {
 	case <-done:

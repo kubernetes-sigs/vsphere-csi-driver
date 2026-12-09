@@ -2489,8 +2489,7 @@ func (m *defaultManager) QueryVolume(ctx context.Context,
 			log.Errorf("CNS QueryVolume failed from vCenter %q with err: %v", m.virtualCenter.Config.Host, err)
 			return nil, err
 		}
-		res = updateQueryResult(ctx, m, res)
-		return res, err
+		return updateQueryResult(ctx, m, res)
 	}
 	start := time.Now()
 	resp, err := internalQueryVolume()
@@ -2527,8 +2526,7 @@ func (m *defaultManager) QueryAllVolume(ctx context.Context, queryFilter cnstype
 			log.Errorf("CNS QueryAllVolume failed from vCenter %q with err: %v", m.virtualCenter.Config.Host, err)
 			return nil, err
 		}
-		res = updateQueryResult(ctx, m, res)
-		return res, err
+		return updateQueryResult(ctx, m, res)
 	}
 	start := time.Now()
 	resp, err := internalQueryAllVolume()

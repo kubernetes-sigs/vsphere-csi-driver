@@ -89,10 +89,12 @@ func connectedVC(t *testing.T, ctx context.Context) *cnsvsphere.VirtualCenter {
 	return vc
 }
 
-// TestPreFixVersionReadPanicsAfterDisconnect reproduces the scale crash.
+// TestPreFixVersionReadPanicsAfterDisconnect reproduces the scale crash and checks the fix.
 // The query had already returned. Disconnect set Client to nil. The old first line of
-// updateQueryResult was m.virtualCenter.Client.Version, and that panics. The current
-// function reads the version through ClientVersion and returns the result unchanged.
+// updateQueryResult was m.virtualCenter.Client.Version, and that panics (asserted below on a
+// real vcsim login, so this fails if Disconnect ever stops clearing the client). The current
+// function reads the version through ClientVersion, does not panic, and returns an error rather
+// than a result whose cluster IDs it could not populate.
 func TestPreFixVersionReadPanicsAfterDisconnect(t *testing.T) {
 	ctx := context.Background()
 	vc := connectedVC(t, ctx)
@@ -106,32 +108,36 @@ func TestPreFixVersionReadPanicsAfterDisconnect(t *testing.T) {
 
 	res := queryResultWithMetadata()
 	var got *cnstypes.CnsQueryResult
+	var err error
 	require.NotPanics(t, func() {
-		got = updateQueryResult(ctx, &defaultManager{virtualCenter: vc}, res)
+		got, err = updateQueryResult(ctx, &defaultManager{virtualCenter: vc}, res)
 	})
-	assert.Same(t, res, got)
-	assert.Equal(t, "", clusterIDOf(got), "an unknown version leaves the result unchanged")
+	require.Error(t, err, "the version is unknown, so the result cannot be trusted")
+	assert.Nil(t, got, "no result is returned that looks valid but has empty cluster IDs")
 }
 
 // UBMCNS-2877: the vCenter client can be gone by the time a long query returns (Disconnect on
 // SIGTERM or a configuration reload). updateQueryResult used to read Client.Version and crash.
-func TestUpdateQueryResultWithoutAClientDoesNotPanic(t *testing.T) {
-	m := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{}}}
-	res := queryResultWithMetadata()
+func TestUpdateQueryResultWithoutAClientReturnsAnError(t *testing.T) {
+	m := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{},
+		Config: &cnsvsphere.VirtualCenterConfig{Host: commontypes.NewFQDN("vc-1")}}}
 
 	var got *cnstypes.CnsQueryResult
-	require.NotPanics(t, func() { got = updateQueryResult(context.Background(), m, res) })
-	assert.Same(t, res, got)
-	assert.Equal(t, "", clusterIDOf(got), "the result is returned unchanged")
+	var err error
+	require.NotPanics(t, func() { got, err = updateQueryResult(context.Background(), m, queryResultWithMetadata()) })
+	assert.ErrorContains(t, err, "no active client")
+	assert.Nil(t, got)
 }
 
 // Unchanged behavior: on vSphere 6.7u3 the cluster ID is copied into each entity's metadata, and
 // on any other version the result is left alone.
 func TestUpdateQueryResultStillPopulatesClusterIDOn67u3(t *testing.T) {
-	got := updateQueryResult(context.Background(), managerWithVersion(cns.ReleaseVSAN67u3),
+	got, err := updateQueryResult(context.Background(), managerWithVersion(cns.ReleaseVSAN67u3),
 		queryResultWithMetadata())
+	require.NoError(t, err)
 	assert.Equal(t, "cluster-1", clusterIDOf(got))
 
-	got = updateQueryResult(context.Background(), managerWithVersion("9.0.0.0"), queryResultWithMetadata())
+	got, err = updateQueryResult(context.Background(), managerWithVersion("9.0.0.0"), queryResultWithMetadata())
+	require.NoError(t, err)
 	assert.Equal(t, "", clusterIDOf(got))
 }

@@ -195,8 +195,8 @@ func (m *defaultVirtualCenterManager) IsOnlineExtendVolumeSupported(ctx context.
 		log.Errorf("Failed to get vCenter. Err: %v", err)
 		return false, err
 	}
-	vCenterVersion := vcenter.ClientVersion()
-	if vCenterVersion == "" {
+	vCenterVersion, ok := vcenter.ClientVersion()
+	if !ok {
 		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
 	}
 	if vCenterVersion != cns.ReleaseVSAN67u3 && vCenterVersion != cns.ReleaseVSAN70 &&
