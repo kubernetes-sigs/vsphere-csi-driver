@@ -275,7 +275,7 @@ func WaitAndCompareSessionIDList(ctx context.Context, e2eTestConfig *config.E2eT
 	var newSessionIds []string
 	var err error
 	var retryCount int
-	framework.Logf("Old Session Ids : %s", oldSessionIds)
+	framework.Logf("Number of old session ids: %d", len(oldSessionIds))
 	// polling for current vc session ids for svc
 	waitErr := wait.PollUntilContextTimeout(ctx, constants.Poll*10, constants.VcSessionWaitTime, true,
 		func(ctx context.Context) (bool, error) {
@@ -295,7 +295,7 @@ func WaitAndCompareSessionIDList(ctx context.Context, e2eTestConfig *config.E2eT
 			}
 			return false, err
 		})
-	framework.Logf("New Session Ids : %s", newSessionIds)
+	framework.Logf("Number of new session ids: %d", len(newSessionIds))
 	// returns true if both sessionIds are same else false
 	return reflect.DeepEqual(oldSessionIds, newSessionIds), waitErr
 }

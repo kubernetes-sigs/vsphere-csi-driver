@@ -1902,7 +1902,7 @@ func GetWCPSessionId(hostname string, username string, password string) string {
 	var wcpSessionID WcpSessionID
 	err = json.Unmarshal(bodyBytes, &wcpSessionID)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	framework.Logf("SessionID: %s", wcpSessionID.Session_id)
+	framework.Logf("Obtained a WCP session")
 
 	return wcpSessionID.Session_id
 
@@ -2079,7 +2079,7 @@ func GetVCentreSessionId(hostname string, username string, password string) stri
 	var sessionID string
 	err = json.Unmarshal(bodyBytes, &sessionID)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	framework.Logf("SessionID: %s", sessionID)
+	framework.Logf("Obtained a session")
 
 	return sessionID
 }
@@ -6215,11 +6215,11 @@ func AssignPolicyToWcpNamespace(client clientset.Interface, vs *config.E2eTestCo
 		`'vmware-api-session-id: %s' -H 'Content-type: application/json' -d `+
 		`'{"storage_specs": [ %s ]}'`, httpCodeStr, vcIp, namespace, sessionId, curlStr)
 
-	framework.Logf("Running command: %s", curlCmd)
+	framework.Logf("Running command: %s", logsafe.Cmd(curlCmd))
 	result, err := logsafe.SSH(ctx, curlCmd, vcAddress, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
-			"couldn't execute command: %v due to err %v", curlCmd, err)
+			"couldn't execute command: %v due to err %v", logsafe.Cmd(curlCmd), err)
 	}
 	gomega.Expect(result.Stdout).To(gomega.Equal("204"))
 
@@ -6241,12 +6241,12 @@ func CreateVcSession4RestApis(ctx context.Context, vs *config.E2eTestConfig) str
 
 	curlCmd := fmt.Sprintf("curl -k -X POST https://%s/rest/com/vmware/cis/session"+
 		" -u 'Administrator@vsphere.local:%s'", vcIp, nimbusGeneratedVcPwd)
-	framework.Logf("Running command: %s", curlCmd)
+	framework.Logf("Running command: %s", logsafe.Cmd(curlCmd))
 	result, err := logsafe.SSH(ctx, curlCmd, addr, framework.TestContext.Provider)
 	fssh.LogResult(result)
 	if err != nil || result.Code != 0 {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(),
-			"couldn't execute command: %v due to err %v", curlCmd, err)
+			"couldn't execute command: %v due to err %v", logsafe.Cmd(curlCmd), err)
 	}
 
 	var session map[string]interface{}
@@ -6254,7 +6254,7 @@ func CreateVcSession4RestApis(ctx context.Context, vs *config.E2eTestConfig) str
 	err = json.Unmarshal(res, &session)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	sessionId := session["value"].(string)
-	framework.Logf("sessionID is: %v", sessionId)
+	framework.Logf("Created a vCenter REST API session")
 	return sessionId
 }
 
