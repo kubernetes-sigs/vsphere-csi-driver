@@ -94,12 +94,13 @@ func SubmitCreateVolumeTask(ctx context.Context, virtualCenter *cnsvsphere.Virtu
 	if err := validateManagerForVC(ctx, virtualCenter); err != nil {
 		return vim25types.ManagedObjectReference{}, ExtractFaultTypeFromErr(ctx, err), err
 	}
-	if err := setupConnection(ctx, virtualCenter, spec); err != nil {
+	cnsClient, err := setupConnection(ctx, virtualCenter, spec)
+	if err != nil {
 		log.Errorf("failed to setup connection to CNS with error: %v", err)
 		return vim25types.ManagedObjectReference{}, ExtractFaultTypeFromErr(ctx, err), err
 	}
 
-	task, err := invokeCNSCreateVolume(ctx, virtualCenter, spec)
+	task, err := invokeCNSCreateVolume(ctx, virtualCenter, cnsClient, spec)
 	if err != nil {
 		return vim25types.ManagedObjectReference{}, ExtractFaultTypeFromErr(ctx, err), err
 	}
