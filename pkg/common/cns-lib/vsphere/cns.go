@@ -18,11 +18,18 @@ package vsphere
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
+	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
 	"github.com/vmware/govmomi/vim25"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
+
+// ErrVCenterConnectionChanged is returned by ConnectCnsClient when the vCenter connection was
+// replaced or closed while the CNS client was being built. The caller can retry.
+var ErrVCenterConnectionChanged = errors.New("the vCenter connection changed while the CNS client was being created")
 
 // NewCnsClient creates a new CNS client
 func NewCnsClient(ctx context.Context, c *vim25.Client) (*cns.Client, error) {
@@ -36,26 +43,98 @@ func NewCnsClient(ctx context.Context, c *vim25.Client) (*cns.Client, error) {
 	return cnsClient, nil
 }
 
-// ConnectCns creates a CNS client for the virtual center.
-func (vc *VirtualCenter) ConnectCns(ctx context.Context) error {
-	log := logger.GetLogger(ctx)
-	var err = vc.Connect(ctx)
+// ConnectCnsClient connects to vCenter and returns the CNS client to use for one operation.
+//
+// Callers must make their CNS calls on the returned client, never on vc.CnsClient. Disconnect,
+// which runs on a configuration reload, sets vc.CnsClient to nil under ClientMutex, and a caller
+// that reads the field again after connecting can find it nil and crash.
+//
+// Performance: in the common case this takes ClientMutex once, the same hold Connect takes, and
+// reads the CNS client in it. Building a CNS client is an HTTP request to vCenter
+// (cns.NewClient fetches the vSAN service version), so it is never done under ClientMutex: it
+// happens outside the lock, and only when there is no CNS client yet, that is on the first call
+// and after a disconnect. Do not move it under the lock.
+func (vc *VirtualCenter) ConnectCnsClient(ctx context.Context) (*cns.Client, error) {
+	_, cnsClient, err := vc.ConnectCnsClients(ctx)
+	return cnsClient, err
+}
+
+// ConnectCnsClients is ConnectCnsClient for callers that also need the vim client, for example to
+// read the session or ServiceContent. Both come from the same ClientMutex hold, so the caller does
+// not take the lock again to read vc.Client. Use the returned clients, never the fields.
+//
+// If a reload replaces or closes the connection while a CNS client is being built, the built
+// client belongs to a session that is gone, so it is dropped and the build is retried once on the
+// new connection. That can only happen right after a reload; the common path never retries.
+func (vc *VirtualCenter) ConnectCnsClients(ctx context.Context) (*govmomi.Client, *cns.Client, error) {
+	vimClient, cnsClient, err := vc.connectCnsClientsOnce(ctx)
+	if errors.Is(err, ErrVCenterConnectionChanged) {
+		vimClient, cnsClient, err = vc.connectCnsClientsOnce(ctx)
+	}
+	return vimClient, cnsClient, err
+}
+
+func (vc *VirtualCenter) connectCnsClientsOnce(ctx context.Context) (*govmomi.Client, *cns.Client, error) {
+	// The logger is fetched only on the paths that log: it allocates, and the common path runs once
+	// per CNS operation.
+	vimClient, cnsClient, err := vc.connectAndReadCnsClient(ctx)
 	if err != nil {
-		log.Errorf("failed to connect to Virtual Center host %q with err: %v", vc.Config.Host, err)
-		return err
+		logger.GetLogger(ctx).Errorf("failed to connect to Virtual Center host %q with err: %v", vc.Config.Host, err)
+		return nil, nil, err
 	}
-	if vc.CnsClient == nil {
-		if vc.CnsClient, err = NewCnsClient(ctx, vc.Client.Client); err != nil {
-			log.Errorf("failed to create CNS client on vCenter host %q with err: %v", vc.Config.Host, err)
-			return err
-		}
+	if cnsClient != nil {
+		return vimClient, cnsClient, nil
 	}
-	return nil
+
+	// Built outside ClientMutex: this is an HTTP request to vCenter.
+	built, err := NewCnsClient(ctx, vimClient.Client)
+	if err != nil {
+		logger.GetLogger(ctx).Errorf("failed to create CNS client on vCenter host %q with err: %v", vc.Config.Host, err)
+		return nil, nil, err
+	}
+
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	if vc.Client != vimClient {
+		// Disconnected or reconnected while building: built talks to a session that is gone.
+		return nil, nil, fmt.Errorf("vCenter %q: %w", vc.Config.Host, ErrVCenterConnectionChanged)
+	}
+	if vc.CnsClient != nil {
+		// Another caller installed one first; use it so every caller shares one client.
+		return vimClient, vc.CnsClient, nil
+	}
+	vc.CnsClient = built
+	return vimClient, built, nil
+}
+
+// connectAndReadCnsClient runs Connect and, in the same ClientMutex hold, reads the vim client it
+// verified and the current CNS client, which is nil if none has been built yet.
+func (vc *VirtualCenter) connectAndReadCnsClient(ctx context.Context) (*govmomi.Client, *cns.Client, error) {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	if err := vc.connectLocked(ctx); err != nil {
+		return nil, nil, err
+	}
+	if vc.Client == nil {
+		return nil, nil, fmt.Errorf("vCenter %q has no client after connecting", vc.Config.Host)
+	}
+	return vc.Client, vc.CnsClient, nil
+}
+
+// ConnectCns connects to vCenter and makes sure a CNS client exists.
+//
+// Prefer ConnectCnsClient and make the CNS call on the client it returns: reading vc.CnsClient
+// after this returns can find it nil if a Disconnect ran in between.
+func (vc *VirtualCenter) ConnectCns(ctx context.Context) error {
+	_, err := vc.ConnectCnsClient(ctx)
+	return err
 }
 
 // DisconnectCns destroys the CNS client for the virtual center.
 func (vc *VirtualCenter) DisconnectCns(ctx context.Context) {
 	log := logger.GetLogger(ctx)
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
 	if vc.CnsClient == nil {
 		log.Info("CnsClient wasn't connected, ignoring")
 	} else {

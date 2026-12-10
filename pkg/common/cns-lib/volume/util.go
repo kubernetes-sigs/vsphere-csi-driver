@@ -68,9 +68,10 @@ type BatchAttachResult struct {
 	FaultType string
 }
 
-func validateManager(ctx context.Context, m *defaultManager) error {
+// validateManager checks the VirtualCenter an operation loaded from its manager with vc().
+func validateManager(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	log := logger.GetLogger(ctx)
-	if m.virtualCenter == nil {
+	if vc == nil {
 		return logger.LogNewError(log, "virtual Center connection not established")
 	}
 	return nil
@@ -189,8 +190,11 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // volume.Metadata.EntityMetadata.ClusterID with value from
 // volume.Metadata.ContainerCluster.ClusterId. This is required to make
 // driver code compatible to vSphere 67 release.
-func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
-	if m.virtualCenter.Client.Version == cns.ReleaseVSAN67u3 {
+//
+// vc is the VirtualCenter the query ran against, as the caller loaded it with defaultManager.vc().
+func updateQueryResult(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
+	if vc.Client.Version == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)
 		for volumeIndex, volume := range res.Volumes {
 			for metadataIndex, metadata := range volume.Metadata.EntityMetadata {
@@ -208,33 +212,35 @@ func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.Cns
 }
 
 // setupConnection connects to CNS and updates VSphereUser to session user.
+//
+// It returns the CNS client the caller must use for the create; see ConnectCnsClient.
 func setupConnection(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
-	spec *cnstypes.CnsVolumeCreateSpec) error {
+	spec *cnstypes.CnsVolumeCreateSpec) (*cns.Client, error) {
 	log := logger.GetLogger(ctx)
 	// Set up the VC connection.
-	err := virtualCenter.ConnectCns(ctx)
+	vimClient, cnsClient, err := virtualCenter.ConnectCnsClients(ctx)
 	if err != nil {
 		log.Errorf("ConnectCns failed with err: %+v", err)
-		return err
+		return nil, err
 	}
 	// If the VSphereUser in the CreateSpec is different from session user,
 	// update the CreateSpec.
-	s, err := virtualCenter.Client.SessionManager.UserSession(ctx)
+	s, err := vimClient.SessionManager.UserSession(ctx)
 	if err != nil {
 		log.Errorf("failed to get usersession with err: %v", err)
-		return err
+		return nil, err
 	}
 	// Refer to this issue - https://github.com/vmware/govmomi/issues/2922
 	// Session Manager -> UserSession can return nil user session with nil error
 	// so handling the case for nil session.
 	if s == nil {
-		return errors.New("nil session obtained from session manager")
+		return nil, errors.New("nil session obtained from session manager")
 	}
 	if s.UserName != spec.Metadata.ContainerCluster.VSphereUser {
 		log.Debugf("Update VSphereUser from %s to %s", spec.Metadata.ContainerCluster.VSphereUser, s.UserName)
 		spec.Metadata.ContainerCluster.VSphereUser = s.UserName
 	}
-	return nil
+	return cnsClient, nil
 }
 
 // getPendingCreateVolumeTaskFromMap returns the CreateVolume task for a volume
@@ -255,7 +261,7 @@ func getPendingCreateVolumeTaskFromMap(ctx context.Context, volNameFromInputSpec
 
 // invokeCNSCreateVolume truncates the input volume name and invokes a
 // CreateVolume operation for that volume on CNS.
-func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	spec *cnstypes.CnsVolumeCreateSpec) (*object.Task, error) {
 	var cnsCreateSpecList []cnstypes.CnsVolumeCreateSpec
 	log := logger.GetLogger(ctx)
@@ -268,7 +274,7 @@ func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.Virtua
 		log.Debugf("CNS Create Volume is called with %v", spew.Sdump(*spec))
 	}
 	cnsCreateSpecList = append(cnsCreateSpecList, *spec)
-	task, err := virtualCenter.CnsClient.CreateVolume(ctx, cnsCreateSpecList)
+	task, err := cnsClient.CreateVolume(ctx, cnsCreateSpecList)
 	if err != nil {
 		log.Errorf("CNS CreateVolume failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err
@@ -490,7 +496,7 @@ func ExtractFaultTypeFromVolumeResponseResult(ctx context.Context,
 }
 
 // invokeCNSCreateSnapshot invokes CreateSnapshot operation for that volume on CNS.
-func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	volumeID string, snapshotName string, snapshotID string) (*object.Task, error) {
 	log := logger.GetLogger(ctx)
 	var cnsSnapshotCreateSpecList []cnstypes.CnsSnapshotCreateSpec
@@ -507,7 +513,7 @@ func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 
 	log.Infof("Calling CnsClient.CreateSnapshots: VolumeID [%q] Description [%q]"+
 		" cnsSnapshotCreateSpecList [%#v]", volumeID, snapshotName, cnsSnapshotCreateSpecList)
-	task, err := virtualCenter.CnsClient.CreateSnapshots(ctx, cnsSnapshotCreateSpecList)
+	task, err := cnsClient.CreateSnapshots(ctx, cnsSnapshotCreateSpecList)
 	if err != nil {
 		log.Errorf("CNS CreateSnapshots failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err
@@ -517,7 +523,7 @@ func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 }
 
 // invokeCNSDeleteSnapshot invokes DeleteSnapshot operation for that volume on CNS.
-func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	volumeID string, snapshotID string) (*object.Task, error) {
 	log := logger.GetLogger(ctx)
 	var cnsSnapshotDeleteSpecList []cnstypes.CnsSnapshotDeleteSpec
@@ -534,7 +540,7 @@ func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 	// Call the CNS DeleteSnapshots
 	log.Infof("Calling CnsClient.DeleteSnapshots: VolumeID [%q] SnapshotID [%q] "+
 		"cnsSnapshotDeleteSpecList [%#v]", volumeID, snapshotID, cnsSnapshotDeleteSpec)
-	deleteSnapshotsTask, err := virtualCenter.CnsClient.DeleteSnapshots(ctx, cnsSnapshotDeleteSpecList)
+	deleteSnapshotsTask, err := cnsClient.DeleteSnapshots(ctx, cnsSnapshotDeleteSpecList)
 	if err != nil {
 		log.Errorf("CNS DeleteSnapshots failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err

@@ -111,7 +111,7 @@ func TestCreateVolumeMonitoringInterruptionPreservesTask(t *testing.T) {
 				"pvc-test", "", "", 0, nil, metav1.Now(), ref.Value, "", "",
 				cnsvolumeoperationrequest.TaskInvocationStatusInProgress, "", "")
 			_, _, err := m.MonitorCreateVolumeTask(ctx, &details,
-				object.NewTask(m.virtualCenter.Client.Client, ref), "pvc-test", "cluster")
+				object.NewTask(m.vc().Client.Client, ref), "pvc-test", "cluster")
 			require.ErrorIs(t, err, ErrTaskMonitoring)
 			require.Equal(t, cnsvolumeoperationrequest.TaskInvocationStatusInProgress, details.OperationDetails.TaskStatus)
 			require.Equal(t, ref.Value, details.OperationDetails.TaskID)
@@ -128,7 +128,7 @@ func TestCreateVolumeTerminalTaskFailureIsRecorded(t *testing.T) {
 		"pvc-test", "", "", 0, nil, metav1.Now(), ref.Value, "", "",
 		cnsvolumeoperationrequest.TaskInvocationStatusInProgress, "", "")
 	_, _, err := m.MonitorCreateVolumeTask(ctx, &details,
-		object.NewTask(m.virtualCenter.Client.Client, ref), "pvc-test", "cluster")
+		object.NewTask(m.vc().Client.Client, ref), "pvc-test", "cluster")
 	require.Error(t, err)
 	require.Equal(t, cnsvolumeoperationrequest.TaskInvocationStatusError, details.OperationDetails.TaskStatus)
 }
@@ -144,7 +144,7 @@ func TestCreateVolumeRetryOnAnotherManagerKeepsPendingTask(t *testing.T) {
 	}}
 	for i := 0; i < 2; i++ {
 		m := newDeleteVolumeTestManager(store, fmt.Errorf("%w: collector unavailable", ErrTaskMonitoring))
-		_, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+		_, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc().CnsClient, spec, nil)
 		require.ErrorIs(t, err, ErrTaskMonitoring)
 		require.Equal(t, "task-42", store.records["pvc-test"].OperationDetails.TaskID)
 		require.Equal(t, cnsvolumeoperationrequest.TaskInvocationStatusInProgress,
@@ -172,7 +172,7 @@ func TestCreateVolumeRecoversSameTaskAfterCollectorFailure(t *testing.T) {
 		m := newDeleteVolumeTestManagerWithListView(store, view)
 		result := make(chan response, 1)
 		go func() {
-			info, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+			info, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc().CnsClient, spec, nil)
 			result <- response{info, err}
 		}()
 		return result
@@ -248,7 +248,7 @@ func TestSupervisorCreateVolumePreservesTaskAndQuotaAcrossMonitoringFailure(t *t
 			if extra != nil {
 				params = extra
 			}
-			_, _, err := first.createVolumeWithImprovedIdempotency(ctx, spec, params)
+			_, _, err := first.createVolumeWithImprovedIdempotency(ctx, first.vc().CnsClient, spec, params)
 			require.ErrorIs(t, err, ErrTaskMonitoring)
 			require.Equal(t, taskInvocationStatusInProgress, store.records[name].OperationDetails.TaskStatus)
 			require.Equal(t, taskID, store.records[name].OperationDetails.TaskID)
@@ -261,7 +261,7 @@ func TestSupervisorCreateVolumePreservesTaskAndQuotaAcrossMonitoringFailure(t *t
 			second.clusterFlavor = cnstypes.CnsClusterFlavorWorkload
 			result := make(chan error, 1)
 			go func() {
-				info, _, err := second.createVolumeWithImprovedIdempotency(ctx, spec, params)
+				info, _, err := second.createVolumeWithImprovedIdempotency(ctx, second.vc().CnsClient, spec, params)
 				if err == nil && (info == nil || info.VolumeID.Id != volumeID) {
 					err = fmt.Errorf("unexpected volume returned: %+v", info)
 				}
@@ -305,7 +305,7 @@ func TestSupervisorCreateVolumeRecordsTerminalTaskFailure(t *testing.T) {
 	spec := &cnstypes.CnsVolumeCreateSpec{Name: name, Metadata: cnstypes.CnsVolumeMetadata{
 		ContainerClusterArray: []cnstypes.CnsContainerCluster{{ClusterId: "supervisor"}},
 	}}
-	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, &CreateVolumeExtraParams{
+	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc().CnsClient, spec, &CreateVolumeExtraParams{
 		VolSizeBytes: volumeSize, IsPodVMOnStretchSupervisorFSSEnabled: true,
 	})
 	require.ErrorIs(t, err, ErrTaskFailed)
