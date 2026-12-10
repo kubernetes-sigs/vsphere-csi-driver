@@ -1234,3 +1234,123 @@ func TestDeleteVolumeOfOnePVCUnderSubDirKeepsTheOthers(t *testing.T) {
 	require.NoDirExists(t, a)
 	require.FileExists(t, filepath.Join(b, "data.txt"), "the other PVC's data must survive")
 }
+
+// newSharedExportControllerServer returns a controller server whose internal mounts all land on one
+// directory, the export, as they do against a real NFS server. The fake mounter otherwise gives
+// every volume a private scratch directory, so two volumes could never share a path on it.
+func newSharedExportControllerServer(t *testing.T) (*ControllerServer, string) {
+	t.Helper()
+	cs, _ := newTestControllerServer(t)
+	export := t.TempDir()
+	cs.Driver.ns.mounter.(*fakeNFSMounter).mountHook = func(_, target string) error {
+		if err := os.Remove(target); err != nil {
+			return err
+		}
+		return os.Symlink(export, target)
+	}
+	return cs, export
+}
+
+// createOnSharedExport runs CreateVolume as the external-provisioner sends it, with the PVC and PV
+// metadata, writes one file into the volume and returns the volume ID and its directory on export.
+func createOnSharedExport(t *testing.T, cs *ControllerServer, export string,
+	params map[string]string, pvcNamespace, pvcName, pvName string) (string, string) {
+	t.Helper()
+	p := map[string]string{paramServer: "10.0.0.1", paramShare: "/export",
+		pvcNamespaceKey: pvcNamespace, pvcNameKey: pvcName, pvNameKey: pvName}
+	for k, v := range params {
+		p[k] = v
+	}
+	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name:       pvName,
+		Parameters: p,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+	})
+	require.NoError(t, err)
+	dir := filepath.Join(export, resp.Volume.VolumeContext[paramSubDir])
+	require.DirExists(t, dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "data.txt"), []byte(pvName), 0644))
+	return resp.Volume.VolumeId, dir
+}
+
+// Two PVCs whose subDir template expands to the same path each get their own directory, so
+// deleting one leaves the other's data. This drives CreateVolume and DeleteVolume end to end on
+// one export, for a literal subDir and for the templates that are not unique per volume.
+func TestDeleteOneOfTwoPVCsWithTheSameExpandedSubDirKeepsTheOther(t *testing.T) {
+	tests := []struct {
+		name, subDir           string
+		nsA, nameA, nsB, nameB string
+	}{
+		{name: "literal subDir", subDir: "shared",
+			nsA: "ns1", nameA: "one", nsB: "ns1", nameB: "two"},
+		{name: "two PVCs in one namespace", subDir: "${pvc.metadata.namespace}",
+			nsA: "ns1", nameA: "one", nsB: "ns1", nameB: "two"},
+		{name: "PVC of the same name in two namespaces", subDir: "${pvc.metadata.name}",
+			nsA: "ns1", nameA: "data", nsB: "ns2", nameB: "data"},
+		{name: "same namespace and name from two guest clusters on one export",
+			subDir: "${pvc.metadata.namespace}/${pvc.metadata.name}",
+			nsA:    "ns1", nameA: "data", nsB: "ns1", nameB: "data"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cs, export := newSharedExportControllerServer(t)
+			params := map[string]string{paramSubDir: tt.subDir}
+			idA, dirA := createOnSharedExport(t, cs, export, params, tt.nsA, tt.nameA, "pvc-a")
+			_, dirB := createOnSharedExport(t, cs, export, params, tt.nsB, tt.nameB, "pvc-b")
+			require.NotEqual(t, dirA, dirB)
+
+			_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: idA})
+			require.NoError(t, err)
+			require.NoDirExists(t, dirA)
+			got, err := os.ReadFile(filepath.Join(dirB, "data.txt"))
+			require.NoError(t, err, "the other PVC's data must survive")
+			require.Equal(t, "pvc-b", string(got))
+		})
+	}
+}
+
+// A PVC deleted and created again under the same namespace and name gets a new PV. The old PV is
+// deleted after the PVC, so its DeleteVolume can run once the new volume is in use. With a
+// ${pvc.metadata.namespace}/${pvc.metadata.name} subDir both PVs expand to the same path, which is
+// why the PV name is appended to it too: otherwise deleting the old PV removes the new PVC's data,
+// and with onDelete: retain the new PVC mounts the old PVC's data.
+func TestRecreatedPVCOfTheSameNameGetsANewDirectory(t *testing.T) {
+	subDir := map[string]string{paramSubDir: "${pvc.metadata.namespace}/${pvc.metadata.name}"}
+
+	t.Run("deleting the old PV leaves the new PVC's data", func(t *testing.T) {
+		cs, export := newSharedExportControllerServer(t)
+		oldID, oldDir := createOnSharedExport(t, cs, export, subDir, "ns1", "data", "pvc-old")
+		_, newDir := createOnSharedExport(t, cs, export, subDir, "ns1", "data", "pvc-new")
+		require.NotEqual(t, oldDir, newDir)
+
+		_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: oldID})
+		require.NoError(t, err)
+		require.NoDirExists(t, oldDir)
+		require.FileExists(t, filepath.Join(newDir, "data.txt"))
+	})
+
+	t.Run("onDelete retain: the new PVC does not see the old PVC's data", func(t *testing.T) {
+		cs, export := newSharedExportControllerServer(t)
+		params := map[string]string{paramSubDir: subDir[paramSubDir], paramOnDelete: "retain"}
+		oldID, oldDir := createOnSharedExport(t, cs, export, params, "ns1", "data", "pvc-old")
+		_, err := cs.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: oldID})
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(oldDir, "data.txt"), "retain keeps the old data")
+
+		p := map[string]string{paramServer: "10.0.0.1", paramShare: "/export",
+			pvcNamespaceKey: "ns1", pvcNameKey: "data", pvNameKey: "pvc-new"}
+		for k, v := range params {
+			p[k] = v
+		}
+		resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name: "pvc-new", Parameters: p,
+			VolumeCapabilities: []*csi.VolumeCapability{
+				mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+		})
+		require.NoError(t, err)
+		newDir := filepath.Join(export, resp.Volume.VolumeContext[paramSubDir])
+		require.NotEqual(t, oldDir, newDir)
+		require.NoFileExists(t, filepath.Join(newDir, "data.txt"))
+	})
+}
