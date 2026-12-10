@@ -189,8 +189,19 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // volume.Metadata.EntityMetadata.ClusterID with value from
 // volume.Metadata.ContainerCluster.ClusterId. This is required to make
 // driver code compatible to vSphere 67 release.
-func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
-	if m.virtualCenter.Client.Version == cns.ReleaseVSAN67u3 {
+//
+// The vCenter version is read through ClientVersion because the client can be gone by the time a
+// long query returns (Disconnect on SIGTERM or a configuration reload). The version is then
+// unknown, and on 6.7u3 returning the result unchanged would hand callers entities with an empty
+// ClusterID that look valid, so it returns an error and the caller retries on the new connection.
+func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) (
+	*cnstypes.CnsQueryResult, error) {
+	version, hasClient := m.virtualCenter.ClientVersion()
+	if !hasClient {
+		return nil, fmt.Errorf("vCenter %q has no active client after the query returned, "+
+			"cannot tell whether the result needs its cluster ID populated", m.virtualCenter.Config.Host)
+	}
+	if version == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)
 		for volumeIndex, volume := range res.Volumes {
 			for metadataIndex, metadata := range volume.Metadata.EntityMetadata {
@@ -204,7 +215,7 @@ func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.Cns
 			res.Volumes[volumeIndex] = volume
 		}
 	}
-	return res
+	return res, nil
 }
 
 // setupConnection connects to CNS and updates VSphereUser to session user.
