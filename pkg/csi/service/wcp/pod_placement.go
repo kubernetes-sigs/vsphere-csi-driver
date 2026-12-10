@@ -308,8 +308,8 @@ func podUsesClaim(pod *v1.Pod, pvc *v1.PersistentVolumeClaim) bool {
 }
 
 // readCurrentPodPlacement requires the scheduler's placement to be owned by the live consumer Pod.
-// The scheduler's PreBind plugin creates the object before VolumeBinding PreBind sets the selected
-// Node, so a missing or stale object is retryable.
+// The Supervisor scheduler extender creates the object from its Filter step, which runs before
+// VolumeBinding PreBind sets the selected Node, so a missing or stale object is retryable.
 func readCurrentPodPlacement(ctx context.Context, read placementReader,
 	consumer *v1.Pod) (*podvmv2.PodVMPlacement, error) {
 	name := consumer.Namespace + "/" + consumer.Name
