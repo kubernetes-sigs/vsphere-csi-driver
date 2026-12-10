@@ -92,7 +92,7 @@ type FCDBackingDetails struct {
 func failedDiskInSlot(target FCDBackingDetails, failedVolumeIDs map[string]bool,
 	attached map[string]FCDBackingDetails) string {
 	for _, volumeID := range slices.Sorted(maps.Keys(failedVolumeIDs)) {
-		backing, ok := attached[volumeID]
+		backing, ok := attached[common.CanonicalVolumeID(volumeID)]
 		if ok && backing.ControllerKey == target.ControllerKey && backing.UnitNumber == target.UnitNumber {
 			return volumeID
 		}
@@ -318,7 +318,7 @@ func getVolumesToDetachFromInstance(ctx context.Context,
 
 		addPVCToDetachList := false
 
-		volumeInSpec, inSpec := volumeIdsInSpec[attachedFcdId]
+		volumeInSpec, inSpec := volumeIdsInSpec[common.CanonicalVolumeID(attachedFcdId)]
 		if !inSpec {
 			// If PVC is not present in CR spec but is attached to the VM, then add it to PVCs to detach list.
 			addPVCToDetachList = true
@@ -444,8 +444,8 @@ func getVolumesToAttach(ctx context.Context,
 	// PVCs whose volumeID could not be found are not in pvcNameToVolumeIDInSpec. Their error makes
 	// the reconcile retry, so they are attached later.
 	for pvcName, volumeIDForPVC := range pvcNameToVolumeIDInSpec {
-		attachedFcdIDBacking, found := attachedFCDs[volumeIDForPVC]
-		specBacking := volumeIdsInSpec[volumeIDForPVC]
+		attachedFcdIDBacking, found := attachedFCDs[common.CanonicalVolumeID(volumeIDForPVC)]
+		specBacking := volumeIdsInSpec[common.CanonicalVolumeID(volumeIDForPVC)]
 		if !found {
 			// If PVC is present in instance spec but is not attached to the VM, then add it to PVCs to attach list.
 			pvcsToAttach[pvcName] = volumeIDForPVC
@@ -604,7 +604,9 @@ func scanStatusEntries(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtt
 		}
 		// The entry's name is not in spec for its PVC (the PVC itself may still be in spec under
 		// another volume name, see pvcsInSpec below). Keep it if its disk is being detached.
-		entryVolumeID := volumeStatus.PersistentVolumeClaim.CnsVolumeID
+		// The entry may have been written with the volume ID as the PV handle spells it, while the
+		// maps are keyed by the VM's (canonical) IDs.
+		entryVolumeID := common.CanonicalVolumeID(volumeStatus.PersistentVolumeClaim.CnsVolumeID)
 		_, detaching := volumesToDetach[entryVolumeID]
 		_, pvcNotDetached := pvcsNotDetached[pvc]
 		if detaching || pvcNotDetached || (entryVolumeID == "" && pvcsOfVolumesToDetach[pvc]) {
@@ -657,7 +659,10 @@ func classifyUnmappedEntries(ctx context.Context, k8sClient kubernetes.Interface
 	pvs := newPVLookup(k8sClient)
 
 	for _, entry := range entries {
-		pvc, volumeID := entry.PersistentVolumeClaim.ClaimName, entry.PersistentVolumeClaim.CnsVolumeID
+		// Canonical, so that entries of one disk written in different spellings are classified
+		// together, and the result matches the VM's IDs.
+		pvc := entry.PersistentVolumeClaim.ClaimName
+		volumeID := common.CanonicalVolumeID(entry.PersistentVolumeClaim.CnsVolumeID)
 		action, err := classifyStaleUnmappedVolume(ctx, k8sClient, pvs, instance.Namespace, entry.Name, pvc,
 			volumeID)
 		switch action {
@@ -756,7 +761,7 @@ func removeStaleEntriesAndCleanUpPVCs(ctx context.Context, client client.Client,
 func deleteVolumeEntriesByVolumeIDFromStatus(volumeID string, instance *v1alpha1.CnsNodeVMBatchAttachment) {
 	instance.Status.VolumeStatus = slices.DeleteFunc(instance.Status.VolumeStatus,
 		func(e v1alpha1.VolumeStatus) bool {
-			return e.PersistentVolumeClaim.CnsVolumeID == volumeID
+			return common.SameVolumeID(e.PersistentVolumeClaim.CnsVolumeID, volumeID)
 		})
 }
 
@@ -864,7 +869,7 @@ func updatePvcStatusEntryName(ctx context.Context,
 			entryVolumeID := e.PersistentVolumeClaim.CnsVolumeID
 			// Defensive: volumeID is always set today. Without this check, an empty volumeID would
 			// match every entry that has no CnsVolumeID.
-			if p.volumeID != "" && entryVolumeID == p.volumeID {
+			if p.volumeID != "" && common.SameVolumeID(entryVolumeID, p.volumeID) {
 				return true
 			}
 			// An entry matched by PVC name only is never the PVC's spec entry: if the PVC was
@@ -958,7 +963,7 @@ func deleteVolumeFromStatus(pvc, volumeID string, instance *v1alpha1.CnsNodeVMBa
 	instance.Status.VolumeStatus = slices.DeleteFunc(instance.Status.VolumeStatus,
 		func(e v1alpha1.VolumeStatus) bool {
 			if e.PersistentVolumeClaim.CnsVolumeID != "" {
-				return e.PersistentVolumeClaim.CnsVolumeID == volumeID
+				return common.SameVolumeID(e.PersistentVolumeClaim.CnsVolumeID, volumeID)
 			}
 			return e.PersistentVolumeClaim.ClaimName == pvc && !isSpecEntryOfPVC(instance, e.Name, pvc)
 		})
@@ -1053,7 +1058,7 @@ func getVolumeMetadataMaps(ctx context.Context,
 			unresolvedPVCs[volume.PersistentVolumeClaim.ClaimName] = err
 			continue
 		}
-		volumeIdsInSpec[volumeId] = FCDBackingDetails{
+		volumeIdsInSpec[common.CanonicalVolumeID(volumeId)] = FCDBackingDetails{
 			ControllerKey: *volume.PersistentVolumeClaim.ControllerKey,
 			UnitNumber:    *volume.PersistentVolumeClaim.UnitNumber,
 			SharingMode:   string(volume.PersistentVolumeClaim.SharingMode),
@@ -1234,7 +1239,7 @@ func constructBatchAttachRequest(ctx context.Context,
 
 			// Needed later to map the batch attach results back to the spec.
 			pvcsInSpec[volume.PersistentVolumeClaim.ClaimName] = volume.Name
-			volumeIdsInSpec[volumeID] = volume.PersistentVolumeClaim.ClaimName
+			volumeIdsInSpec[common.CanonicalVolumeID(volumeID)] = volume.PersistentVolumeClaim.ClaimName
 
 			diskBackingType := pvcObj.GetAnnotations()[common.AnnKeyBackingDiskType]
 			if diskBackingType == "" {
@@ -1419,7 +1424,7 @@ func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNode
 		if volumeIDsNotDetachedOfPVC[pvc] == nil {
 			volumeIDsNotDetachedOfPVC[pvc] = make(map[string]bool)
 		}
-		volumeIDsNotDetachedOfPVC[pvc][volumeID] = true
+		volumeIDsNotDetachedOfPVC[pvc][common.CanonicalVolumeID(volumeID)] = true
 	}
 
 	// Find the volumes to attach from the vCenter.
@@ -1452,19 +1457,21 @@ func getVolumesToAttachAndDetach(ctx context.Context, instance *v1alpha1.CnsNode
 		// the attach, unless it is in the way.
 		if volumeID, ok := pvcsToAttach[pvc]; ok {
 			failedIDs := volumeIDsNotDetachedOfPVC[pvc]
+			// volumeID is spelled as the PV handle; failedIDs and volumeIdsInSpec are keyed canonically.
+			canonicalID := common.CanonicalVolumeID(volumeID)
 			// The disk that blocks the attach, or "" if the failed disks are not known.
 			blocking := ""
-			if failedIDs[volumeID] {
-				blocking = volumeID
+			if failedIDs[canonicalID] {
+				blocking = canonicalID
 			} else if len(failedIDs) > 0 {
-				blocking = failedDiskInSlot(volumeIdsInSpec[volumeID], failedIDs, attachedFcdList)
+				blocking = failedDiskInSlot(volumeIdsInSpec[canonicalID], failedIDs, attachedFcdList)
 				if blocking == "" {
 					continue
 				}
 			}
 			log.Infof("Skipping attach for PVC %s as its detach did not complete", pvc)
 			delete(pvcsToAttach, pvc)
-			if volumeIDsNotDetachedOfPVC[pvc][volumeID] {
+			if failedIDs[canonicalID] {
 				// The disk to attach is the one that could not be detached: it is still attached
 				// (with its old backing). Its entry already has the error and must keep showing it as
 				// attached, so do not mark its attach as failed.
@@ -1834,7 +1841,9 @@ func updateInstanceVolumeStatusByVolumeName(
 		otherPVC := previousPVC != "" && previousPVC != pvc
 		// A PVC deleted and recreated with the same name has a new volume: the entry is then for the
 		// old disk, even though the PVC name matches.
-		otherVolume := previousVolumeID != "" && volumeID != "" && previousVolumeID != volumeID
+		// The IDs are compared ignoring case: an entry written before may spell the ID as the PV
+		// handle does, while CNS returns it in lower case.
+		otherVolume := previousVolumeID != "" && volumeID != "" && !common.SameVolumeID(previousVolumeID, volumeID)
 		if otherPVC || otherVolume {
 			// This entry is for another disk (of the old PVC, or of the old volume of this PVC
 			// name), which may still be attached. Do not overwrite it: its volumeID and conditions

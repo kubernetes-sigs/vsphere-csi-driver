@@ -52,6 +52,7 @@ var (
 // tryLockRestore takes the restore lock of volumeID for the CnsRegisterVolume uid. If another
 // CnsRegisterVolume holds it, it returns false and the UID of the holder.
 func tryLockRestore(volumeID string, uid apitypes.UID) (bool, apitypes.UID) {
+	volumeID = common.CanonicalVolumeID(volumeID)
 	restoreLocksMutex.Lock()
 	defer restoreLocksMutex.Unlock()
 	if holder, held := restoreLocks[volumeID]; held && holder != uid {
@@ -63,6 +64,7 @@ func tryLockRestore(volumeID string, uid apitypes.UID) (bool, apitypes.UID) {
 
 // unlockRestore releases the restore lock of volumeID if uid holds it.
 func unlockRestore(volumeID string, uid apitypes.UID) {
+	volumeID = common.CanonicalVolumeID(volumeID)
 	restoreLocksMutex.Lock()
 	defer restoreLocksMutex.Unlock()
 	if restoreLocks[volumeID] == uid {

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -269,7 +270,7 @@ func (volumeInfo *volumeInfo) findDeletedVolumeInfo(ctx context.Context, volumeI
 		return deletedVolumeInfoLookup{}, logger.LogNewErrorf(log, "failed to read CnsDeletedVolumeInfo %s: %v",
 			key, err)
 	}
-	if dvi.Spec.VolumeID != volumeID {
+	if !strings.EqualFold(dvi.Spec.VolumeID, volumeID) {
 		// The record under this name describes a different volume, so this volume has none.
 		log.Warnf("CnsDeletedVolumeInfo %s has spec.volumeID %q, not %q", key, dvi.Spec.VolumeID, volumeID)
 		return deletedVolumeInfoLookup{
