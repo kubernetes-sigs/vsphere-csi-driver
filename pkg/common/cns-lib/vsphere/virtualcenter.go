@@ -653,10 +653,16 @@ func (vc *VirtualCenter) cleanupVCClient(ctx context.Context) {
 // nearly every vCenter operation in the process, all of them queued on this one
 // lock; see sessionCheckInterval.
 func (vc *VirtualCenter) Connect(ctx context.Context) error {
-	log := logger.GetLogger(ctx)
-
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
+	return vc.connectLocked(ctx)
+}
+
+// connectLocked is Connect's body. The caller must hold ClientMutex. It exists so that a caller can
+// read the clients Connect verified in the same hold, without taking ClientMutex a second time;
+// see ConnectCnsClient.
+func (vc *VirtualCenter) connectLocked(ctx context.Context) error {
+	log := logger.GetLogger(ctx)
 
 	if remaining := time.Until(vc.loginCooldownUntil); remaining > 0 {
 		log.With("remaining", remaining.Truncate(time.Second), "err", vc.loginCooldownErr).

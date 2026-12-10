@@ -19,6 +19,7 @@ package vsphere
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/vmware/govmomi/cns"
@@ -214,8 +215,13 @@ func (m *defaultVirtualCenterManager) IsCnsSnapshotSupported(ctx context.Context
 		log.Errorf("Failed to get vCenter. Err: %v", err)
 		return false, err
 	}
-	vcVersion := vcenter.Client.ServiceContent.About.Version
-	isvSphere70U3orAbove, err := IsvSphereVersion70U3orAbove(ctx, vcenter.Client.ServiceContent.About)
+	// Read through VimClient, under ClientMutex: Disconnect can clear vcenter.Client at any time.
+	vimClient := vcenter.VimClient()
+	if vimClient == nil {
+		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
+	}
+	vcVersion := vimClient.ServiceContent.About.Version
+	isvSphere70U3orAbove, err := IsvSphereVersion70U3orAbove(ctx, vimClient.ServiceContent.About)
 	if err != nil {
 		return false, logger.LogNewErrorf(log, "Error while checking the vSphere Version %q , Err= %+v",
 			vcVersion, err)
@@ -238,8 +244,13 @@ func (m *defaultVirtualCenterManager) IsCnsTransactionSupported(ctx context.Cont
 		log.Errorf("Failed to get vCenter. Err: %v", err)
 		return false, err
 	}
-	vcVersion := vcenter.Client.ServiceContent.About.Version
-	isvSphereVersion91orAbove, err := IsvSphereVersion91orAbove(ctx, vcenter.Client.ServiceContent.About)
+	// Read through VimClient, under ClientMutex: Disconnect can clear vcenter.Client at any time.
+	vimClient := vcenter.VimClient()
+	if vimClient == nil {
+		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
+	}
+	vcVersion := vimClient.ServiceContent.About.Version
+	isvSphereVersion91orAbove, err := IsvSphereVersion91orAbove(ctx, vimClient.ServiceContent.About)
 	if err != nil {
 		return false, logger.LogNewErrorf(log, "Error while checking the vSphere Version %q , Err= %+v",
 			vcVersion, err)

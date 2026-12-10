@@ -119,7 +119,7 @@ func runCreate(t *testing.T, ctx context.Context, m *defaultManager, view *taskU
 	t.Helper()
 	done := make(chan createOutcome, 1)
 	go func() {
-		info, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+		info, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc().CnsClient, spec, nil)
 		done <- createOutcome{info, err}
 	}()
 	select {
@@ -307,7 +307,7 @@ func TestPendingTaskOnAnotherVCenterIsNotMonitored(t *testing.T) {
 	m.vc().Config.Host = commontypes.NewFQDN("vc-b.example.com")
 	m.multivCenterTopologyDeployment = true
 
-	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc().CnsClient, spec, nil)
 	require.ErrorIs(t, err, ErrTaskMonitoring)
 	require.Contains(t, err.Error(), "vc-a.example.com")
 	require.Empty(t, view.registered, "the task must not be registered against the wrong vCenter")
