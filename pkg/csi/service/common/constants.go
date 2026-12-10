@@ -487,12 +487,15 @@ const (
 	// CreateVolume (retries), full sync (CnsVolumeInfo.IsLinkedClone), pvCSI (the linked clone attribute of the PV) and
 	// the webhooks that refuse to expand a linked clone PVC, or to create a linked clone from a snapshot of one, do.
 	//
-	// The guest cluster webhooks read the guest PVC, so pvCSI copies the annotation from the bound supervisor PVC to it.
-	// Until a guest cluster has a pvCSI that does, its guest PVC does not have the annotation, and the guest webhooks
-	// treat the full clone as a linked clone.
+	// The guest cluster webhooks read the guest PVC, so pvCSI copies the annotation from the bound supervisor PVC to it,
+	// when it provisions the PVC (CreateVolume). A guest PVC that fell back before its guest cluster has a pvCSI that
+	// does is not updated afterwards: it does not have the annotation, and the guest webhooks treat the full clone as a
+	// linked clone, for as long as the PVC exists.
 	//
 	// The webhooks of the supervisor and the guest cluster reserve the annotation for CSI: they deny everyone else
-	// to set, change or remove it, as the decisions above trust it.
+	// to set, change or remove it, as the decisions above trust it. This includes creating a PVC that has it, such as a
+	// restore of an exported PVC: the annotation must be dropped from it. The webhooks cannot tell an annotation that
+	// someone set before they reserved it, so such a PVC is trusted as well.
 	AnnKeyLinkedCloneFallback = "csi.vsphere.volume/linked-clone-fallback"
 
 	// AnnKeyGuestCluster is the guest cluster annotation containing JSON with cluster info, PVC name and namespace

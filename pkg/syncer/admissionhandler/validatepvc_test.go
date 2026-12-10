@@ -1999,6 +1999,11 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 			expectedAllowed:      false,
 			expectedMessageMatch: "cannot create a LinkedClone",
 		},
+		{
+			name:              "the source PVC has the linked clone annotation set to false",
+			sourceAnnotations: map[string]string{common.AnnKeyLinkedClone: "false"},
+			expectedAllowed:   true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

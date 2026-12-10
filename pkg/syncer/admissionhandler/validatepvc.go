@@ -902,7 +902,7 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 
 		// should not be a second level LinkedClone. A PVC that fell back to a full clone keeps its linked clone
 		// annotation, but its volume is not a linked clone: a linked clone can be created from its snapshot.
-		if metav1.HasAnnotation(sourcePVC.ObjectMeta, common.AnnKeyLinkedClone) &&
+		if sourcePVC.Annotations[common.AnnKeyLinkedClone] == "true" &&
 			!common.IsLinkedCloneFallback(sourcePVC) {
 			errMsg := fmt.Sprintf("cannot create a LinkedClone "+
 				"from a VolumeSnapshot %s/%s that is created from another LinkedClone %s/%s",

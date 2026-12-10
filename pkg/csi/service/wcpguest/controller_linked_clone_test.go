@@ -19,6 +19,7 @@ package wcpguest
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -27,8 +28,10 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	testclient "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -72,9 +75,15 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 		wantAttribute bool
 		// wantGuestRecord is whether the guest PVC has the record at the end.
 		wantGuestRecord bool
-		// patchErr fails the patch of the guest PVC.
-		patchErr error
-		wantErr  bool
+		// updateErr fails the update of the guest PVC.
+		updateErr error
+		// conflicts is the number of updates of the guest PVC that fail with a conflict, before one goes through.
+		conflicts int
+		// noGuestPVC is when the guest PVC is deleted. guestPVCUID is the UID of the guest PVC when it is not the one of
+		// the volume: it was deleted, and another PVC took its name.
+		noGuestPVC  bool
+		guestPVCUID string
+		wantCode    codes.Code
 	}{
 		{
 			name:            "the supervisor created a linked clone",
@@ -97,8 +106,34 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 				common.AnnKeyLinkedClone:         "true",
 				common.AnnKeyLinkedCloneFallback: "true",
 			},
-			patchErr:        errors.New("webhook denied the request"),
-			wantErr:         true,
+			updateErr:       errors.New("webhook denied the request"),
+			wantCode:        codes.Unavailable,
+			wantGuestRecord: false,
+		},
+		{
+			name: "the guest PVC changed while it was recorded",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			conflicts:       2,
+			wantGuestRecord: true,
+		},
+		{
+			name: "the guest PVC is deleted",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			noGuestPVC: true,
+		},
+		{
+			name: "another guest PVC took the name of the PVC",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			guestPVCUID:     "another-uid",
 			wantGuestRecord: false,
 		},
 	}
@@ -133,14 +168,33 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 					bound.Modify(pvc)
 					return true, bound, nil
 				})
-			guestClient := testclient.NewClientset(&v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: testGuestPVCName, Namespace: testGuestPVCNamespace,
-					Annotations: map[string]string{common.AnnKeyLinkedClone: "true"}},
-			})
-			if tt.patchErr != nil {
-				guestClient.PrependReactor("patch", "persistentvolumeclaims",
-					func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, tt.patchErr })
+			guestPVCUID := types.UID(strings.TrimPrefix(testVolumeName, "pvc-"))
+			if tt.guestPVCUID != "" {
+				guestPVCUID = types.UID(tt.guestPVCUID)
 			}
+			guestClient := testclient.NewClientset()
+			if !tt.noGuestPVC {
+				guestClient = testclient.NewClientset(&v1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: testGuestPVCName, Namespace: testGuestPVCNamespace,
+						UID: guestPVCUID, Annotations: map[string]string{common.AnnKeyLinkedClone: "true"}},
+				})
+			}
+			conflicts := tt.conflicts
+			guestClient.PrependReactor("update", "persistentvolumeclaims",
+				func(ktesting.Action) (bool, runtime.Object, error) {
+					if conflicts > 0 {
+						conflicts--
+						return true, nil, apierrors.NewConflict(v1.Resource("persistentvolumeclaims"), testGuestPVCName,
+							errors.New("the object has been modified"))
+					}
+					return tt.updateErr != nil, nil, tt.updateErr
+				})
+			// The ClusterRole of the pvCSI manifests before 1.34 does not allow to patch PVCs.
+			guestClient.PrependReactor("patch", "persistentvolumeclaims",
+				func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(v1.Resource("persistentvolumeclaims"), testGuestPVCName,
+						errors.New("patch is not allowed"))
+				})
 			c := &controller{supervisorClient: supervisorClient, guestClient: guestClient,
 				supervisorNamespace: testNamespace}
 
@@ -157,17 +211,19 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 				}},
 			})
 
-			guestPVC, getErr := guestClient.CoreV1().PersistentVolumeClaims(testGuestPVCNamespace).Get(tCtx,
-				testGuestPVCName, metav1.GetOptions{})
-			require.NoError(t, getErr)
-			assert.Equal(t, tt.wantGuestRecord, common.IsLinkedCloneFallback(guestPVC),
-				"guest PVC annotations: %v", guestPVC.Annotations)
-			// The linked clone annotation is left as it is.
-			assert.Equal(t, "true", guestPVC.Annotations[common.AnnKeyLinkedClone])
+			if !tt.noGuestPVC {
+				guestPVC, getErr := guestClient.CoreV1().PersistentVolumeClaims(testGuestPVCNamespace).Get(tCtx,
+					testGuestPVCName, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				assert.Equal(t, tt.wantGuestRecord, common.IsLinkedCloneFallback(guestPVC),
+					"guest PVC annotations: %v", guestPVC.Annotations)
+				// The linked clone annotation is left as it is.
+				assert.Equal(t, "true", guestPVC.Annotations[common.AnnKeyLinkedClone])
+			}
 
-			if tt.wantErr {
+			if tt.wantCode != codes.OK {
 				require.Error(t, err)
-				assert.Equal(t, codes.Internal, status.Code(err))
+				assert.Equal(t, tt.wantCode, status.Code(err))
 				return
 			}
 			require.NoError(t, err)

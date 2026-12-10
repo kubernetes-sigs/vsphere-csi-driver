@@ -822,15 +822,25 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// the full clone was created from, for as long as the PV exists.
 		//
 		// Copy the record to the guest PVC, which also keeps its linked clone annotation: the guest webhooks that refuse
-		// to expand a linked clone PVC, or to create a linked clone from a snapshot of one, read the guest PVC. If it
-		// cannot be copied, fail the request: the supervisor PVC is bound, so the retry gets here without delay.
+		// to expand a linked clone PVC, or to create a linked clone from a snapshot of one, read the guest PVC.
+		//
+		// If it cannot be copied, fail the request, but not with a final code: the supervisor PVC is bound, and
+		// external-provisioner does not retry, nor delete the volume, after a final one, which would leave the supervisor
+		// volume behind. If there is no PVC to copy it to, the PVC was deleted: carry on, the provisioner deletes the
+		// volume when it cannot create the PV.
 		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) {
 			log.Infof("CreateVolume: the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
 				"not adding the linked clone attribute to the volume", pvcNamespace, pvcName)
-			if err := recordLinkedCloneFallbackOnGuestPVC(ctx, c.guestClient, pvcName, pvcNamespace); err != nil {
+			recorded, err := recordLinkedCloneFallbackOnGuestPVC(ctx, c.guestClient, pvcName, pvcNamespace,
+				strings.TrimPrefix(req.Name, "pvc-"))
+			if err != nil {
 				msg := fmt.Sprintf("the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
 					"but this could not be recorded on the PVC. Error: %+v", pvcNamespace, pvcName, err)
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Internal, msg)
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCode(log, codes.Unavailable, msg)
+			}
+			if !recorded {
+				log.Warnf("CreateVolume: the linked clone fallback is not recorded on PVC %s/%s: it was deleted, or "+
+					"replaced by another PVC", pvcNamespace, pvcName)
 			}
 			isLinkedCloneRequest = false
 		}
