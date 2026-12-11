@@ -49,9 +49,9 @@ func queryResultWithMetadata() *cnstypes.CnsQueryResult {
 	}}}
 }
 
-func managerWithVersion(version string) *defaultManager {
-	return &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{},
-		Client: &govmomi.Client{Client: &vim25.Client{Client: &soap.Client{Version: version}}}}}
+func vcWithVersion(version string) *cnsvsphere.VirtualCenter {
+	return &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{},
+		Client: &govmomi.Client{Client: &vim25.Client{Client: &soap.Client{Version: version}}}}
 }
 
 func clusterIDOf(res *cnstypes.CnsQueryResult) string {
@@ -110,7 +110,7 @@ func TestPreFixVersionReadPanicsAfterDisconnect(t *testing.T) {
 	var got *cnstypes.CnsQueryResult
 	var err error
 	require.NotPanics(t, func() {
-		got, err = updateQueryResult(ctx, &defaultManager{virtualCenter: vc}, res)
+		got, err = updateQueryResult(ctx, vc, res)
 	})
 	require.Error(t, err, "the version is unknown, so the result cannot be trusted")
 	assert.Nil(t, got, "no result is returned that looks valid but has empty cluster IDs")
@@ -119,12 +119,12 @@ func TestPreFixVersionReadPanicsAfterDisconnect(t *testing.T) {
 // UBMCNS-2877: the vCenter client can be gone by the time a long query returns (Disconnect on
 // SIGTERM or a configuration reload). updateQueryResult used to read Client.Version and crash.
 func TestUpdateQueryResultWithoutAClientReturnsAnError(t *testing.T) {
-	m := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{},
-		Config: &cnsvsphere.VirtualCenterConfig{Host: commontypes.NewFQDN("vc-1")}}}
+	vc := &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{},
+		Config: &cnsvsphere.VirtualCenterConfig{Host: commontypes.NewFQDN("vc-1")}}
 
 	var got *cnstypes.CnsQueryResult
 	var err error
-	require.NotPanics(t, func() { got, err = updateQueryResult(context.Background(), m, queryResultWithMetadata()) })
+	require.NotPanics(t, func() { got, err = updateQueryResult(context.Background(), vc, queryResultWithMetadata()) })
 	assert.ErrorContains(t, err, "no active client")
 	assert.Nil(t, got)
 }
@@ -132,12 +132,12 @@ func TestUpdateQueryResultWithoutAClientReturnsAnError(t *testing.T) {
 // Unchanged behavior: on vSphere 6.7u3 the cluster ID is copied into each entity's metadata, and
 // on any other version the result is left alone.
 func TestUpdateQueryResultStillPopulatesClusterIDOn67u3(t *testing.T) {
-	got, err := updateQueryResult(context.Background(), managerWithVersion(cns.ReleaseVSAN67u3),
+	got, err := updateQueryResult(context.Background(), vcWithVersion(cns.ReleaseVSAN67u3),
 		queryResultWithMetadata())
 	require.NoError(t, err)
 	assert.Equal(t, "cluster-1", clusterIDOf(got))
 
-	got, err = updateQueryResult(context.Background(), managerWithVersion("9.0.0.0"), queryResultWithMetadata())
+	got, err = updateQueryResult(context.Background(), vcWithVersion("9.0.0.0"), queryResultWithMetadata())
 	require.NoError(t, err)
 	assert.Equal(t, "", clusterIDOf(got))
 }
