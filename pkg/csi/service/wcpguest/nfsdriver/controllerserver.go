@@ -23,6 +23,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -303,6 +304,12 @@ func (cs *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 		if strings.EqualFold(nfsVol.onDelete, archive) {
 			if err = archiveVolumeDir(cs.Driver, nfsVol, internalVolumePath); err != nil {
 				return nil, err
+			}
+			// A volume directory under a subDir (<subDir>/<pv name>) leaves its parent behind once
+			// it is moved to the archived- tree. Remove the parents that are now empty, as the
+			// delete branch does. The volume is already archived, so a failure here is only logged.
+			if err := removeEmptyDirs(mountPath, filepath.Dir(internalVolumePath)); err != nil {
+				klog.Warningf("DeleteVolume: failed to remove empty parents of %s: %v", internalVolumePath, err)
 			}
 		} else {
 			klog.V(2).Infof("removing subdirectory at %v", internalVolumePath)
@@ -1084,6 +1091,23 @@ func newNFSVolume(name string, size int64, params map[string]string, defaultOnDe
 	if vol.uuid != "" {
 		if err := validateSubDir(vol.uuid); err != nil {
 			return nil, fmt.Errorf("invalid volume name %q: %v", vol.uuid, err)
+		}
+	}
+	if subDir != "" {
+		// An absolute subDir would otherwise bind and silently lose its leading "/" in the volume
+		// ID and the mount source.
+		if strings.HasPrefix(vol.subDir, "/") {
+			return nil, fmt.Errorf("invalid subDir %q: must be a relative path below the share", vol.subDir)
+		}
+		// subDir is a parent directory and each volume gets its own directory under it, named after
+		// the PV. Without that, PVCs whose subDir is the same path would share one directory, and
+		// DeleteVolume of any one of them would remove the others' data. That holds for a literal
+		// subDir and also for templates: ${pvc.metadata.namespace} alone is shared by a namespace,
+		// ${pvc.metadata.name} alone by same-named PVCs in different namespaces, and both together
+		// by two guest clusters on one export. Only the PV name is unique, so the directory already
+		// is per volume only when the template expanded ${pv.metadata.name}.
+		if !strings.Contains(subDir, pvNameMetadata) || subDirReplaceMap[pvNameMetadata] == "" {
+			vol.subDir = path.Join(vol.subDir, name)
 		}
 	}
 	if err := validateIDComponent(paramSubDir, vol.subDir); err != nil {
