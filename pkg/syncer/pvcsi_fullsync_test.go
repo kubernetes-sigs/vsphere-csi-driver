@@ -626,6 +626,24 @@ func TestCompareCnsVolumeMetadatas(t *testing.T) {
 			spec2:    spec1,
 			expected: true,
 		},
+		{
+			name:     "Empty Labels and nil Labels should return true",
+			spec1:    &cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{Labels: map[string]string{}},
+			spec2:    &cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{},
+			expected: true,
+		},
+		{
+			name:     "Labels present on one side only should return false",
+			spec1:    spec1,
+			spec2:    &cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{ClusterDistribution: "tkgs"},
+			expected: false,
+		},
+		{
+			name:     "Different ClusterDistribution should return false",
+			spec1:    spec1,
+			spec2:    &cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{Labels: spec1.Labels, ClusterDistribution: "other"},
+			expected: false,
+		},
 	}
 
 	for _, tt := range tests {
