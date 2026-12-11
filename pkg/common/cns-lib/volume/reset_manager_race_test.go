@@ -18,6 +18,7 @@ package volume
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -119,6 +120,32 @@ func TestResetManagerUpdatesOnlyItsOwnManager(t *testing.T) {
 
 	assert.Same(t, reloadedA, mA.vc(), "A's manager must use A's reloaded VirtualCenter")
 	assert.Same(t, vcB, mB.vc(), "B's manager must keep B's VirtualCenter")
+}
+
+// TestOperationHelpersUseTheCallersVirtualCenter covers a reload that lands after an operation has
+// loaded its VirtualCenter but before the operation's helper runs. The public method validated and
+// connected the VirtualCenter it loaded. The manager now points at a reloaded one that has no client
+// yet. The helper must keep using the caller's VirtualCenter instead of loading the manager's again.
+func TestOperationHelpersUseTheCallersVirtualCenter(t *testing.T) {
+	const (
+		volumeID     = "test-volume-id"
+		instanceName = "delete-" + volumeID
+	)
+	ctx := logger.NewContextWithLogger(context.Background())
+	store := newFakeOperationStore()
+	// A pending delete makes the helper bind the task to its VirtualCenter's client.
+	seedPendingDelete(store, instanceName, "task-1")
+	waitErr := fmt.Errorf("%w: task failed", ErrTaskFailed)
+	m := newDeleteVolumeTestManager(store, waitErr)
+	loaded := m.vc()
+	// The reload swapped in a VirtualCenter with no client.
+	m.virtualCenter.Store(&cnsvsphere.VirtualCenter{Config: &cnsvsphere.VirtualCenterConfig{},
+		ClientMutex: &sync.Mutex{}})
+
+	require.NotPanics(t, func() {
+		_, err := m.deleteVolumeWithImprovedIdempotency(ctx, loaded, volumeID, true, false)
+		assert.ErrorIs(t, err, ErrTaskFailed, "the helper must reach the task on the caller's VirtualCenter")
+	})
 }
 
 // BenchmarkManagerVCLoad measures what #4508's fix adds to each CNS operation: one load of the
