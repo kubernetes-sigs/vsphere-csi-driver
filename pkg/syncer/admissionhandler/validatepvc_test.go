@@ -1852,11 +1852,13 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	origBlockVolumeSnapshotEnabled := featureGateBlockVolumeSnapshotEnabled
 	origK8sClient := newK8sClient
 	origSnapshotterClient := newSnapshotterClient
+	origHonorLinkedCloneFallback := honorLinkedCloneFallback
 	defer func() {
 		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
 		featureGateBlockVolumeSnapshotEnabled = origBlockVolumeSnapshotEnabled
 		newK8sClient = origK8sClient
 		newSnapshotterClient = origSnapshotterClient
+		honorLinkedCloneFallback = origHonorLinkedCloneFallback
 	}()
 	featureIsLinkedCloneSupportEnabled = true
 	featureGateBlockVolumeSnapshotEnabled = true
@@ -1895,8 +1897,10 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	}
 
 	tests := []struct {
-		name            string
-		annotations     map[string]string
+		name        string
+		annotations map[string]string
+		// notHonored is when the webhook does not trust the fallback record: the FSS is off in the guest cluster.
+		notHonored      bool
 		expectedAllowed bool
 	}{
 		{
@@ -1918,6 +1922,15 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
+			name: "a linked clone PVC that fell back to a full clone cannot be expanded if the record is not trusted",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			notHonored:      true,
+			expectedAllowed: false,
+		},
+		{
 			name: "a linked clone PVC whose fallback annotation is not true cannot be expanded",
 			annotations: map[string]string{
 				common.AnnKeyLinkedClone:         "true",
@@ -1928,6 +1941,7 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			honorLinkedCloneFallback = !test.notHonored
 			resp := validatePVC(context.Background(), expandRequest(t, test.annotations))
 			assert.Equal(t, test.expectedAllowed, resp.Allowed)
 			if !test.expectedAllowed {
@@ -1944,10 +1958,12 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	origLinkedCloneEnabled := featureIsLinkedCloneSupportEnabled
 	origK8sClient := newK8sClient
 	origSnapshotterClient := newSnapshotterClient
+	origHonorLinkedCloneFallback := honorLinkedCloneFallback
 	t.Cleanup(func() {
 		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
 		newK8sClient = origK8sClient
 		newSnapshotterClient = origSnapshotterClient
+		honorLinkedCloneFallback = origHonorLinkedCloneFallback
 	})
 	featureIsLinkedCloneSupportEnabled = true
 
@@ -1967,8 +1983,10 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                 string
-		sourceAnnotations    map[string]string
+		name              string
+		sourceAnnotations map[string]string
+		// notHonored is when the webhook does not trust the fallback record: the FSS is off in the guest cluster.
+		notHonored           bool
 		expectedAllowed      bool
 		expectedMessageMatch string
 	}{
@@ -1991,6 +2009,16 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
+			name: "the source PVC is a linked clone that fell back to a full clone, but the record is not trusted",
+			sourceAnnotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			notHonored:           true,
+			expectedAllowed:      false,
+			expectedMessageMatch: "cannot create a LinkedClone",
+		},
+		{
 			name: "the source PVC is a linked clone whose fallback annotation is not true",
 			sourceAnnotations: map[string]string{
 				common.AnnKeyLinkedClone:         "true",
@@ -2009,6 +2037,7 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			honorLinkedCloneFallback = !tt.notHonored
 			kubeClient := fake.NewClientset(
 				&storagev1.StorageClass{
 					ObjectMeta: metav1.ObjectMeta{Name: storageClassName},

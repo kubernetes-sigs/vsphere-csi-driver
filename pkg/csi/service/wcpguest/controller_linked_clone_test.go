@@ -41,12 +41,17 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 )
 
-// linkedCloneCO makes every guest PVC a linked clone request, with the linked clone feature on.
+// linkedCloneCO makes every guest PVC a linked clone request, with the linked clone feature on, and the FSS
+// common.LinkedCloneFullCloneFallback on, unless fallbackOff.
 type linkedCloneCO struct {
 	commonco.COCommonInterface
+	fallbackOff bool
 }
 
 func (c linkedCloneCO) IsFSSEnabled(ctx context.Context, featureName string) bool {
+	if featureName == common.LinkedCloneFullCloneFallback {
+		return !c.fallbackOff
+	}
 	return featureName == common.LinkedCloneSupportFSS || c.COCommonInterface.IsFSSEnabled(ctx, featureName)
 }
 
@@ -83,6 +88,8 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 		// the volume: it was deleted, and another PVC took its name.
 		noGuestPVC  bool
 		guestPVCUID string
+		// fallbackOff turns the FSS off.
+		fallbackOff bool
 		wantCode    codes.Code
 	}{
 		{
@@ -99,6 +106,17 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 			},
 			wantAttribute:   false,
 			wantGuestRecord: true,
+		},
+		{
+			// pvCSI handles the full clone as a linked clone, as a pvCSI without the FSS does.
+			name: "the supervisor created a full clone instead, with the FSS off",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			fallbackOff:     true,
+			wantAttribute:   true,
+			wantGuestRecord: false,
 		},
 		{
 			name: "the record cannot be copied to the guest PVC",
@@ -143,7 +161,7 @@ func TestCreateVolumeLinkedCloneFallback(t *testing.T) {
 			fakeCO, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
 			require.NoError(t, err)
 			original := commonco.ContainerOrchestratorUtility
-			commonco.ContainerOrchestratorUtility = linkedCloneCO{COCommonInterface: fakeCO}
+			commonco.ContainerOrchestratorUtility = linkedCloneCO{COCommonInterface: fakeCO, fallbackOff: tt.fallbackOff}
 			t.Cleanup(func() { commonco.ContainerOrchestratorUtility = original })
 
 			supervisorClient := testclient.NewClientset()

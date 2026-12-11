@@ -765,6 +765,7 @@ data:
   "workload-domain-isolation": "true"
   "sv-pvc-snapshot-protection-finalizer": "true"
   "linked-clone-support": "true"
+  "linked-clone-full-clone-fallback": "true" # effective only when the supervisor (cns-csi) FSS of the same name is also enabled; when off, pvCSI handles a full clone that the supervisor created for a linked clone request as a linked clone
   "vsan-file-volume-service-support": "false"
   "CSI_Backup_API": "false"
   "improved-volume-visibility": "true"

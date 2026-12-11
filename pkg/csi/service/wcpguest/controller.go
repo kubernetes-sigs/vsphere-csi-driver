@@ -828,7 +828,11 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 		// external-provisioner does not retry, nor delete the volume, after a final one, which would leave the supervisor
 		// volume behind. If there is no PVC to copy it to, the PVC was deleted: carry on, the provisioner deletes the
 		// volume when it cannot create the PV.
-		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) {
+		//
+		// All of this is behind the FSS common.LinkedCloneFullCloneFallback (pvCSI and supervisor). When it is off, pvCSI
+		// handles the full clone as a linked clone, as a pvCSI without the FSS does.
+		if isLinkedCloneRequest && common.IsLinkedCloneFallback(boundPVC) &&
+			commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback) {
 			log.Infof("CreateVolume: the supervisor created a full clone for the linked clone request of PVC %s/%s, "+
 				"not adding the linked clone attribute to the volume", pvcNamespace, pvcName)
 			recorded, err := recordLinkedCloneFallbackOnGuestPVC(ctx, c.guestClient, pvcName, pvcNamespace,

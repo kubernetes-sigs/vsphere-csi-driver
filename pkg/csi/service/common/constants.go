@@ -488,9 +488,9 @@ const (
 	// the webhooks that refuse to expand a linked clone PVC, or to create a linked clone from a snapshot of one, do.
 	//
 	// The guest cluster webhooks read the guest PVC, so pvCSI copies the annotation from the bound supervisor PVC to it,
-	// when it provisions the PVC (CreateVolume). A guest PVC that fell back before its guest cluster has a pvCSI that
-	// does is not updated afterwards: it does not have the annotation, and the guest webhooks treat the full clone as a
-	// linked clone, for as long as the PVC exists.
+	// when it provisions the PVC (CreateVolume), if the FSS LinkedCloneFullCloneFallback is on. A guest PVC that
+	// fell back before its guest cluster has a pvCSI that does is not updated afterwards: it does not have the
+	// annotation, and the guest webhooks treat the full clone as a linked clone, for as long as the PVC exists.
 	//
 	// The webhooks of the supervisor and the guest cluster reserve the annotation for CSI: they deny everyone else
 	// to set, change or remove it, as the decisions above trust it. This includes creating a PVC that has it, such as a
@@ -705,7 +705,15 @@ const (
 	// CNS rejects a linked clone as not supported. It is off by default: the supervisor manifests set it to false, and
 	// a ConfigMap without the key has it off, like any other missing FSS. When it is off, the request fails as it did
 	// before the fallback existed. Switching it off again only stops new fallbacks: a PVC that already fell back keeps
-	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and pvCSI still honor.
+	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and the supervisor webhook still
+	// honor.
+	//
+	// The same FSS also lets pvCSI honor the record: copy it to the guest PVC and leave the linked clone attribute out
+	// of the PV (CreateVolume), and have the guest webhooks trust it. In a guest cluster it is on only when both the
+	// pvCSI FSS and the supervisor FSS are on. The pvCSI manifests set the pvCSI FSS to true, so the supervisor FSS
+	// controls both; the pvCSI FSS can still turn it off in one guest cluster. When it is off, pvCSI handles a full
+	// clone created for a linked clone request as a linked clone, as a pvCSI without it does. Unlike the supervisor,
+	// pvCSI then stops honoring records that already exist.
 	LinkedCloneFullCloneFallback = "linked-clone-full-clone-fallback"
 	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
 	VsanFileVolumeService = "supports_vsan_fileservice"
