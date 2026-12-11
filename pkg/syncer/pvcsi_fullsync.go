@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -675,8 +675,11 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 // and returns false if their labels are not deeply equal.
 func compareCnsVolumeMetadatas(guestObject *cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec,
 	supervisorObject *cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec) bool {
-	return reflect.DeepEqual(guestObject.Labels, supervisorObject.Labels) &&
-		reflect.DeepEqual(guestObject.ClusterDistribution, supervisorObject.ClusterDistribution)
+	// maps.Equal treats a nil map and an empty map as equal. reflect.DeepEqual does not, and a
+	// nil/empty mismatch would be reported as stale on every full sync even though the patch
+	// is a no-op (Labels is omitempty, so both serialize to the same JSON).
+	return maps.Equal(guestObject.Labels, supervisorObject.Labels) &&
+		guestObject.ClusterDistribution == supervisorObject.ClusterDistribution
 }
 
 // isReadyVolumeSnapshotContent checks if a VolumeSnapshotContent is ready to be processed.
