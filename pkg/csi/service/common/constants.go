@@ -838,6 +838,11 @@ const (
 	// Snap Service local protection is supported by the Supervisor.
 	SupportsSnapServiceLocalProtection = "supports_snap_service_local_protection"
 
+	// SupportsAttachedDiskSnapshotProtection is the WCP capability that indicates whether
+	// the Supervisor supports attached-disk snapshot protection. Each CSI process reads it
+	// once at startup and restarts through late enablement when it turns on.
+	SupportsAttachedDiskSnapshotProtection = "supports_attached_disk_snapshot_protection"
+
 	// VKSRegisterVolume is the guest-cluster FSS that gates the VKSRegisterVolume
 	// operator. Requires the flag to be true in both the guest PVCSI ConfigMap and the
 	// Supervisor csi-feature-states ConfigMap (two-ConfigMap gating, not associated with
@@ -868,6 +873,7 @@ var WCPFeatureStates = map[string]struct{}{
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
 }
 
@@ -892,6 +898,7 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
 }
 

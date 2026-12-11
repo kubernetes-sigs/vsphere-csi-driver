@@ -120,6 +120,10 @@ var (
 	// enabled on the supervisor. When false, CreateVolume requests carrying the hostLocalPolicy
 	// parameter are rejected with Unimplemented.
 	isHostLocalStorageSupportEnabled bool
+	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
+	// capability value read once at controller startup. The controller restarts through late
+	// enablement when the capability turns on, so no RPC sees the value change mid-operation.
+	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
 var getCandidateDatastores = cnsvsphere.GetCandidateDatastoresInCluster
@@ -285,6 +289,12 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 	if !isHostLocalStorageSupportEnabled {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.HostLocalStorageSupport, "", "")
+	}
+	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.SupportsAttachedDiskSnapshotProtection)
+	if !isAttachedDiskSnapshotProtectionEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
+			common.SupportsAttachedDiskSnapshotProtection, "", "")
 	}
 	// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory used by
 	// ListVolumes. Restart the controller when it flips to enabled. The watcher is keyed on the
