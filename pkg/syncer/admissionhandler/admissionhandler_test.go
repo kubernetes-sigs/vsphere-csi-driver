@@ -81,6 +81,20 @@ func TestInitWorkloadFSSFlag(t *testing.T) {
 			expectFlag:           false,
 			expectLateEnablement: true,
 		},
+		{
+			name:                 "attached-disk snapshot protection enabled",
+			capability:           common.SupportsAttachedDiskSnapshotProtection,
+			fssEnabled:           true,
+			expectFlag:           true,
+			expectLateEnablement: false,
+		},
+		{
+			name:                 "attached-disk snapshot protection disabled starts late-enablement watcher",
+			capability:           common.SupportsAttachedDiskSnapshotProtection,
+			fssEnabled:           false,
+			expectFlag:           false,
+			expectLateEnablement: true,
+		},
 	}
 
 	for _, test := range tests {
