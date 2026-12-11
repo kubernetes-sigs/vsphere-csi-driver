@@ -500,7 +500,12 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 	containerCluster := cnsvsphere.GetContainerCluster(clusterIDforVolumeMetadata,
 		vcHostObj.User, metadataSyncer.clusterFlavor,
 		metadataSyncer.configInfo.GetCfg().Global.ClusterDistribution)
-	createSpecArray, updateSpecArray := fullSyncGetVolumeSpecs(ctx, vcenter.Client.Version, k8sPVs,
+	vCenterVersion, err := fullSyncVCenterVersion(vcenter, vc)
+	if err != nil {
+		log.Errorf("FullSync for VC %s: skipping this cycle: %v", vc, err)
+		return err
+	}
+	createSpecArray, updateSpecArray := fullSyncGetVolumeSpecs(ctx, vCenterVersion, k8sPVs,
 		volumeToCnsEntityMetadataMap, volumeToK8sEntityMetadataMap, volumeClusterDistributionMap,
 		containerCluster, migrationFeatureStateForFullSync, vc)
 
@@ -893,11 +898,12 @@ func cleanUpVolumeInfoCrDeletionMap(ctx context.Context, metadataSyncer *metadat
 		return
 	}
 
+	// Keyed by the canonical volume ID, as is volumeInfoCrDeletionMap.
 	currentK8sPVMap := make(map[string]bool)
 	// Create map for easy lookup.
 	for _, pv := range currentK8sPV {
 		if pv.Spec.CSI != nil {
-			currentK8sPVMap[pv.Spec.CSI.VolumeHandle] = true
+			currentK8sPVMap[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = true
 		} else {
 			log.Errorf("FullSync for VC %s: failed to find volumeHandle for volume %s", vc, pv.Name)
 		}
@@ -905,7 +911,7 @@ func cleanUpVolumeInfoCrDeletionMap(ctx context.Context, metadataSyncer *metadat
 
 	volumeInfoCrForVc := volumeInfoCrDeletionMap[vc]
 	for volID := range volumeInfoCrForVc {
-		if _, pvExists := currentK8sPVMap[volID]; pvExists {
+		if _, pvExists := currentK8sPVMap[common.CanonicalVolumeID(volID)]; pvExists {
 			delete(volumeInfoCrDeletionMap[vc], volID)
 		}
 	}
@@ -927,11 +933,13 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 		return
 	}
 
+	// Keyed by the canonical volume ID: a CnsVolumeInfo written by an older version may spell
+	// spec.volumeID differently from the PV handle. New CnsVolumeInfos get the canonical ID.
 	currentK8sPVMap := make(map[string]bool)
 	// Create map for easy lookup.
 	for _, pv := range currentK8sPV {
 		if pv.Spec.CSI != nil {
-			currentK8sPVMap[pv.Spec.CSI.VolumeHandle] = true
+			currentK8sPVMap[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = true
 		} else {
 			log.Errorf("FullSync for VC %s: failed to find volumeHandle for volume %s", vc, pv.Name)
 		}
@@ -1071,19 +1079,20 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 			continue
 		}
 		if vc.Equal(cnsvolumeinfo.Spec.VCenterServer) {
-			if _, exists := currentK8sPVMap[cnsvolumeinfo.Spec.VolumeID]; !exists {
+			volumeID := common.CanonicalVolumeID(cnsvolumeinfo.Spec.VolumeID)
+			if _, exists := currentK8sPVMap[volumeID]; !exists {
 				// If a PV is not present in the cluster for two full sync cycles, delete its VolumeInfo CR.
-				if _, existsInCrDeletionMap := volumeInfoCrDeletionMap[vc][cnsvolumeinfo.Spec.VolumeID]; existsInCrDeletionMap {
+				if _, existsInCrDeletionMap := volumeInfoCrDeletionMap[vc][volumeID]; existsInCrDeletionMap {
 					err := volumeInfoService.DeleteVolumeInfo(ctx, cnsvolumeinfo.Spec.VolumeID)
 					if err != nil {
 						log.Errorf("FullSync for VC %s: failed to delete VolumeInfo CR for volume %s."+
 							"Error: %+v", vc, cnsvolumeinfo.Spec.VolumeID, err)
 						continue
 					}
-					delete(volumeInfoCrDeletionMap[vc], cnsvolumeinfo.Spec.VolumeID)
+					delete(volumeInfoCrDeletionMap[vc], volumeID)
 				} else {
 					// Add volume to deletion map.
-					volumeInfoCrDeletionMap[vc][cnsvolumeinfo.Spec.VolumeID] = true
+					volumeInfoCrDeletionMap[vc][volumeID] = true
 				}
 			}
 		}
@@ -1091,7 +1100,8 @@ func volumeInfoCRFullSync(ctx context.Context, metadataSyncer *metadataSyncInfor
 	log.Debugf("FullSync for VC %s: volumeInfoCrDeletionMap: %v", vc, volumeInfoCrDeletionMap)
 }
 
-// listVolumeInfosByVolumeID returns the CnsVolumeInfo CRs in the informer cache, keyed by volume ID.
+// listVolumeInfosByVolumeID returns the CnsVolumeInfo CRs in the informer cache, keyed by the
+// canonical volume ID, so that they match the IDs CNS returns whatever the spelling of spec.volumeID.
 func listVolumeInfosByVolumeID(ctx context.Context) map[string]*cnsvolumeinfov1alpha1.CNSVolumeInfo {
 	log := logger.GetLogger(ctx)
 	volumeInfos := make(map[string]*cnsvolumeinfov1alpha1.CNSVolumeInfo)
@@ -1106,7 +1116,7 @@ func listVolumeInfosByVolumeID(ctx context.Context) map[string]*cnsvolumeinfov1a
 			log.Errorf("Failed to parse cnsvolumeinfo object: %v, err: %v", u.GetName(), err)
 			continue
 		}
-		volumeInfos[cnsvolumeinfo.Spec.VolumeID] = cnsvolumeinfo
+		volumeInfos[common.CanonicalVolumeID(cnsvolumeinfo.Spec.VolumeID)] = cnsvolumeinfo
 	}
 	return volumeInfos
 }
@@ -1476,6 +1486,19 @@ func fullSyncConstructVolumeMaps(ctx context.Context, pvList []*v1.PersistentVol
 		}
 	}
 	return volumeToCnsEntityMetadataMap, volumeToK8sEntityMetadataMap, volumeClusterDistributionMap, nil
+}
+
+// fullSyncVCenterVersion returns the vCenter version for a full sync cycle, or an error if it is
+// unknown. An unknown version must not reach fullSyncGetVolumeSpecs: it would read as a modern
+// vCenter and mark every volume for an update, including the ClusterDistribution field that an
+// older vCenter rejects. The client is gone when a configuration reload disconnected this instance
+// during the cycle, so the cycle is skipped and the next one starts from the new instance.
+func fullSyncVCenterVersion(vcenter *cnsvsphere.VirtualCenter, vc commontypes.FQDN) (string, error) {
+	version, hasClient := vcenter.ClientVersion()
+	if !hasClient {
+		return "", fmt.Errorf("vCenter %q has no active client, its version is unknown", vc)
+	}
+	return version, nil
 }
 
 // fullSyncGetVolumeSpecs return list of CnsVolumeCreateSpec for volumes which

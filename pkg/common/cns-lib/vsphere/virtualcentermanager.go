@@ -19,6 +19,7 @@ package vsphere
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/vmware/govmomi/cns"
@@ -194,7 +195,10 @@ func (m *defaultVirtualCenterManager) IsOnlineExtendVolumeSupported(ctx context.
 		log.Errorf("Failed to get vCenter. Err: %v", err)
 		return false, err
 	}
-	vCenterVersion := vcenter.Client.Version
+	vCenterVersion, ok := vcenter.ClientVersion()
+	if !ok {
+		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
+	}
 	if vCenterVersion != cns.ReleaseVSAN67u3 && vCenterVersion != cns.ReleaseVSAN70 &&
 		vCenterVersion != cns.ReleaseVSAN70u1 {
 		return true, nil

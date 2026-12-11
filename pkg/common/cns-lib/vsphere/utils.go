@@ -447,8 +447,12 @@ func isVsan67u3Release(ctx context.Context, m *defaultVirtualCenterManager, host
 		log.Errorf("failed to get vcenter version. Err: %v", err)
 		return false, err
 	}
-	log.Debugf("vCenter version is :%q", vc.Client.Version)
-	return vc.Client.Version == cns.ReleaseVSAN67u3, nil
+	version, ok := vc.ClientVersion()
+	if !ok {
+		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
+	}
+	log.Debugf("vCenter version is :%q", version)
+	return version == cns.ReleaseVSAN67u3, nil
 }
 
 // IsvSphereVersion70U3orAbove checks if specified version is 7.0 Update 3 or

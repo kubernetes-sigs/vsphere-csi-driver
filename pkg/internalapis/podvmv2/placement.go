@@ -40,9 +40,9 @@ var PodVMPlacementGVR = apigate.PodVMPlacementsGVR
 const PodVMPlacementConsumerCSI = "CSI"
 
 // PodVMPlacement records where the scheduler placed a Pod's PodVM. The
-// scheduler's PreBind plugin creates it before VolumeBinding PreBind sets the
-// PVC's selected Node, so CSI can read the committed host before the Pod is
-// bound or its VM exists.
+// Supervisor scheduler extender creates it from its Filter step, which runs
+// before VolumeBinding PreBind sets the PVC's selected Node, so CSI can read
+// the committed host before the Pod is bound or its VM exists.
 //
 // It has the same name and namespace as its Pod and a controller owner
 // reference to that Pod. Pod names are reused and garbage collection is

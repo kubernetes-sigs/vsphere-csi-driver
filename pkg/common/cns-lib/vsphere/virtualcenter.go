@@ -1172,6 +1172,32 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	return nil
 }
 
+// ClientVersion returns the vCenter API version reported by the current client. ok is false while
+// there is no client: before the first Connect, or after Disconnect. The version of a connected
+// client can itself be empty, so callers must test ok, not the string, to tell "unknown" from "empty".
+//
+// Callers must use this instead of reading vc.Client.Version. Disconnect sets vc.Client to nil,
+// and a request that finished its vCenter call after that (for example a ListVolumes whose
+// QueryAllVolume spanned a SIGTERM or a configuration reload) would dereference nil and take the
+// whole process down. See UBMCNS-2877.
+//
+// When ok is false the version is unknown. Do not treat that as a modern vCenter: return an
+// error, or skip the work, so that nothing acts on a guess.
+//
+// It takes ClientMutex, as Connect and Disconnect do, so it never observes vc.Client half-updated.
+// Do not call it with ClientMutex already held.
+func (vc *VirtualCenter) ClientVersion() (version string, ok bool) {
+	if vc.ClientMutex != nil {
+		vc.ClientMutex.Lock()
+		defer vc.ClientMutex.Unlock()
+	}
+	// Version is promoted from the soap client embedded two levels down, so each level can be nil.
+	if vc.Client == nil || vc.Client.Client == nil || vc.Client.Client.Client == nil {
+		return "", false
+	}
+	return vc.Client.Version, true
+}
+
 // GetHostsByCluster return hosts inside the cluster using cluster moref.
 func (vc *VirtualCenter) GetHostsByCluster(ctx context.Context,
 	clusterMorefValue string) ([]*HostSystem, error) {

@@ -73,6 +73,9 @@ var (
 	// always trusts it, whatever its FSS common.LinkedCloneFullCloneFallback, which only gates new fallbacks. The guest
 	// cluster trusts it when that FSS is on in both pvCSI and the supervisor.
 	honorLinkedCloneFallback bool
+	// featureIsAttachedDiskSnapshotProtectionEnabled is read once at webhook startup; the
+	// webhook container restarts through late enablement when the capability turns on.
+	featureIsAttachedDiskSnapshotProtectionEnabled bool
 )
 
 // initWorkloadFSSFlag sets the given flag from the current state of the given Workload (Supervisor)
@@ -180,6 +183,8 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 			&featureIsVACPolicyMutabilityEnabled)
 		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.VsanFileVolumeService,
 			&featureIsVsanFileVolumeServiceEnabled)
+		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.SupportsAttachedDiskSnapshotProtection,
+			&featureIsAttachedDiskSnapshotProtectionEnabled)
 		if err := startCNSCSIWebhookManager(ctx, enableWebhookClientCertVerification,
 			containerOrchestratorUtility); err != nil {
 			return fmt.Errorf("unable to run the webhook manager: %w", err)
