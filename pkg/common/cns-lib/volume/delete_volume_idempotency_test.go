@@ -168,7 +168,7 @@ func TestDeleteVolumeRecordsErrorWhenTaskPollingFails(t *testing.T) {
 			seedPendingDelete(store, instanceName, taskID)
 			m := newDeleteVolumeTestManager(store, tt.waitErr)
 
-			_, err := m.deleteVolumeWithImprovedIdempotency(ctx, volumeID, true, false)
+			_, err := m.deleteVolumeWithImprovedIdempotency(ctx, m.vc(), volumeID, true, false)
 			assert.Error(t, err, "a failed DeleteVolume task must surface an error to the caller")
 
 			record := store.records[instanceName]
@@ -202,7 +202,7 @@ func TestDeleteVolumeRecordsErrorWhenTaskInfoIsEmpty(t *testing.T) {
 	seedPendingDelete(store, instanceName, taskID)
 	m := newDeleteVolumeTestManagerWithListView(store, &fakeListView{deliverEmptyResult: true})
 
-	faultType, err := m.deleteVolumeWithImprovedIdempotency(ctx, volumeID, true, false)
+	faultType, err := m.deleteVolumeWithImprovedIdempotency(ctx, m.vc(), volumeID, true, false)
 	assert.Error(t, err, "an empty task info must not be reported as a successful delete")
 	assert.Equal(t, csifault.CSITaskInfoEmptyFault, faultType)
 
@@ -233,7 +233,7 @@ func TestDeleteVolumeResumesTaskOnListViewAdditionFailure(t *testing.T) {
 	m := newDeleteVolumeTestManager(store,
 		errors.New(listviewAdditionError+". task: task-55858, err: listview not ready"))
 
-	_, err := m.deleteVolumeWithImprovedIdempotency(ctx, volumeID, true, false)
+	_, err := m.deleteVolumeWithImprovedIdempotency(ctx, m.vc(), volumeID, true, false)
 	assert.Error(t, err)
 
 	record := store.records[instanceName]
@@ -258,7 +258,7 @@ func TestDeleteVolumeShortCircuitsOnSuccessRecord(t *testing.T) {
 	// AddTask would fail if it were reached, proving CNS is never contacted.
 	m := newDeleteVolumeTestManager(store, errors.New("should not be called"))
 
-	faultType, err := m.deleteVolumeWithImprovedIdempotency(ctx, volumeID, true, false)
+	faultType, err := m.deleteVolumeWithImprovedIdempotency(ctx, m.vc(), volumeID, true, false)
 	assert.NoError(t, err)
 	assert.Empty(t, faultType)
 }

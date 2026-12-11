@@ -576,7 +576,8 @@ func getPendingCreateSnapshotTaskFromMap(ctx context.Context, snapshotName strin
 // validateVolumeCapacity queries the CNS volume and validates the returned size with
 // input size.
 // Returns true if the volume capacity is greater than or equal to the input size.
-func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID string, size int64) bool {
+func validateVolumeCapacity(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter,
+	volumeID string, size int64) bool {
 	log := logger.GetLogger(ctx)
 	queryFilter := cnstypes.CnsQueryFilter{
 		VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeID}},
@@ -586,7 +587,7 @@ func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID str
 			string(cnstypes.QuerySelectionNameTypeBackingObjectDetails),
 		},
 	}
-	queryResult, queryAllVolumeErr := m.QueryAllVolume(ctx, queryFilter, querySelection)
+	queryResult, queryAllVolumeErr := m.queryAllVolume(ctx, vc, queryFilter, querySelection)
 	if queryAllVolumeErr != nil {
 		log.Debugf("failed to query CNS for volume %s with error: %v. Cannot "+
 			"determine volume capacity.", volumeID, queryAllVolumeErr)
@@ -598,7 +599,8 @@ func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID str
 
 // validateSnapshotDeleted queries the CNS snapshot and validates whether the specific snapshot is deleted
 // returns true if the specific snapshot is deleted
-func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID string, snapshotID string) bool {
+func validateSnapshotDeleted(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter,
+	volumeID string, snapshotID string) bool {
 	log := logger.GetLogger(ctx)
 
 	snapshotQueryFilter := cnstypes.CnsSnapshotQueryFilter{
@@ -608,7 +610,7 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID st
 		Cursor: &cnstypes.CnsCursor{Offset: 0, Limit: 1},
 	}
 
-	querySnapshotResult, querySnapshotErr := m.QuerySnapshots(ctx, snapshotQueryFilter)
+	querySnapshotResult, querySnapshotErr := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if querySnapshotErr != nil {
 		log.Errorf("failed to validate for snapshot %s on volume %s with error: %v. "+
 			"Cannot determine whether the snapshot is deleted or not", snapshotID, volumeID, querySnapshotErr)
@@ -634,7 +636,7 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID st
 	return cnsvsphere.IsCnsSnapshotNotFoundError(soap.WrapVimFault(faultInQuerySnapshotResult))
 }
 
-func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, volumeID string,
+func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter, volumeID string,
 	snapshotName string) (*cnstypes.CnsSnapshot, bool) {
 	log := logger.GetLogger(ctx)
 
@@ -651,7 +653,7 @@ func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, volumeID
 		},
 	}
 
-	snapshotQueryResult, err := m.QuerySnapshots(ctx, snapshotQueryFilter)
+	snapshotQueryResult, err := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if err != nil {
 		log.Errorf("querySnapshots failed for snapshotQueryFilter: %v. Err=%+v", snapshotQueryFilter, err)
 		return nil, false
