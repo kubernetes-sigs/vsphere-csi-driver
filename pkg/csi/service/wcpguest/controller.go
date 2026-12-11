@@ -47,6 +47,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -1552,7 +1553,6 @@ func controllerPublishForFileVolume(ctx context.Context, req *csi.ControllerPubl
 		log.Error(msg)
 		return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 	}
-	defer watchCnsFileAccessConfig.Stop()
 	var cnsFileAccessConfigInstanceErr string
 	// Watch all update events made on CnsFileAccessConfig instance until accessPoints is set
 	for {
@@ -1638,26 +1638,15 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 			return unpublishGuestNFSVolume(ctx, req)
 		}
 
-		// Retrieve Supervisor PVC
-		svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
-			ctx, req.VolumeId, metav1.GetOptions{})
+		attachment, err := c.getUnpublishAttachment(ctx, req)
 		if err != nil {
-			msg := fmt.Sprintf("failed to retrieve supervisor PVC %q in %q namespace. Error: %+v",
-				req.VolumeId, c.supervisorNamespace, err)
-			log.Error(msg)
-			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
+			log.Error(err.Error())
+			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, err.Error())
 		}
-		if isFileVolumeAccessMode(svPVC.Spec.AccessModes) {
-			volumeType = prometheus.PrometheusFileVolumeType
-			if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FileVolume) {
-				return controllerUnpublishForFileVolume(ctx, req, c)
-			}
-			// Feature is disabled on the cluster
-			return nil, csifault.CSIInvalidArgumentFault, status.Error(codes.InvalidArgument,
-				"File volume is not supported because the File Volume feature is disabled on this cluster")
-		}
-		volumeType = prometheus.PrometheusBlockVolumeType
-		return controllerUnpublishForBlockVolume(ctx, req, c)
+		log.Debugf("ControllerUnpublishVolume: volumeId=%q nodeId=%q attachmentKind=%v",
+			req.VolumeId, req.NodeId, attachment.kind)
+		volumeType = attachment.kind.volumeType()
+		return c.unpublishAttachment(ctx, req, attachment)
 	}
 	resp, faultType, err := controllerUnpublishVolumeInternal()
 	log.Debugf("controllerUnpublishVolumeInternal: returns fault %q for volume %q", faultType, req.VolumeId)
@@ -1821,52 +1810,18 @@ func controllerUnpublishForBlockVolume(ctx context.Context, req *csi.ControllerU
 	return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 }
 
-// controllerUnpublishForFileVolume is helper method to handle ControllerPublishVolume for File volumes
-func controllerUnpublishForFileVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest, c *controller) (
+// controllerUnpublishForFileVolume deletes the CnsFileAccessConfig CR found by getUnpublishAttachment and
+// waits for it to be removed.
+func controllerUnpublishForFileVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest, c *controller,
+	cnsFileAccessConfigInstance *cnsfileaccessconfigv1alpha1.CnsFileAccessConfig) (
 	*csi.ControllerUnpublishVolumeResponse, string, error) {
 	log := logger.GetLogger(ctx)
 
-	if IsVsanFileVolumeServiceEnabled {
-		svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
-			ctx, req.VolumeId, metav1.GetOptions{})
-		if err != nil {
-			if errors.IsNotFound(err) {
-				msg := fmt.Sprintf("supervisor PVC %q not found in namespace %q", req.VolumeId, c.supervisorNamespace)
-				log.Error(msg)
-				return nil, csifault.CSINotFoundFault, status.Error(codes.NotFound, msg)
-			}
-			msg := fmt.Sprintf("failed to retrieve supervisor PVC %q in namespace %q. Error: %+v",
-				req.VolumeId, c.supervisorNamespace, err)
-			log.Error(msg)
-			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
-		}
-		// Same rationale as FVS publish: no CnsFileAccessConfig was created, so do not run the
-		// legacy unpublish path that deletes it; return success after the FVS-specific handling.
-		if common.IsFVSPersistentVolumeClaim(svPVC) {
-			return ControllerUnpublishForFileVolumeServiceVolume(ctx, req)
-		}
-	}
+	cnsFileAccessConfigInstanceName := req.NodeId + "-" + req.VolumeId
 	// Adding watch on the CnsFileAccessConfig instance to register for updates
 	cnsFileAccessConfigWatcher, err := k8s.NewCnsFileAccessConfigWatcher(ctx, c.restClientConfig, c.supervisorNamespace)
 	if err != nil {
 		msg := fmt.Sprintf("failed to create cnsFileAccessConfigWatcher. Error: %+v", err)
-		log.Error(msg)
-		return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
-	}
-	cnsFileAccessConfigInstance := &cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{}
-	cnsFileAccessConfigInstanceName := req.NodeId + "-" + req.VolumeId
-	cnsFileAccessConfigInstanceKey := types.NamespacedName{
-		Namespace: c.supervisorNamespace,
-		Name:      cnsFileAccessConfigInstanceName,
-	}
-	if err := c.cnsOperatorClient.Get(ctx, cnsFileAccessConfigInstanceKey, cnsFileAccessConfigInstance); err != nil {
-		if errors.IsNotFound(err) {
-			log.Infof("ControllerUnpublishVolume: CnsFileAccessConfig instance %q/%q not found in supervisor cluster. "+
-				"Returning success for the detach operation", c.supervisorNamespace, cnsFileAccessConfigInstanceName)
-			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
-		}
-		msg := fmt.Sprintf("failed to get CnsFileAccessConfig instance: %q/%q. Error: %+v",
-			c.supervisorNamespace, cnsFileAccessConfigInstanceName, err)
 		log.Error(msg)
 		return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 	}
@@ -1883,6 +1838,7 @@ func controllerUnpublishForFileVolume(ctx context.Context, req *csi.ControllerUn
 		log.Error(msg)
 		return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 	}
+	defer watchCnsFileAccessConfig.Stop()
 	if err := c.cnsOperatorClient.Delete(ctx, &cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cnsFileAccessConfigInstanceName,
@@ -2708,6 +2664,100 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	log.Infof("Volume %s successfully modified to VAC %q", volumeID, targetVAC)
 	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+// unpublishAttachmentKind says which artifacts ControllerUnpublishVolume has to tear down.
+type unpublishAttachmentKind int
+
+const (
+	// blockAttachment: only the VirtualMachine spec volume exists.
+	blockAttachment unpublishAttachmentKind = iota
+	// fvsFileAttachment: the Supervisor PVC is FVS-backed; no CnsFileAccessConfig and no VM volume.
+	fvsFileAttachment
+	// cnsFileAccessAttachment: a CnsFileAccessConfig CR exists for this node/volume pair. A VM spec
+	// volume can exist too (e.g. an RWO volume also attached as block), so both are torn down.
+	cnsFileAccessAttachment
+)
+
+func (k unpublishAttachmentKind) volumeType() string {
+	if k == blockAttachment {
+		return prometheus.PrometheusBlockVolumeType
+	}
+	return prometheus.PrometheusFileVolumeType
+}
+
+type unpublishAttachment struct {
+	kind unpublishAttachmentKind
+	// cnsFileAccessConfig is set only for cnsFileAccessAttachment.
+	cnsFileAccessConfig *cnsfileaccessconfigv1alpha1.CnsFileAccessConfig
+}
+
+// getUnpublishAttachment classifies the (req.NodeId, req.VolumeId) attachment: FVS-backed Supervisor PVC,
+// CnsFileAccessConfig CR exists for this node/volume pair, or neither (block).
+func (c *controller) getUnpublishAttachment(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (
+	unpublishAttachment, error) {
+	log := logger.GetLogger(ctx)
+	// A missing Supervisor PVC is tolerated so an orphaned CnsFileAccessConfig CR is still found.
+	if IsVsanFileVolumeServiceEnabled {
+		svPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Get(
+			ctx, req.VolumeId, metav1.GetOptions{})
+		switch {
+		case err == nil:
+			if common.IsFVSPersistentVolumeClaim(svPVC) {
+				return unpublishAttachment{kind: fvsFileAttachment}, nil
+			}
+		case !errors.IsNotFound(err):
+			return unpublishAttachment{}, fmt.Errorf("failed to retrieve supervisor PVC %q in %q namespace: %v",
+				req.VolumeId, c.supervisorNamespace, err)
+		}
+	}
+
+	cnsFileAccessConfigInstanceName := req.NodeId + "-" + req.VolumeId
+	instance := &cnsfileaccessconfigv1alpha1.CnsFileAccessConfig{}
+	err := c.cnsOperatorClient.Get(ctx, types.NamespacedName{
+		Namespace: c.supervisorNamespace,
+		Name:      cnsFileAccessConfigInstanceName,
+	}, instance)
+	switch {
+	case err == nil:
+		return unpublishAttachment{kind: cnsFileAccessAttachment, cnsFileAccessConfig: instance}, nil
+	case errors.IsNotFound(err), meta.IsNoMatchError(err):
+		// NoMatch: the CnsFileAccessConfig CRD is not installed (block-only Supervisor), so no CR can exist.
+		return unpublishAttachment{kind: blockAttachment}, nil
+	case errors.IsForbidden(err):
+		// Older Supervisors may not grant access to cnsfileaccessconfigs. Do not fail block detach for it.
+		log.Warnf("ControllerUnpublishVolume: not permitted to get CnsFileAccessConfig %q/%q, "+
+			"treating volume %q as a block attachment. Error: %v",
+			c.supervisorNamespace, cnsFileAccessConfigInstanceName, req.VolumeId, err)
+		return unpublishAttachment{kind: blockAttachment}, nil
+	default:
+		return unpublishAttachment{}, fmt.Errorf("failed to get CnsFileAccessConfig instance %q/%q: %v",
+			c.supervisorNamespace, cnsFileAccessConfigInstanceName, err)
+	}
+}
+
+// unpublishAttachment tears down the artifacts for the given attachment kind.
+func (c *controller) unpublishAttachment(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest,
+	attachment unpublishAttachment) (*csi.ControllerUnpublishVolumeResponse, string, error) {
+	log := logger.GetLogger(ctx)
+	switch attachment.kind {
+	case fvsFileAttachment:
+		// Same rationale as FVS publish: no CnsFileAccessConfig was created and the volume was never added
+		// to the VM spec, so there is nothing else to tear down.
+		return ControllerUnpublishForFileVolumeServiceVolume(ctx, req)
+	case cnsFileAccessAttachment:
+		// Not gated on the FileVolume FSS: the CR's pvc-protection finalizer must always be released.
+		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.FileVolume) {
+			log.Warnf("ControllerUnpublishVolume: FileVolume FSS is disabled but volumeId=%q was published as "+
+				"a file volume on node %q; cleaning up its CnsFileAccessConfig anyway so the pvc-protection "+
+				"finalizer is released", req.VolumeId, req.NodeId)
+		}
+		resp, faultType, err := controllerUnpublishForFileVolume(ctx, req, c, attachment.cnsFileAccessConfig)
+		if err != nil {
+			return resp, faultType, err
+		}
+	}
+	return controllerUnpublishForBlockVolume(ctx, req, c)
 }
 
 // waitForSupervisorPVCModifyVolume watches the supervisor PVC until modify volume completion or failure.
