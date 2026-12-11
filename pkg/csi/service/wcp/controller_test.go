@@ -31,11 +31,13 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/pbm"
 	vim25types "github.com/vmware/govmomi/vim25/types"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -3951,4 +3953,102 @@ func TestCreateBlockVolumeVACPolicyOverride(t *testing.T) {
 			t.Fatalf("expected Aborted for a PVC without a VAC, got: %v", err)
 		}
 	})
+}
+
+// fileVolumeInfoRecorder records the CNSVolumeInfo CR that createCNSVolumeInfoForFileVolume creates.
+type fileVolumeInfoRecorder struct {
+	cnsvolumeinfo.VolumeInfoService
+	err           error
+	calls         int
+	volumeID      string
+	namespace     string
+	policyID      string
+	scName        string
+	vacName       string
+	vCenter       string
+	capacityBytes int64
+	isLinkedClone bool
+}
+
+func (r *fileVolumeInfoRecorder) CreateVolumeInfoWithPolicyInfo(ctx context.Context, volumeID, pvcNamespace,
+	storagePolicyID, storageClassName, volumeAttributesClassName, vCenter string, capacity *resource.Quantity,
+	isLinkedClone bool) error {
+	r.calls++
+	r.volumeID, r.namespace, r.policyID, r.scName, r.vacName, r.vCenter = volumeID, pvcNamespace,
+		storagePolicyID, storageClassName, volumeAttributesClassName, vCenter
+	r.capacityBytes = capacity.Value()
+	r.isLinkedClone = isLinkedClone
+	return r.err
+}
+
+// TestCreateCNSVolumeInfoForFileVolume verifies the CNSVolumeInfo CR created for a new legacy file
+// volume carries what ControllerExpandVolume and the syncer need, and that missing request
+// parameters and create failures are reported as internal errors.
+func TestCreateCNSVolumeInfoForFileVolume(t *testing.T) {
+	const (
+		volumeID = "file:0a28523c-1154-41a9-a74e-48ca357566f7"
+		policyID = "policy-1"
+		vCenter  = "vc.example.com"
+		size     = 5 * common.GbInBytes
+	)
+	validParams := map[string]string{
+		common.AttributePvcNamespace:     "test-ns",
+		common.AttributeStorageClassName: "test-sc",
+	}
+	tests := []struct {
+		name          string
+		params        map[string]string
+		serviceErr    error
+		wantErrorCode codes.Code
+		wantCalls     int
+	}{
+		{
+			name:      "creates the CR with the request details",
+			params:    validParams,
+			wantCalls: 1,
+		},
+		{
+			name:          "missing pvc namespace",
+			params:        map[string]string{common.AttributeStorageClassName: "test-sc"},
+			wantErrorCode: codes.Internal,
+		},
+		{
+			name:          "missing storage class name",
+			params:        map[string]string{common.AttributePvcNamespace: "test-ns"},
+			wantErrorCode: codes.Internal,
+		},
+		{
+			name:          "create failure",
+			params:        validParams,
+			serviceErr:    fmt.Errorf("apiserver unavailable"),
+			wantErrorCode: codes.Internal,
+			wantCalls:     1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &fileVolumeInfoRecorder{err: tc.serviceErr}
+			saved := volumeInfoService
+			volumeInfoService = recorder
+			t.Cleanup(func() { volumeInfoService = saved })
+
+			err := createCNSVolumeInfoForFileVolume(context.Background(), volumeID, tc.params, policyID, vCenter,
+				size)
+
+			assert.Equal(t, tc.wantCalls, recorder.calls)
+			if tc.wantErrorCode != codes.OK {
+				assert.Equal(t, tc.wantErrorCode, status.Code(err))
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, volumeID, recorder.volumeID)
+			assert.Equal(t, "test-ns", recorder.namespace)
+			assert.Equal(t, policyID, recorder.policyID)
+			assert.Equal(t, "test-sc", recorder.scName)
+			assert.Empty(t, recorder.vacName, "file volumes carry no VolumeAttributesClass")
+			assert.Equal(t, vCenter, recorder.vCenter)
+			assert.Equal(t, int64(size), recorder.capacityBytes)
+			assert.False(t, recorder.isLinkedClone, "file volumes are never linked clones")
+		})
+	}
 }
