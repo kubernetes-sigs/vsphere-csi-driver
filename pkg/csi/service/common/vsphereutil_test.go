@@ -2,6 +2,8 @@ package common
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -11,7 +13,10 @@ import (
 	"github.com/vmware/govmomi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vapi/rest"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/types"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -568,4 +573,147 @@ func TestCreateBlockVolumeLinkedCloneHostLocalUsesDatastoresNotHosts(t *testing.
 	snapshotVolumeSource, ok := capturedCreateSpec.VolumeSource.(*cnstypes.CnsSnapshotVolumeSource)
 	assert.True(t, ok, "VolumeSource should be a CnsSnapshotVolumeSource")
 	assert.True(t, snapshotVolumeSource.LinkedClone, "LinkedClone should be true")
+}
+
+func datastoreCandidate(id, url string) *vsphere.DatastoreInfo {
+	ref := types.ManagedObjectReference{Type: "Datastore", Value: id}
+	return &vsphere.DatastoreInfo{
+		Datastore: &vsphere.Datastore{Datastore: object.NewDatastore(nil, ref)},
+		Info:      &types.DatastoreInfo{Url: url},
+	}
+}
+
+// Capture the spec at the CNS manager boundary, including the no-call error path.
+func multiVCRequest(candidates []*vsphere.DatastoreInfo) (VanillaCreateBlockVolParamsForMultiVC, **cnstypes.CnsVolumeCreateSpec) {
+	cfg := &config.Config{VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{commontypes.NewFQDN("127.0.0.1"): {User: "test-user"}}}
+	cfg.Global.ClusterID = "test-cluster"
+	cfg.Global.ClusterDistribution = "RKE2"
+	var captured *cnstypes.CnsVolumeCreateSpec
+	return VanillaCreateBlockVolParamsForMultiVC{
+		Vcenter:         &vsphere.VirtualCenter{Config: &vsphere.VirtualCenterConfig{Host: commontypes.NewFQDN("127.0.0.1"), Username: "test-user"}},
+		CNSConfig:       cfg,
+		StoragePolicyID: "policy-id",
+		ClusterFlavor:   cnstypes.CnsClusterFlavorVanilla,
+		VolumeManager: &mockVolumeManager{createVolumeFunc: func(_ context.Context, spec *cnstypes.CnsVolumeCreateSpec, _ interface{}) (*cnsvolume.CnsVolumeInfo, string, error) {
+			captured = spec
+			return &cnsvolume.CnsVolumeInfo{}, "", nil
+		}},
+		Spec: &CreateVolumeSpec{
+			Name: "restore", VolumeType: BlockVolumeType, CapacityMB: 128,
+			ContentSourceSnapshotID: "volume+snapshot", ScParams: &StorageClassParams{},
+		},
+		SnapshotDatastoreURL: "ds:///shared",
+		SharedDatastores:     candidates,
+	}, &captured
+}
+
+func TestMultiVCSnapshotInventoryAliases(t *testing.T) {
+	// Build an inventory with three datacenters exposing one URL. Only one
+	// of their references belongs to the caller's placement candidates.
+	model := simulator.VPX()
+	model.Datacenter, model.Datastore, model.Machine = 3, 1, 0
+	require.NoError(t, model.Create())
+	var aliases []*vsphere.DatastoreInfo
+	for _, obj := range model.Map().All("Datastore") {
+		ds := obj.(*simulator.Datastore)
+		ds.Info.GetDatastoreInfo().Url = "ds:///shared"
+		aliases = append(aliases, datastoreCandidate(ds.Reference().Value, "ds:///shared"))
+	}
+	require.Len(t, aliases, 3)
+	path := filepath.Join(t.TempDir(), "csi.conf")
+	require.NoError(t, os.WriteFile(path, []byte("[Global]\ncluster-id = test-cluster\n[VirtualCenter \"127.0.0.1\"]\nuser = user@simulator.local\npassword = simulator\n"), 0600))
+	t.Setenv(config.EnvVSphereCSIConfig, path)
+	require.NoError(t, model.Run(func(ctx context.Context, client *vim25.Client) error {
+		p, captured := multiVCRequest([]*vsphere.DatastoreInfo{datastoreCandidate("other", "ds:///other"), aliases[0]})
+		p.Vcenter = buildVirtualCenter(&govmomi.Client{Client: client, SessionManager: session.NewManager(client)})
+		p.Vcenter.RestClient = rest.NewClient(client)
+		require.NoError(t, p.Vcenter.RestClient.Login(ctx, simulator.DefaultLogin))
+		_, _, err := CreateBlockVolumeUtilForMultiVC(ctx, p, CreateBlockVolumeOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, *captured)
+		require.Equal(t, []types.ManagedObjectReference{aliases[0].Reference()}, (*captured).Datastores)
+
+		// The next request receives a different eligible reference for the same URL.
+		p.SharedDatastores = aliases[1:2]
+		p.Spec.ScParams.DatastoreURL = p.SnapshotDatastoreURL
+		_, _, err = CreateBlockVolumeUtilForMultiVC(ctx, p, CreateBlockVolumeOptions{})
+		require.NoError(t, err)
+		require.Equal(t, []types.ManagedObjectReference{aliases[1].Reference()}, (*captured).Datastores)
+
+		// Ordinary explicit-URL provisioning retains the existing inventory lookup.
+		p.Spec.ContentSourceSnapshotID = ""
+		_, _, err = CreateBlockVolumeUtilForMultiVC(ctx, p, CreateBlockVolumeOptions{})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []types.ManagedObjectReference{
+			aliases[0].Reference(), aliases[1].Reference(), aliases[2].Reference(),
+		}, (*captured).Datastores)
+		return nil
+	}))
+}
+
+func TestMultiVCSnapshotCandidates(t *testing.T) {
+	a := datastoreCandidate("datastore-1", "ds:///other")
+	b := datastoreCandidate("datastore-2", "ds:///shared")
+	c := datastoreCandidate("datastore-3", "ds:///shared")
+	suspended := datastoreCandidate("datastore-4", "ds:///shared")
+	suspended.CustomValues = []types.BaseCustomFieldValue{&types.CustomFieldStringValue{Value: "cns.vmware.com/datastoreSuspended"}}
+	for _, tc := range []struct {
+		name       string
+		candidates []*vsphere.DatastoreInfo
+		explicit   string
+		plain      bool
+		want       []types.ManagedObjectReference
+	}{
+		{"one matching candidate", []*vsphere.DatastoreInfo{a, b}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"reversed", []*vsphere.DatastoreInfo{b, a}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"single DC", []*vsphere.DatastoreInfo{b}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"duplicate", []*vsphere.DatastoreInfo{b, b}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"absent", []*vsphere.DatastoreInfo{a}, "", false, nil},
+		{"ambiguous", []*vsphere.DatastoreInfo{b, c}, "", false, nil},
+		{"ambiguous reversed", []*vsphere.DatastoreInfo{c, b}, "", false, nil},
+		{"explicit match", []*vsphere.DatastoreInfo{a, b}, "ds:///shared", false, []types.ManagedObjectReference{b.Reference()}},
+		{"explicit mismatch", []*vsphere.DatastoreInfo{a, b}, "ds:///other", false, nil},
+		{"suspended alias", []*vsphere.DatastoreInfo{suspended, b}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"only match suspended", []*vsphere.DatastoreInfo{a, suspended}, "", false, nil},
+		{"plain create", []*vsphere.DatastoreInfo{a, b}, "", true, []types.ManagedObjectReference{a.Reference(), b.Reference()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, captured := multiVCRequest(tc.candidates)
+			p.Spec.ScParams.DatastoreURL = tc.explicit
+			if tc.plain {
+				p.Spec.ContentSourceSnapshotID = ""
+			}
+			_, fault, err := CreateBlockVolumeUtilForMultiVC(context.Background(), p, CreateBlockVolumeOptions{})
+			if tc.want == nil {
+				require.Error(t, err)
+				require.NotEmpty(t, fault)
+				require.Nil(t, *captured)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, *captured)
+			spec := *captured
+			require.Equal(t, tc.want, spec.Datastores)
+			require.Equal(t, []types.BaseVirtualMachineProfileSpec{&types.VirtualMachineDefinedProfileSpec{ProfileId: "policy-id"}}, spec.Profile)
+			cluster := vsphere.GetContainerCluster("test-cluster", "test-user", cnstypes.CnsClusterFlavorVanilla, "RKE2")
+			require.Equal(t, cnstypes.CnsVolumeMetadata{ContainerCluster: cluster, ContainerClusterArray: []cnstypes.CnsContainerCluster{cluster}}, spec.Metadata)
+			if tc.plain {
+				require.Nil(t, spec.VolumeSource)
+			} else {
+				require.Equal(t, &cnstypes.CnsSnapshotVolumeSource{VolumeId: cnstypes.CnsVolumeId{Id: "volume"}, SnapshotId: cnstypes.CnsSnapshotId{Id: "snapshot"}}, spec.VolumeSource)
+			}
+		})
+	}
+}
+
+func TestMultiVCSnapshotBlankDatastoreURL(t *testing.T) {
+	for name, url := range map[string]string{"empty": "", "spaces": "   "} {
+		t.Run(name, func(t *testing.T) {
+			p, captured := multiVCRequest([]*vsphere.DatastoreInfo{datastoreCandidate("datastore-1", url)})
+			p.SnapshotDatastoreURL = url
+			_, _, err := CreateBlockVolumeUtilForMultiVC(context.Background(), p, CreateBlockVolumeOptions{})
+			require.ErrorContains(t, err, "has no datastore URL")
+			require.Nil(t, *captured)
+		})
+	}
 }

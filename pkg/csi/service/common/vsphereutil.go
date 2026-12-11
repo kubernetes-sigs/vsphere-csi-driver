@@ -436,7 +436,8 @@ func CreateBlockVolumeUtilForMultiVC(ctx context.Context, reqParams interface{},
 			"received error while filtering suspended datastores in vCenter %q. Error: %+v",
 			params.Vcenter.Config.Host, err)
 	}
-	if params.Spec.ScParams.DatastoreURL != "" {
+	// Snapshot placement must retain the caller's filtered MoRefs across datacenters.
+	if params.Spec.ContentSourceSnapshotID == "" && params.Spec.ScParams.DatastoreURL != "" {
 		// Check if DatastoreURL specified in the StorageClass is present in shared
 		// datastore across all nodes.
 		isSharedDatastoreURL := false
@@ -529,37 +530,37 @@ func CreateBlockVolumeUtilForMultiVC(ctx context.Context, reqParams interface{},
 				Id: cnsSnapshotID,
 			},
 		}
-		// Validate if the snapshot datastore is present in the datastore candidates in create spec.
-		isSharedDatastoreURL := false
-		for _, sharedDs := range params.SharedDatastores {
-			if strings.TrimSpace(sharedDs.Info.Url) == strings.TrimSpace(params.SnapshotDatastoreURL) {
-				isSharedDatastoreURL = true
-				break
+		log.Infof("Snapshot %q in vCenter %q: filtered datastore candidates %v",
+			params.Spec.ContentSourceSnapshotID, params.Vcenter.Config.Host, params.SharedDatastores)
+		snapshotURL := strings.TrimSpace(params.SnapshotDatastoreURL)
+		if snapshotURL == "" {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
+				"snapshot %q has no datastore URL", params.Spec.ContentSourceSnapshotID)
+		}
+		if url := params.Spec.ScParams.DatastoreURL; url != "" && strings.TrimSpace(url) != snapshotURL {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
+				"storage class datastore URL %q differs from snapshot datastore URL %q", url, snapshotURL)
+		}
+		createSpec.Datastores = nil
+		for _, ds := range params.SharedDatastores {
+			if strings.TrimSpace(ds.Info.Url) != snapshotURL {
+				continue
+			}
+			ref := ds.Reference()
+			if len(createSpec.Datastores) == 0 {
+				createSpec.Datastores = append(createSpec.Datastores, ref)
+			} else if createSpec.Datastores[0] != ref {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
+					"ambiguous snapshot datastore URL %q in vCenter %q: both %v and %v are candidates",
+					snapshotURL, params.Vcenter.Config.Host, createSpec.Datastores[0], ref)
 			}
 		}
-		if !isSharedDatastoreURL {
+		if len(createSpec.Datastores) == 0 {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
-				"failed to get the compatible shared datastore for create volume from snapshot %q in vCenter %q",
-				params.Spec.ContentSourceSnapshotID, params.Vcenter.Config.Host)
+				"no eligible datastore for snapshot URL %q in vCenter %q", snapshotURL, params.Vcenter.Config.Host)
 		}
-		// Check if DatastoreURL specified in the StorageClass is present in any one of the datacenters.
-		datastoreInfoObjList, err = getDatastoreInfoObjList(ctx, params.Vcenter, params.SnapshotDatastoreURL)
-		if err != nil {
-			// TODO: Need to figure out which fault need to return when datastore cannot be found in given vCenter.
-			// Currently, just return csi.fault.Internal.
-			return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log, "failed to get datastore "+
-				"object in vCenter %q for datastore URL %q associated with snapshot %q",
-				params.Vcenter.Config.Host, params.SnapshotDatastoreURL, params.Spec.ContentSourceSnapshotID)
-		}
-
-		log.Infof("Overwrite the datastores field in create spec %+v", createSpec.Datastores)
-		createSpec.Datastores = nil
-		for _, datastoreInfoObj := range datastoreInfoObjList {
-			createSpec.Datastores = append(createSpec.Datastores, datastoreInfoObj.Reference())
-			// overwrite the datastores field in create spec with the compatible datastores
-			log.Infof("add snapshot datastore %v when create volume from snapshot %s", datastoreInfoObj.Reference(),
-				params.Spec.ContentSourceSnapshotID)
-		}
+		log.Infof("Selected datastore %v for snapshot %q in vCenter %q",
+			createSpec.Datastores[0], params.Spec.ContentSourceSnapshotID, params.Vcenter.Config.Host)
 	}
 
 	log.Debugf("vSphere CSI driver creating volume %s with create spec %+v", params.Spec.Name, spew.Sdump(createSpec))
