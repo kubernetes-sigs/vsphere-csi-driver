@@ -5770,3 +5770,46 @@ func TestPVCReadErrorOfDisksWithSamePVCNameKeepsErrorPerDisk(t *testing.T) {
 		assert.NotContains(t, detached.Message, other, "%s must not get the error of %s", entry, other)
 	}
 }
+
+// TestPvcAnnotationPatchDoesNotRestoreRemovedKeys verifies that a key removed on the
+// server after the cached PVC was read is not brought back by add or remove.
+func TestPvcAnnotationPatchDoesNotRestoreRemovedKeys(t *testing.T) {
+	ctx := context.TODO()
+	vmUUID := "test-vm-uuid"
+	usedByKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
+	staleKey := "cns.vmware.com/snapshotting-snapcontent-1"
+
+	cached := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-pvc", Namespace: "default",
+			Annotations: map[string]string{staleKey: "", "keep": "yes"},
+		},
+	}
+	// The server copy no longer has the marker.
+	server := cached.DeepCopy()
+	server.Annotations = map[string]string{"keep": "yes"}
+
+	t.Run("add", func(t *testing.T) {
+		client := k8sFake.NewClientset(server.DeepCopy())
+		assert.NoError(t, addPvcAnnotation(ctx, client, vmUUID, cached))
+		got, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotContains(t, got.Annotations, staleKey)
+		assert.Contains(t, got.Annotations, usedByKey)
+		assert.Equal(t, "yes", got.Annotations["keep"])
+	})
+
+	t.Run("remove with stale cached copy that has no annotations", func(t *testing.T) {
+		withKey := server.DeepCopy()
+		withKey.Annotations[usedByKey] = ""
+		client := k8sFake.NewClientset(withKey)
+		staleCached := cached.DeepCopy()
+		staleCached.Annotations = nil
+		assert.NoError(t, removePvcAnnotation(ctx, client, vmUUID, staleCached))
+		got, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotContains(t, got.Annotations, usedByKey)
+		assert.NotContains(t, got.Annotations, staleKey)
+		assert.Equal(t, "yes", got.Annotations["keep"])
+	})
+}
