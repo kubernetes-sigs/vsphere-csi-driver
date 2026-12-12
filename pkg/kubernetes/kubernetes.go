@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	ccV1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -725,6 +727,138 @@ func PatchFinalizers(ctx context.Context, c client.Client, obj client.Object, fi
 	obj.SetFinalizers(finalizers)
 	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
 	return c.Patch(ctx, obj, patch)
+}
+
+// PVCAnnotationPatch lists the annotation keys to set and to remove on a PVC.
+// Annotation keys that are not listed are left untouched. A key must not appear
+// in both Set and Remove.
+type PVCAnnotationPatch struct {
+	// Set maps annotation keys to the values to write.
+	Set map[string]string
+	// Remove lists annotation keys to delete.
+	Remove []string
+}
+
+// IsEmpty returns true when the patch neither sets nor removes any key.
+func (p PVCAnnotationPatch) IsEmpty() bool {
+	return len(p.Set) == 0 && len(p.Remove) == 0
+}
+
+// PVCAnnotationCheck inspects a PVC that was just read from the API server and
+// returns the annotation change to make. An empty patch means the PVC is
+// already in the desired state and nothing is written. A returned error aborts
+// the operation without retrying.
+type PVCAnnotationCheck func(ctx context.Context, pvc *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error)
+
+// buildPVCAnnotationMergePatch builds a JSON merge patch that touches only the
+// keys in the given patch. When resourceVersion is not empty it is included, so
+// the API server rejects the patch with a conflict if the PVC has changed since
+// it was read.
+func buildPVCAnnotationMergePatch(patch PVCAnnotationPatch, resourceVersion string) ([]byte, error) {
+	annotations := make(map[string]interface{}, len(patch.Set)+len(patch.Remove))
+	for k, v := range patch.Set {
+		annotations[k] = v
+	}
+	for _, k := range patch.Remove {
+		if _, ok := patch.Set[k]; ok {
+			return nil, fmt.Errorf("annotation key %q is in both the set and remove lists", k)
+		}
+		annotations[k] = nil
+	}
+	metadata := map[string]interface{}{"annotations": annotations}
+	if resourceVersion != "" {
+		metadata["resourceVersion"] = resourceVersion
+	}
+	return json.Marshal(map[string]interface{}{"metadata": metadata})
+}
+
+// PatchPVCAnnotations sets and removes only the annotation keys listed in patch
+// on the given PVC, using a merge patch without a resourceVersion precondition.
+// Other annotations are never sent, so a key removed by another writer is not
+// brought back. It is idempotent: setting an existing value or removing a
+// missing key succeeds.
+func PatchPVCAnnotations(ctx context.Context, k8sClient clientset.Interface,
+	namespace, name string, patch PVCAnnotationPatch) error {
+	log := logger.GetLogger(ctx)
+
+	if patch.IsEmpty() {
+		log.Infof("No annotation changes requested for PVC %s/%s, nothing to patch", namespace, name)
+		return nil
+	}
+	patchBytes, err := buildPVCAnnotationMergePatch(patch, "")
+	if err != nil {
+		return logger.LogNewErrorf(log, "failed to build annotation patch for PVC %s/%s: %v", namespace, name, err)
+	}
+	log.Infof("Patching PVC %s/%s annotations: set keys %v, remove keys %v",
+		namespace, name, annotationKeys(patch.Set), patch.Remove)
+	_, err = k8sClient.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name,
+		apitypes.MergePatchType, patchBytes, metav1.PatchOptions{})
+	if err != nil {
+		log.Errorf("Failed to patch annotations on PVC %s/%s: %v", namespace, name, err)
+		return fmt.Errorf("failed to patch PVC %s/%s: %w", namespace, name, err)
+	}
+	return nil
+}
+
+// ConditionallyPatchPVCAnnotations reads the PVC from the API server, runs check
+// on it, and applies the returned patch conditional on the resourceVersion that
+// was read. On a 409 conflict it reads the PVC again and runs check again, a
+// bounded number of times (retry.DefaultRetry). If the conflicts persist, the
+// returned error wraps the conflict error, so callers can test it with
+// apierrors.IsConflict and requeue. Errors from the read or from check are
+// returned without retrying. When check returns an empty patch, nothing is
+// written and the PVC that was read is returned.
+func ConditionallyPatchPVCAnnotations(ctx context.Context, k8sClient clientset.Interface,
+	namespace, name string, check PVCAnnotationCheck) (*v1.PersistentVolumeClaim, error) {
+	log := logger.GetLogger(ctx)
+
+	var result *v1.PersistentVolumeClaim
+	attempt := 0
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		attempt++
+		pvc, err := k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		patch, err := check(ctx, pvc)
+		if err != nil {
+			return err
+		}
+		if patch.IsEmpty() {
+			log.Infof("PVC %s/%s is already in the desired annotation state, nothing to patch", namespace, name)
+			result = pvc
+			return nil
+		}
+		patchBytes, err := buildPVCAnnotationMergePatch(patch, pvc.ResourceVersion)
+		if err != nil {
+			return err
+		}
+		log.Infof("Conditionally patching PVC %s/%s (attempt %d, resourceVersion %s): set keys %v, remove keys %v",
+			namespace, name, attempt, pvc.ResourceVersion, annotationKeys(patch.Set), patch.Remove)
+		result, err = k8sClient.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name,
+			apitypes.MergePatchType, patchBytes, metav1.PatchOptions{})
+		if apierrors.IsConflict(err) {
+			log.Warnf("Conflict while patching PVC %s/%s at resourceVersion %s, will re-read and retry",
+				namespace, name, pvc.ResourceVersion)
+		}
+		return err
+	})
+	if err != nil {
+		log.Errorf("Failed to conditionally patch annotations on PVC %s/%s after %d attempt(s): %v",
+			namespace, name, attempt, err)
+		return nil, fmt.Errorf("failed to conditionally patch PVC %s/%s: %w", namespace, name, err)
+	}
+	return result, nil
+}
+
+// annotationKeys returns the keys of m, for logging.
+func annotationKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // RetainPersistentVolume updates the PersistentVolume's ReclaimPolicy to Retain.

@@ -18,7 +18,6 @@ package cnsnodevmbatchattachment
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -1510,74 +1509,28 @@ func getVolumesToDetach(ctx context.Context, client client.Client,
 }
 
 // addPvcAnnotation adds the vmInstanceUUID as an annotation to the given PVC.
+// Only this key is patched, so annotations removed by other writers are not restored.
 func addPvcAnnotation(ctx context.Context, k8sClient kubernetes.Interface,
 	vmInstanceUUID string, pvc *v1.PersistentVolumeClaim) error {
+	log := logger.GetLogger(ctx)
 
-	return patchPVCAnnotations(ctx, k8sClient, pvc, cnsoperatortypes.UsedByVMAnnotationPrefix+vmInstanceUUID, false)
+	key := cnsoperatortypes.UsedByVMAnnotationPrefix + vmInstanceUUID
+	log.Infof("Adding annotation %s on PVC %s/%s", key, pvc.Namespace, pvc.Name)
+	return k8s.PatchPVCAnnotations(ctx, k8sClient, pvc.Namespace, pvc.Name,
+		k8s.PVCAnnotationPatch{Set: map[string]string{key: ""}})
 }
 
 // removePvcAnnotation removes the given vmInstanceUUID from PVC annotations.
+// The patch is sent even when the possibly stale PVC copy shows no such key,
+// because removing a missing key is a no-op and the copy may be out of date.
 func removePvcAnnotation(ctx context.Context, k8sClient kubernetes.Interface,
 	vmInstanceUUID string, pvc *v1.PersistentVolumeClaim) error {
 	log := logger.GetLogger(ctx)
 
-	if pvc.Annotations == nil {
-		log.Infof("PVC %s does not have any annotations, nothing to be done", pvc.Name)
-		return nil
-	}
-
-	return patchPVCAnnotations(ctx, k8sClient, pvc, cnsoperatortypes.UsedByVMAnnotationPrefix+vmInstanceUUID, true)
-}
-
-// patchPVCAnnotations patches the list of annotations on the PVC with the newAnnotations.
-func patchPVCAnnotations(ctx context.Context, k8sClient kubernetes.Interface,
-	pvc *v1.PersistentVolumeClaim, key string, removeAnnotation bool) error {
-	log := logger.GetLogger(ctx)
-
-	patchAnnotations := make(map[string]interface{})
-	for k, v := range pvc.Annotations {
-		patchAnnotations[k] = v
-	}
-
-	if removeAnnotation {
-		log.Infof("Removing annotation %s from PVC %s", key, pvc.Name)
-		patchAnnotations[key] = nil
-	} else {
-		log.Infof("Adding annotation %s on PVC %s", key, pvc.Name)
-		patchAnnotations[key] = ""
-	}
-
-	log.Debugf("Updated list of annotations on PVC %s: %+v", pvc.Name, patchAnnotations)
-
-	// Build patch structure
-	patch := map[string]interface{}{
-		"metadata": map[string]interface{}{
-			"annotations": patchAnnotations,
-		},
-	}
-
-	patchBytes, err := json.Marshal(patch)
-	if err != nil {
-		log.Errorf("failed to marshal with annotations for PVC %s. Err: %s", pvc.Name, err)
-		return fmt.Errorf("failed to marshal patch: %v", err)
-	}
-
-	log.Infof("Patching PVC %s with updated annotation", pvc.Name)
-
-	// Apply the patch
-	updatedpvc, err := k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
-		ctx,
-		pvc.Name,
-		types.MergePatchType,
-		patchBytes,
-		metav1.PatchOptions{},
-	)
-	if err != nil {
-		log.Errorf("failed to patch PVC %s with annotations. Err: %s", pvc.Name, err)
-		return fmt.Errorf("failed to patch PVC %s: %v", pvc.Name, err)
-	}
-	log.Debugf("Successfully patched PVC: %s with annotations %+v", pvc.Name, updatedpvc.Annotations)
-	return nil
+	key := cnsoperatortypes.UsedByVMAnnotationPrefix + vmInstanceUUID
+	log.Infof("Removing annotation %s from PVC %s/%s", key, pvc.Namespace, pvc.Name)
+	return k8s.PatchPVCAnnotations(ctx, k8sClient, pvc.Namespace, pvc.Name,
+		k8s.PVCAnnotationPatch{Remove: []string{key}})
 }
 
 // pvcHasUsedByAnnotaion goes through all annotations on the PVC to find out if the PVC is used by any VM or not.

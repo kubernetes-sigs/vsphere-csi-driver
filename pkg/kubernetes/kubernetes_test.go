@@ -18,6 +18,7 @@ package kubernetes
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -40,6 +41,7 @@ import (
 	restclient "k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/retry"
 )
 
 func setupFlags() {
@@ -518,5 +520,183 @@ func TestRetainPersistentVolume(t *testing.T) {
 		patch, ok := c.Actions()[0].(k8stesting.PatchAction)
 		assert.True(t, ok, "Expected a patch, not an update")
 		assert.Equal(t, apitypes.MergePatchType, patch.GetPatchType())
+	})
+}
+
+func newTestPVC(annotations map[string]string) *v1.PersistentVolumeClaim {
+	return &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pvc-1", Namespace: "ns1", Annotations: annotations, ResourceVersion: "1",
+		},
+	}
+}
+
+// capturePVCPatches records the body of every PVC patch request.
+func capturePVCPatches(client *k8sfake.Clientset) *[]map[string]interface{} {
+	var bodies []map[string]interface{}
+	client.PrependReactor("patch", "persistentvolumeclaims",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			var body map[string]interface{}
+			if err := json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &body); err != nil {
+				return true, nil, err
+			}
+			bodies = append(bodies, body)
+			return false, nil, nil
+		})
+	return &bodies
+}
+
+func TestPatchPVCAnnotations(t *testing.T) {
+	ctx := context.TODO()
+
+	t.Run("patch carries only the targeted keys", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(map[string]string{"a": "1", "b": "2"}))
+		bodies := capturePVCPatches(client)
+		err := PatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			PVCAnnotationPatch{Set: map[string]string{"c": "3"}, Remove: []string{"a"}})
+		assert.NoError(t, err)
+		assert.Len(t, *bodies, 1)
+		meta := (*bodies)[0]["metadata"].(map[string]interface{})
+		assert.Equal(t, map[string]interface{}{"c": "3", "a": nil}, meta["annotations"])
+		assert.NotContains(t, meta, "resourceVersion")
+		got, _ := client.CoreV1().PersistentVolumeClaims("ns1").Get(ctx, "pvc-1", metav1.GetOptions{})
+		assert.Equal(t, map[string]string{"b": "2", "c": "3"}, got.Annotations)
+	})
+
+	t.Run("key removed by another writer is not restored", func(t *testing.T) {
+		// The caller's cached copy would have had "marker"; the server no longer does.
+		client := k8sfake.NewClientset(newTestPVC(map[string]string{"keep": "1"}))
+		err := PatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			PVCAnnotationPatch{Set: map[string]string{"new": "x"}})
+		assert.NoError(t, err)
+		got, _ := client.CoreV1().PersistentVolumeClaims("ns1").Get(ctx, "pvc-1", metav1.GetOptions{})
+		assert.NotContains(t, got.Annotations, "marker")
+		assert.Equal(t, map[string]string{"keep": "1", "new": "x"}, got.Annotations)
+	})
+
+	t.Run("removing a missing key succeeds", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		assert.NoError(t, PatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			PVCAnnotationPatch{Remove: []string{"absent"}}))
+	})
+
+	t.Run("key in both set and remove is rejected without an API call", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		bodies := capturePVCPatches(client)
+		err := PatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			PVCAnnotationPatch{Set: map[string]string{"a": "1"}, Remove: []string{"a"}})
+		assert.Error(t, err)
+		assert.Empty(t, *bodies)
+	})
+
+	t.Run("empty patch makes no API call", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		bodies := capturePVCPatches(client)
+		assert.NoError(t, PatchPVCAnnotations(ctx, client, "ns1", "pvc-1", PVCAnnotationPatch{}))
+		assert.Empty(t, *bodies)
+	})
+}
+
+func TestConditionallyPatchPVCAnnotations(t *testing.T) {
+	ctx := context.TODO()
+	setA := PVCAnnotationPatch{Set: map[string]string{"a": "1"}}
+	conflict := func() error {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"}, "pvc-1",
+			errors.New("the object has been modified"))
+	}
+
+	t.Run("patch carries the resourceVersion that was read", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		bodies := capturePVCPatches(client)
+		_, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) { return setA, nil })
+		assert.NoError(t, err)
+		meta := (*bodies)[0]["metadata"].(map[string]interface{})
+		assert.Equal(t, "1", meta["resourceVersion"])
+	})
+
+	t.Run("409 re-reads, re-runs the check and succeeds", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(map[string]string{"marker": ""}))
+		patches := 0
+		client.PrependReactor("patch", "persistentvolumeclaims",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				patches++
+				if patches > 1 {
+					return false, nil, nil
+				}
+				// A concurrent writer removes the marker and bumps the resourceVersion.
+				pvc := newTestPVC(nil)
+				pvc.ResourceVersion = "2"
+				_ = client.Tracker().Update(schema.GroupVersionResource{Version: "v1",
+					Resource: "persistentvolumeclaims"}, pvc, "ns1")
+				return true, nil, conflict()
+			})
+		// Registered last so it runs first and sees every attempt, including the conflicting one.
+		bodies := capturePVCPatches(client)
+		var seen []map[string]string
+		_, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(_ context.Context, pvc *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) {
+				seen = append(seen, pvc.Annotations)
+				return setA, nil
+			})
+		assert.NoError(t, err)
+		assert.Equal(t, []map[string]string{{"marker": ""}, nil}, seen)
+		assert.Len(t, *bodies, 2)
+		meta := (*bodies)[1]["metadata"].(map[string]interface{})
+		assert.Equal(t, "2", meta["resourceVersion"])
+	})
+
+	t.Run("persistent 409 is bounded and reports a conflict", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		client.PrependReactor("patch", "persistentvolumeclaims",
+			func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, conflict() })
+		calls := 0
+		_, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) {
+				calls++
+				return setA, nil
+			})
+		assert.Error(t, err)
+		assert.True(t, apierrors.IsConflict(err))
+		assert.Equal(t, retry.DefaultRetry.Steps, calls)
+	})
+
+	t.Run("check error aborts without patching or retrying", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(nil))
+		bodies := capturePVCPatches(client)
+		calls := 0
+		checkErr := errors.New("blocked")
+		_, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) {
+				calls++
+				return PVCAnnotationPatch{}, checkErr
+			})
+		assert.ErrorIs(t, err, checkErr)
+		assert.Equal(t, 1, calls)
+		assert.Empty(t, *bodies)
+	})
+
+	t.Run("empty patch writes nothing and returns the PVC", func(t *testing.T) {
+		client := k8sfake.NewClientset(newTestPVC(map[string]string{"a": "1"}))
+		bodies := capturePVCPatches(client)
+		pvc, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) {
+				return PVCAnnotationPatch{}, nil
+			})
+		assert.NoError(t, err)
+		assert.Equal(t, "1", pvc.Annotations["a"])
+		assert.Empty(t, *bodies)
+	})
+
+	t.Run("missing PVC returns NotFound without retrying", func(t *testing.T) {
+		client := k8sfake.NewClientset()
+		calls := 0
+		_, err := ConditionallyPatchPVCAnnotations(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCAnnotationPatch, error) {
+				calls++
+				return setA, nil
+			})
+		assert.True(t, apierrors.IsNotFound(err))
+		assert.Equal(t, 0, calls)
 	})
 }
