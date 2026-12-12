@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -560,6 +561,64 @@ func patchSupervisorPVCAnnotation(ctx context.Context, client clientset.Interfac
 	log.Infof("Successfully patched guest-cluster annotation on supervisor PVC %s/%s with patch %s",
 		supervisorNamespace, supervisorPVCName)
 	return nil
+}
+
+// recordLinkedCloneFallbackOnGuestPVC sets the linked clone fallback annotation on the guest PVC, to copy the record
+// that the supervisor created a full clone for the linked clone request of the PVC (see
+// common.AnnKeyLinkedCloneFallback). It is safe to repeat. The guest webhook reserves the annotation for CSI.
+//
+// pvcUID is the UID of the PVC that CreateVolume provisions, which is in the name of the volume: pvc-<pvcUID>. The PVC
+// is found by name, so a PVC that was deleted and created again with the same name, while the provisioner retries the
+// original one, is not the PVC to record on. The annotation is never written to it.
+//
+// It returns false, and no error, when there is nothing to record on: the PVC is gone, or it is a different PVC. The
+// caller has nothing to retry: the volume is for a PVC that does not exist anymore.
+//
+// It reads and updates the PVC, not patches it: the ClusterRole of the pvCSI manifests before 1.34 does not allow to
+// patch PVCs.
+func recordLinkedCloneFallbackOnGuestPVC(ctx context.Context, client clientset.Interface,
+	pvcName, pvcNamespace, pvcUID string) (bool, error) {
+	log := logger.GetLogger(ctx)
+	if pvcName == "" || pvcNamespace == "" || pvcUID == "" {
+		return false, fmt.Errorf("the PVC name %q, namespace %q or UID %q is empty", pvcName, pvcNamespace, pvcUID)
+	}
+	recorded := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		recorded = false
+		pvc, err := client.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			log.Infof("PVC %s/%s is not found: not recording the linked clone fallback on it", pvcNamespace, pvcName)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if string(pvc.UID) != pvcUID {
+			log.Infof("PVC %s/%s has UID %q, not %q of the volume: not recording the linked clone fallback on it",
+				pvcNamespace, pvcName, pvc.UID, pvcUID)
+			return nil
+		}
+		if common.IsLinkedCloneFallback(pvc) {
+			recorded = true
+			return nil
+		}
+		if pvc.Annotations == nil {
+			pvc.Annotations = map[string]string{}
+		}
+		pvc.Annotations[common.AnnKeyLinkedCloneFallback] = "true"
+		// The update fails with a conflict if the PVC changed since it was read, even to a PVC of another UID.
+		_, err = client.CoreV1().PersistentVolumeClaims(pvcNamespace).Update(ctx, pvc, metav1.UpdateOptions{})
+		if apierrors.IsNotFound(err) {
+			log.Infof("PVC %s/%s is not found: not recording the linked clone fallback on it", pvcNamespace, pvcName)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		recorded = true
+		return nil
+	})
+	return recorded, err
 }
 
 // isStorageQuotaWebhookDenial returns true if err is a Forbidden error returned by the

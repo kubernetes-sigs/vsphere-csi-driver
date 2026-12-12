@@ -410,7 +410,12 @@ func CreateBlockVolumeUtil(
 	log.Debugf("vSphere CSI driver creating volume %s with create spec %+v", spec.Name, spew.Sdump(createSpec))
 	volumeInfo, faultType, err := manager.VolumeManager.CreateVolume(ctx, createSpec, extraParams)
 	if err != nil {
-		log.Errorf("failed to create disk %s with error %+v faultType %q", spec.Name, err, faultType)
+		if cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+			// Not an error: the caller creates a full clone instead, or fails the request when it is not allowed to.
+			log.Infof("failed to create disk %s with error %+v faultType %q", spec.Name, err, faultType)
+		} else {
+			log.Errorf("failed to create disk %s with error %+v faultType %q", spec.Name, err, faultType)
+		}
 		return nil, faultType, err
 	}
 	return volumeInfo, "", nil
@@ -565,8 +570,14 @@ func CreateBlockVolumeUtilForMultiVC(ctx context.Context, reqParams interface{},
 	log.Debugf("vSphere CSI driver creating volume %s with create spec %+v", params.Spec.Name, spew.Sdump(createSpec))
 	volumeInfo, faultType, err := params.VolumeManager.CreateVolume(ctx, createSpec, nil)
 	if err != nil {
-		log.Errorf("failed to create disk %s on vCenter %q with error %+v faultType %q",
-			params.Spec.Name, params.Vcenter.Config.Host, err, faultType)
+		if cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
+			// Not an error: the caller creates a full clone instead, or fails the request when it is not allowed to.
+			log.Infof("failed to create disk %s on vCenter %q with error %+v faultType %q",
+				params.Spec.Name, params.Vcenter.Config.Host, err, faultType)
+		} else {
+			log.Errorf("failed to create disk %s on vCenter %q with error %+v faultType %q",
+				params.Spec.Name, params.Vcenter.Config.Host, err, faultType)
+		}
 		if cnsvolume.IsCnsVolumeAlreadyExistsFault(ctx, faultType) {
 			// The volume for this deterministic VolumeId exists but outside the
 			// placement scope of the current request (see IsCnsVolumeAlreadyExistsFault

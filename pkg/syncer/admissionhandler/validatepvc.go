@@ -264,7 +264,7 @@ func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admiss
 			if req.Operation == admissionv1.Update && newReq.Cmp(oldReq) > 0 && allowed {
 				if metav1.HasAnnotation(oldPVC.ObjectMeta, common.AttributeIsLinkedClone) {
 					if oldPVC.Annotations[common.AnnKeyLinkedClone] == "true" &&
-						!common.IsLinkedCloneFallback(&oldPVC) {
+						!isHonoredLinkedCloneFallback(&oldPVC) {
 						allowed = false
 						result = &metav1.Status{
 							Reason: ExpandLinkedCloneVolumeErrorMessage,
@@ -900,8 +900,13 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 		}
 
-		// should not be a second level LinkedClone
-		if metav1.HasAnnotation(sourcePVC.ObjectMeta, common.AnnKeyLinkedClone) {
+		// should not be a second level LinkedClone. A PVC that fell back to a full clone keeps its linked clone
+		// annotation, but its volume is not a linked clone: a linked clone can be created from its snapshot.
+		//
+		// The annotation only has to exist, whatever its value: pvCSI provisions a linked clone for a guest PVC that
+		// has it (IsLinkedCloneRequest), including one set to "false".
+		if metav1.HasAnnotation(sourcePVC.ObjectMeta, common.AnnKeyLinkedClone) &&
+			!isHonoredLinkedCloneFallback(sourcePVC) {
 			errMsg := fmt.Sprintf("cannot create a LinkedClone "+
 				"from a VolumeSnapshot %s/%s that is created from another LinkedClone %s/%s",
 				volumeSnapshot.Namespace, volumeSnapshot.Name, sourcePVC.Namespace, sourcePVC.Name)
@@ -917,4 +922,11 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	return &admissionv1.AdmissionResponse{
 		Allowed: true,
 	}
+}
+
+// isHonoredLinkedCloneFallback reports whether the webhooks handle the linked clone PVC as the full clone that CSI
+// created for it instead (see common.AnnKeyLinkedCloneFallback): it has the record, and the webhooks trust it
+// (honorLinkedCloneFallback).
+func isHonoredLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
+	return honorLinkedCloneFallback && common.IsLinkedCloneFallback(pvc)
 }

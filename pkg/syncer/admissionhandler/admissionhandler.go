@@ -68,6 +68,11 @@ var (
 	featureIsVACPolicyMutabilityEnabled    bool
 	featureIsVsanFileVolumeServiceEnabled  bool
 	featureIsGuestNFSVolumeEnabled         bool
+	// honorLinkedCloneFallback is whether the webhooks trust the record of a full clone created for a linked clone
+	// request (common.AnnKeyLinkedCloneFallback): a PVC that has it is not handled as a linked clone. The supervisor
+	// always trusts it, whatever its FSS common.LinkedCloneFullCloneFallback, which only gates new fallbacks. The guest
+	// cluster trusts it when that FSS is on in both pvCSI and the supervisor.
+	honorLinkedCloneFallback bool
 	// featureIsAttachedDiskSnapshotProtectionEnabled is read once at webhook startup; the
 	// webhook container restarts through late enablement when the capability turns on.
 	featureIsAttachedDiskSnapshotProtectionEnabled bool
@@ -164,6 +169,7 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 	}
 
 	if clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+		honorLinkedCloneFallback = true
 		featureGateTKGSHaEnabled = containerOrchestratorUtility.IsFSSEnabled(ctx, common.TKGsHA)
 		featureGateBlockVolumeSnapshotEnabled = containerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot)
 		featureGateByokEnabled = containerOrchestratorUtility.IsFSSEnabled(ctx, common.BYOKEncryption)
@@ -191,6 +197,7 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 			linkedCloneCapability = containerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneSupportFSS)
 		}
 		featureIsLinkedCloneSupportEnabled = linkedClonePVCSIFSS && linkedCloneCapability
+		honorLinkedCloneFallback = containerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback)
 		featureGateBlockVolumeSnapshotEnabled = containerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot)
 		featureIsGuestNFSVolumeEnabled = containerOrchestratorUtility.IsFSSEnabled(ctx, common.GuestNFSVolume)
 		vacPolicyMutabilityCapability := false

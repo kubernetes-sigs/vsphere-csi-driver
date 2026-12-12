@@ -716,6 +716,7 @@ data:
   "supports_exposing_storage_policy_attributes": "false" # same name as supervisor capability; effective only when supervisor capability is also enabled
   "vks-register-volume": "false"
   "linked-clone-support": "true"
+  "linked-clone-full-clone-fallback": "true" # effective only when the supervisor (cns-csi) FSS of the same name is also enabled; when off, pvCSI handles a full clone that the supervisor created for a linked clone request as a linked clone
   "VM_PVC_STORAGE_POLICY_MUTABILITY": "false" # paired with the supports_VM_PVC_storage_policy_mutability supervisor capability; effective only when that capability is also enabled
   "list-volumes": "false"
 kind: ConfigMap
