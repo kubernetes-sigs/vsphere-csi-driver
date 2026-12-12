@@ -95,6 +95,14 @@ func parseRelease(ctx context.Context, release string) (int, int, error) {
 	return kernel, major, nil
 }
 
+// kernelSupportsXFSBigtime returns true if the given kernel version (kernel.major, for example 6.1)
+// is 5.10 or newer, which is the first kernel version that supports the XFS bigtime and inobtcount features.
+// The version must be compared as a whole: checking the two numbers independently would treat
+// kernels like 6.1 or 6.8 as older than 5.10.
+func kernelSupportsXFSBigtime(kernel, major int) bool {
+	return kernel > 5 || (kernel == 5 && major >= 10)
+}
+
 // getDiskFormat uses 'blkid' to see if the given disk is unformatted
 func (osUtils *OsUtils) getDiskFormat(ctx context.Context, disk string) (string, error) {
 	log := logger.GetLogger(ctx)
@@ -175,7 +183,7 @@ func (osUtils *OsUtils) xfsFormatAndMount(ctx context.Context, source string, ta
 			return err
 		}
 		var args []string
-		if kernel >= 5 && major >= 10 {
+		if kernelSupportsXFSBigtime(kernel, major) {
 			args = []string{
 				source,
 			}
