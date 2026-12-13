@@ -15,13 +15,16 @@ limitations under the License.
 */
 
 // Package attachbackfill holds the attach-state backfill. It converts the existing attachment CRs
-// into PVC annotations. This file registers the field indexes that find the CRs of a PVC.
+// into PVC annotations. This file registers the field indexes that find the CRs of a PVC, and the
+// priority feed that moves the PVC of a new VolumeSnapshot to the front of the backfill queue.
 package attachbackfill
 
 import (
 	"context"
 
+	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
@@ -31,6 +34,13 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
+)
+
+const (
+	// backfillClientQPS and backfillClientBurst limit the requests of the backfill's own clients, so
+	// that the backfill cannot starve the rest of the syncer.
+	backfillClientQPS   = 20
+	backfillClientBurst = 20
 )
 
 // doneChecker reports whether the backfill has finished.
@@ -46,9 +56,10 @@ func isFeatureOn(ctx context.Context) bool {
 		orch.IsFSSEnabled(ctx, common.SharedDiskFss)
 }
 
-// Add registers the attachment field indexes with the manager. It registers nothing unless this is
-// a Supervisor, the attached-disk snapshot protection capability and the shared disk FSS are on,
-// and the backfill has not finished. Add runs before the manager starts, which is when indexes must be registered.
+// Add registers the attachment field indexes and the VolumeSnapshot priority feed with the manager.
+// It registers nothing unless this is a Supervisor, the attached-disk snapshot protection capability
+// and the shared disk FSS are on, and the backfill has not finished. Add runs before the manager
+// starts, which is when indexes must be registered.
 func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	_ *config.ConfigurationInfo, _ volumes.Manager) error {
 	ctx, log := logger.GetNewContextWithLogger()
@@ -77,7 +88,29 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	}
 	log.Infof("Registered the attach-state backfill indexes %q and %q",
 		BatchAttachmentClaimNameIndex, LegacyAttachmentVolumeNameIndex)
+
+	// The queue is shared with the workers that drain it.
+	queue := NewQueue()
+	snapClient, err := newBackfillSnapshotClient(mgr.GetConfig())
+	if err != nil {
+		log.Errorf("Failed to create the VolumeSnapshot client for the attach-state backfill. Err: %v", err)
+		return err
+	}
+	if err := mgr.Add(newSnapshotFeed(snapClient, queue)); err != nil {
+		log.Errorf("Failed to add the backfill priority feed to the manager. Err: %v", err)
+		return err
+	}
+	log.Info("Added the backfill priority feed from VolumeSnapshots")
 	return nil
+}
+
+// newBackfillSnapshotClient returns a VolumeSnapshot client with its own rate limit. The feed's
+// startup scan lists every VolumeSnapshot, so it must not share the limit of the default client.
+func newBackfillSnapshotClient(base *rest.Config) (snapclientset.Interface, error) {
+	cfg := rest.CopyConfig(base)
+	cfg.QPS = backfillClientQPS
+	cfg.Burst = backfillClientBurst
+	return snapclientset.NewForConfig(cfg)
 }
 
 // shouldRegisterIndexes decides whether the indexes are needed. They are needed only on a
