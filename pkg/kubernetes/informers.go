@@ -413,6 +413,20 @@ func (im *InformerManager) NamespaceInformerSynced() cache.InformerSynced {
 	return im.namespaceSynced
 }
 
+// PVCInformerSynced returns the HasSynced func of the shared PVC informer. The informer is taken
+// from the factory, which has its own lock, so this is safe to call while another goroutine
+// registers PVC listeners. The func reports false until the factory is started by Listen.
+func (im *InformerManager) PVCInformerSynced() cache.InformerSynced {
+	return im.informerFactory.Core().V1().PersistentVolumeClaims().Informer().HasSynced
+}
+
+// PVInformerSynced returns the HasSynced func of the shared PV informer. The informer is taken from
+// the factory, which has its own lock, so this is safe to call while another goroutine registers PV
+// listeners. The func reports false until the factory is started by Listen.
+func (im *InformerManager) PVInformerSynced() cache.InformerSynced {
+	return im.informerFactory.Core().V1().PersistentVolumes().Informer().HasSynced
+}
+
 // Listen starts the Informers and waits for every registered informer's cache to sync.
 // Only informers whose HasSynced func has been captured (via Add*Listener or Init*Informer)
 // are waited on; unregistered ones are skipped, so callers don't have to register all

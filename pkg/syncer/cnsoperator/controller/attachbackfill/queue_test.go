@@ -37,7 +37,7 @@ func drain(t *testing.T, q *Queue) []types.NamespacedName {
 		if p+b == 0 {
 			return keys
 		}
-		k, _ := q.Get()
+		k, _, _ := q.Get()
 		q.Done(k)
 		keys = append(keys, k)
 	}
@@ -85,7 +85,7 @@ func TestQueueDeduplicates(t *testing.T) {
 func TestQueueKeyAddedWhileProcessingIsQueuedByDone(t *testing.T) {
 	q := NewQueue()
 	q.AddBackground(key("a"))
-	got, _ := q.Get()
+	got, _, _ := q.Get()
 	assert.Equal(t, key("a"), got)
 
 	q.AddBackground(key("a"))
@@ -103,7 +103,7 @@ func TestQueueShutDownUnblocksGet(t *testing.T) {
 	q := NewQueue()
 	result := make(chan bool, 1)
 	go func() {
-		_, shutdown := q.Get()
+		_, _, shutdown := q.Get()
 		result <- shutdown
 	}()
 	q.ShutDown()
@@ -122,7 +122,7 @@ func TestQueueGetBlocksUntilAdd(t *testing.T) {
 	q := NewQueue()
 	result := make(chan types.NamespacedName, 1)
 	go func() {
-		k, _ := q.Get()
+		k, _, _ := q.Get()
 		result <- k
 	}()
 	q.AddBackground(key("a"))
@@ -132,4 +132,90 @@ func TestQueueGetBlocksUntilAdd(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Get did not return after an add")
 	}
+}
+
+func TestQueueGetReportsTier(t *testing.T) {
+	q := NewQueue()
+	q.AddBackground(key("b"))
+	q.AddPriority(key("p"))
+
+	k, tier, _ := q.Get()
+	assert.Equal(t, key("p"), k)
+	assert.Equal(t, tierPriority, tier)
+	k, tier, _ = q.Get()
+	assert.Equal(t, key("b"), k)
+	assert.Equal(t, tierBackground, tier)
+}
+
+func TestQueueAddAfterQueuesAfterDelay(t *testing.T) {
+	q := NewQueue()
+	q.AddAfter(key("a"), tierPriority, 20*time.Millisecond)
+
+	p, b := q.Len()
+	assert.Equal(t, 0, p+b)
+	k, tier, shutdown := q.Get()
+	assert.False(t, shutdown)
+	assert.Equal(t, key("a"), k)
+	assert.Equal(t, tierPriority, tier)
+}
+
+func TestQueueAddAfterKeepsOneTimerAndHighestTier(t *testing.T) {
+	q := NewQueue()
+	q.AddAfter(key("a"), tierBackground, 20*time.Millisecond)
+	q.AddAfter(key("a"), tierPriority, time.Hour)
+
+	k, tier, _ := q.Get()
+	assert.Equal(t, key("a"), k)
+	assert.Equal(t, tierPriority, tier)
+	q.Done(k)
+	time.Sleep(50 * time.Millisecond)
+	p, b := q.Len()
+	assert.Equal(t, 0, p+b, "the key must be queued only once")
+}
+
+func TestQueueExplicitAddPreemptsDelayedAdd(t *testing.T) {
+	q := NewQueue()
+	q.AddAfter(key("a"), tierBackground, 30*time.Millisecond)
+	q.AddPriority(key("a"))
+
+	p, b := q.Len()
+	assert.Equal(t, 1, p)
+	assert.Equal(t, 0, b)
+	k, _, _ := q.Get()
+	q.Done(k)
+	time.Sleep(60 * time.Millisecond)
+	p, b = q.Len()
+	assert.Equal(t, 0, p+b, "the cancelled timer must not queue the key again")
+}
+
+func TestQueueAddAfterIgnoredAfterShutDown(t *testing.T) {
+	q := NewQueue()
+	q.AddAfter(key("a"), tierBackground, 10*time.Millisecond)
+	q.ShutDown()
+	q.AddAfter(key("b"), tierBackground, 10*time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+
+	p, b := q.Len()
+	assert.Equal(t, 0, p+b)
+}
+
+func TestQueueAddAfterMergesIntoAddWhileProcessing(t *testing.T) {
+	q := NewQueue()
+	q.AddBackground(key("a"))
+	k, _, _ := q.Get()
+	// A snapshot asks for the key while the worker holds it, then the worker asks for a retry.
+	q.AddPriority(k)
+	q.AddAfter(k, tierBackground, time.Hour)
+	q.Done(k)
+
+	q.mu.Lock()
+	timers := len(q.delayed)
+	q.mu.Unlock()
+	assert.Equal(t, 0, timers, "the retry must not start a second timer")
+	k, tier, _ := q.Get()
+	assert.Equal(t, key("a"), k)
+	assert.Equal(t, tierPriority, tier)
+	q.Done(k)
+	p, b := q.Len()
+	assert.Equal(t, 0, p+b, "the key must be queued only once")
 }
