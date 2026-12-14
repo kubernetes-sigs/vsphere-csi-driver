@@ -72,12 +72,7 @@ import (
 var (
 	backOffDuration         map[types.NamespacedName]time.Duration
 	backOffDurationMapMutex = sync.Mutex{}
-	// Per volume lock for concurrent access to PVCs.
-	// Keys are strings representing namespace + PVC name.
-	// Values are individual sync.Mutex locks that need to be held
-	// to make updates to the PVC on the API server.
-	VolumeLock            *sync.Map
-	isCSIBackupAPIEnabled bool
+	isCSIBackupAPIEnabled   bool
 )
 
 const (
@@ -219,7 +214,6 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 		return err
 	}
 
-	VolumeLock = &sync.Map{}
 	backOffDuration = make(map[types.NamespacedName]time.Duration)
 	return nil
 }
@@ -907,7 +901,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	// per PVC (see addPvcFinalizer), so PVCs are processed concurrently (up to
 	// maxConcurrentPVCFinalizers at a time) to keep this from scaling linearly
 	// with the number of disks attached to a VM. Each PVC holds its own
-	// VolumeLock and the API calls are independent, so this is safe.
+	// PVC lock and the API calls are independent, so this is safe.
 	type attachStatusResult struct {
 		volumeName   string
 		pvcName      string

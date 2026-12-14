@@ -44,6 +44,7 @@ import (
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/pvclock"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
@@ -135,7 +136,7 @@ func trimMessage(err error) error {
 // Volume status is updated to detached on success or detach-failed on error.
 //
 // PVCs are processed concurrently (up to maxConcurrentPVCFinalizers at a time)
-// because each PVC holds its own VolumeLock and the API calls are independent.
+// because each PVC holds its own lock and the API calls are independent.
 // All PVCs are attempted even if some fail; the first error is returned so the
 // caller can retry the remaining failures on the next reconcile.
 func removePvcProtectionFinalizersForTrackedPVCs(ctx context.Context,
@@ -1609,18 +1610,7 @@ func addPvcFinalizer(ctx context.Context, client client.Client,
 	log := logger.GetLogger(ctx)
 
 	// Acquire lock on PVC
-	namespacedVolumeName := namespace + "/" + pvcName
-	actual, _ := VolumeLock.LoadOrStore(namespacedVolumeName, &sync.Mutex{})
-	instanceLock, ok := actual.(*sync.Mutex)
-	if !ok {
-		return fmt.Errorf("failed to cast lock for PVC: %s", namespacedVolumeName)
-	}
-	instanceLock.Lock()
-	log.Infof("Acquired lock for PVC %s", namespacedVolumeName)
-	defer func() {
-		instanceLock.Unlock()
-		log.Infof("Released lock for PVC %s", namespacedVolumeName)
-	}()
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
 
 	// Get PVC object from informer cache
 	pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, namespace)
@@ -1667,19 +1657,8 @@ func removePvcFinalizer(ctx context.Context, patchClient client.Client,
 	pvcName string, namespace string, vmInstanceUUID string) error {
 	log := logger.GetLogger(ctx)
 
-	namespacedVolumeName := namespace + "/" + pvcName
 	// Acquire lock on PVC
-	actual, _ := VolumeLock.LoadOrStore(namespacedVolumeName, &sync.Mutex{})
-	instanceLock, ok := actual.(*sync.Mutex)
-	if !ok {
-		return fmt.Errorf("failed to cast lock for PVC: %s", namespacedVolumeName)
-	}
-	instanceLock.Lock()
-	log.Infof("Acquired lock for PVC %s", namespacedVolumeName)
-	defer func() {
-		instanceLock.Unlock()
-		log.Infof("Released lock for PVC %s", namespacedVolumeName)
-	}()
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
 
 	// Get PVC object from informer cache
 	pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, namespace)
@@ -1766,8 +1745,6 @@ func removePvcFinalizer(ctx context.Context, patchClient client.Client,
 
 	log.Infof("Successfully removed finalizer %s from PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvc.Name)
 
-	// Remove this PVC from volume lock store.
-	VolumeLock.Delete(namespacedVolumeName)
 	return nil
 }
 

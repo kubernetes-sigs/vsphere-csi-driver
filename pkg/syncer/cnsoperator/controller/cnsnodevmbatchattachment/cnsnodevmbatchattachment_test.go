@@ -179,8 +179,6 @@ func setTestEnvironment(testCnsNodeVMBatchAttachment *v1alpha1.CnsNodeVMBatchAtt
 		WithObjects(vm1).
 		Build()
 
-	VolumeLock = &sync.Map{}
-
 	fakeClient := fake.NewClientBuilder().
 		WithStatusSubresource(cnsNodeVmBatchAttachment).
 		WithScheme(s).
@@ -1151,7 +1149,6 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-	VolumeLock = &sync.Map{}
 	// ---------------------------------------
 	// Run function
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient,
@@ -1233,7 +1230,6 @@ func TestRemovePvcFinalizer_WhenPVCIsPresent(t *testing.T) {
 		},
 	)
 
-	VolumeLock = &sync.Map{}
 	// ---------------------------------------
 	// Run function
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
@@ -2202,8 +2198,6 @@ func TestRemovePvcFinalizer_WhenCnsNodeVmAttachmentExists(t *testing.T) {
 	patches.ApplyFunc(pvcHasUsedByAnnotaion, func(ctx context.Context, pvc *v1.PersistentVolumeClaim) bool {
 		return false // last VM
 	})
-
-	VolumeLock = &sync.Map{}
 
 	// Call removePvcFinalizer
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)

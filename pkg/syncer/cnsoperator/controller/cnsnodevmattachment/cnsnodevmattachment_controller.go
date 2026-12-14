@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	csifault "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/pvclock"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -177,6 +178,7 @@ func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 		nodeManager:      cnsnode.GetManager(ctx),
 		recorder:         recorder,
 		cbtClient:        cbtClient,
+		apiReader:        mgr.GetAPIReader(),
 	}
 }
 
@@ -209,7 +211,10 @@ var _ reconcile.Reconciler = &ReconcileCnsNodeVMAttachment{}
 type ReconcileCnsNodeVMAttachment struct {
 	// This client, initialized using mgr.Client() above, is a split client
 	// that reads objects from the cache and writes to the apiserver
-	client           client.Client
+	client client.Client
+	// apiReader reads straight from the API server, bypassing the cache. It is used
+	// where a stale cached PVC could lead to a wrong finalizer decision.
+	apiReader        client.Reader
 	scheme           *runtime.Scheme
 	configInfo       *config.ConfigurationInfo
 	volumeManager    volumes.Manager
@@ -310,7 +315,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 			}
 			if !cnsPvcFinalizerExists {
 				// DeepCopy: pvc is a cache-owned object, not safe to mutate directly.
-				faulttype, err := addFinalizerToPVC(internalCtx, r.client, pvc.DeepCopy())
+				faulttype, err := addFinalizerToPVC(internalCtx, r.client, r.apiReader, pvc.DeepCopy())
 				if err != nil {
 					msg := fmt.Sprintf("failed to add %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -504,7 +509,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 			}
 			if !cnsPvcFinalizerExists {
 				// DeepCopy: pvc is a cache-owned object, not safe to mutate directly.
-				_, err = addFinalizerToPVC(internalCtx, r.client, pvc.DeepCopy())
+				_, err = addFinalizerToPVC(internalCtx, r.client, r.apiReader, pvc.DeepCopy())
 				if err != nil {
 					msg := fmt.Sprintf("failed to add %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 						cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -629,7 +634,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				}
 				var faulttype string
 				if !pvcDeleted {
-					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, pvc)
+					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
 					if err != nil {
 						msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 							cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -675,7 +680,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				if cnsvsphere.IsManagedObjectNotFound(detachErr, nodeVM.VirtualMachine.Reference()) {
 					msg := fmt.Sprintf("Found a managed object not found fault for vm: %+v", nodeVM)
 					if !pvcDeleted {
-						faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, pvc)
+						faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
 						if err != nil {
 							msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 								cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -702,7 +707,7 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				instance.Status.Error = detachErr.Error()
 			} else {
 				if !pvcDeleted {
-					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, pvc)
+					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
 					if err != nil {
 						msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 							cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -851,7 +856,7 @@ func removeFinalizerFromCRDInstance(ctx context.Context,
 
 // addFinalizerToPVC will add the CNS Finalizer, cns.vmware.com/pvc-protection,
 // from a given PersistentVolumeClaim.
-func addFinalizerToPVC(ctx context.Context, client client.Client,
+func addFinalizerToPVC(ctx context.Context, client client.Client, apiReader client.Reader,
 	pvc *v1.PersistentVolumeClaim) (string, error) {
 	log := logger.GetLogger(ctx)
 	// original must be captured before mutating pvc.Finalizers below, otherwise
@@ -861,7 +866,7 @@ func addFinalizerToPVC(ctx context.Context, client client.Client,
 	pvc.Finalizers = append(pvc.Finalizers, cnsoptypes.CNSPvcFinalizer)
 	log.Infof("Adding %q finalizer on PersistentVolumeClaim: %q on namespace: %q",
 		cnsoptypes.CNSPvcFinalizer, pvc.Name, pvc.Namespace)
-	faulttype, err := updateSVPVC(ctx, client, original, pvc, false)
+	faulttype, err := updateSVPVC(ctx, client, apiReader, original, pvc, false)
 	if err != nil {
 		log.Errorf("failed to update PersistentVolumeClaim: %q on namespace: %q. Error: %+v",
 			pvc.Name, pvc.Namespace, err)
@@ -890,10 +895,28 @@ func pvcHasUsedByAnnotaion(ctx context.Context, pvc *v1.PersistentVolumeClaim) b
 }
 
 // removeFinalizerFromPVC will remove the CNS Finalizer, cns.vmware.com/pvc-protection,
-// from a given PersistentVolumeClaim.
-func removeFinalizerFromPVC(ctx context.Context, client client.Client,
+// from a given PersistentVolumeClaim. It holds the PVC lock and decides from a copy read
+// from the API server, because the PVC passed in comes from the informer cache and can
+// miss a usedby annotation that the batch attach controller has just written.
+// The finalizer is removed on pvc, so callers see the change.
+func removeFinalizerFromPVC(ctx context.Context, client client.Client, apiReader client.Reader,
 	pvc *v1.PersistentVolumeClaim) (string, error) {
 	log := logger.GetLogger(ctx)
+
+	defer pvclock.LockPVC(ctx, pvc.Namespace, pvc.Name)()
+
+	latest := &v1.PersistentVolumeClaim{}
+	err := apiReader.Get(ctx, k8stypes.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, latest)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Infof("PersistentVolumeClaim: %q on namespace: %q not found. Returning nil", pvc.Name, pvc.Namespace)
+			return "", nil
+		}
+		log.Errorf("failed to get PersistentVolumeClaim: %q on namespace: %q from the API server. Error: %+v",
+			pvc.Name, pvc.Namespace, err)
+		return csifault.CSIApiServerOperationFault, err
+	}
+	latest.DeepCopyInto(pvc)
 
 	// Before proceeding with finalizer removal, check if PVC has any used-by annotations
 	if pvcHasUsedByAnnotaion(ctx, pvc) {
@@ -920,7 +943,7 @@ func removeFinalizerFromPVC(ctx context.Context, client client.Client,
 			cnsoptypes.CNSPvcFinalizer, pvc.Name, pvc.Namespace)
 		return "", nil
 	}
-	faulttype, err := updateSVPVC(ctx, client, original, pvc, true)
+	faulttype, err := updateSVPVC(ctx, client, apiReader, original, pvc, true)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Infof("PersistentVolumeClaim: %q on namespace: %q not found. Returning nil", pvc.Name, pvc.Namespace)
@@ -937,7 +960,7 @@ func removeFinalizerFromPVC(ctx context.Context, client client.Client,
 // original must be a copy of pvc taken before the caller mutated its
 // Finalizers, so that the merge patch computed against pvc actually reflects
 // the finalizer add/remove.
-func updateSVPVC(ctx context.Context, client client.Client,
+func updateSVPVC(ctx context.Context, client client.Client, apiReader client.Reader,
 	original, pvc *v1.PersistentVolumeClaim, removeCnsPvcFinalizer bool) (string, error) {
 	log := logger.GetLogger(ctx)
 	err := k8s.PatchObject(ctx, client, original, pvc)
@@ -947,8 +970,9 @@ func updateSVPVC(ctx context.Context, client client.Client,
 				"Reapplying changes to the latest SV PVC object.", pvc.Name, pvc.Namespace)
 
 			// Fetch the latest pvc object from the API server and apply changes on top of it.
+			// The cached client could return the same stale copy that caused the conflict.
 			latestPVCObject := &v1.PersistentVolumeClaim{}
-			err = client.Get(ctx, k8stypes.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, latestPVCObject)
+			err = apiReader.Get(ctx, k8stypes.NamespacedName{Name: pvc.Name, Namespace: pvc.Namespace}, latestPVCObject)
 			if err != nil {
 				log.Errorf("Error fetching the SV PVC with name: %q on namespace: %q. Err: %+v",
 					pvc.Name, pvc.Namespace, err)

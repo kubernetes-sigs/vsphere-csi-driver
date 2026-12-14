@@ -150,8 +150,9 @@ func TestReconcileDetachWithVolumeIDFallback(t *testing.T) {
 
 	// Create reconciler with properly configured vCenter config
 	r := &ReconcileCnsNodeVMAttachment{
-		client: fakeClient,
-		scheme: s,
+		client:    fakeClient,
+		apiReader: fakeClient,
+		scheme:    s,
 		configInfo: config.NewConfigurationInfo(&config.Config{
 			VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{
 				commontypes.NewFQDN("test-vc"): {
@@ -288,8 +289,9 @@ func TestReconcileDetachWithVolumeIDFallbackFailure(t *testing.T) {
 
 	// Create reconciler with properly configured vCenter config
 	r := &ReconcileCnsNodeVMAttachment{
-		client: fakeClient,
-		scheme: s,
+		client:    fakeClient,
+		apiReader: fakeClient,
+		scheme:    s,
 		configInfo: config.NewConfigurationInfo(&config.Config{
 			VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{
 				commontypes.NewFQDN("test-vc"): {
@@ -391,9 +393,10 @@ func TestUpdateErrorOnInstanceToDisallowAttach(t *testing.T) {
 
 	// Create reconciler
 	r := &ReconcileCnsNodeVMAttachment{
-		client:   fakeClient,
-		recorder: record.NewFakeRecorder(10),
-		scheme:   s,
+		client:    fakeClient,
+		apiReader: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+		scheme:    s,
 	}
 
 	backOffDuration = make(map[k8stypes.NamespacedName]time.Duration)
@@ -974,7 +977,7 @@ func TestRemoveFinalizerFromPVCWithUsedByAnnotations(t *testing.T) {
 				Build()
 
 			// Call removeFinalizerFromPVC
-			faultType, err := removeFinalizerFromPVC(ctx, fakeClient, pvc)
+			faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
 
 			// Should never return an error
 			assert.NoError(t, err)
@@ -1033,7 +1036,7 @@ func TestRemoveFinalizerFromPVCPersistsToAPIServer(t *testing.T) {
 		WithObjects(pvc).
 		Build()
 
-	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, pvc)
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
 	require.NoError(t, err)
 	assert.Empty(t, faultType)
 
@@ -1045,6 +1048,57 @@ func TestRemoveFinalizerFromPVCPersistsToAPIServer(t *testing.T) {
 	assert.NotContains(t, persisted.Finalizers, cnsoptypes.CNSPvcFinalizer,
 		"finalizer must be removed on the API server, not just on the in-memory object")
 	assert.Contains(t, persisted.Finalizers, "other-finalizer")
+}
+
+// TestRemoveFinalizerFromPVCUsesAPIServerCopy checks that the decision comes from the
+// API server copy: the caller's (cached) PVC has no usedby annotation, but the stored
+// PVC does, so the finalizer must stay.
+func TestRemoveFinalizerFromPVCUsesAPIServerCopy(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+
+	stored := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-pvc-stale-cache",
+			Namespace:   "test-ns",
+			Annotations: map[string]string{"cns.vmware.com/usedby-vm-12345": ""},
+			Finalizers:  []string{cnsoptypes.CNSPvcFinalizer},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stored).Build()
+
+	cached := stored.DeepCopy()
+	cached.Annotations = nil
+
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, cached)
+	require.NoError(t, err)
+	assert.Empty(t, faultType)
+
+	persisted := &v1.PersistentVolumeClaim{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(stored), persisted))
+	assert.Contains(t, persisted.Finalizers, cnsoptypes.CNSPvcFinalizer,
+		"finalizer must stay while the API server copy has a usedby annotation")
+}
+
+// TestRemoveFinalizerFromPVCNotFoundOnAPIServer checks that a PVC that is gone from the
+// API server is treated as already done.
+func TestRemoveFinalizerFromPVCNotFoundOnAPIServer(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	pvc := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "gone-pvc",
+			Namespace:  "test-ns",
+			Finalizers: []string{cnsoptypes.CNSPvcFinalizer},
+		},
+	}
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
+	require.NoError(t, err)
+	assert.Empty(t, faultType)
 }
 
 // TestAddFinalizerToPVCPersistsToAPIServer is the add-path counterpart of
@@ -1069,7 +1123,7 @@ func TestAddFinalizerToPVCPersistsToAPIServer(t *testing.T) {
 		WithObjects(pvc).
 		Build()
 
-	faultType, err := addFinalizerToPVC(ctx, fakeClient, pvc)
+	faultType, err := addFinalizerToPVC(ctx, fakeClient, fakeClient, pvc)
 	require.NoError(t, err)
 	assert.Empty(t, faultType)
 
