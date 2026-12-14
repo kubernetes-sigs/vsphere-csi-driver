@@ -3543,8 +3543,9 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 		volSizeBytes := int64(req.GetCapacityRange().GetRequiredBytes())
 		volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
 		var (
-			faultType     string
-			cnsVolumeInfo *cnsvolumeinfov1alpha1.CNSVolumeInfo
+			faultType      string
+			expandedSizeMB int64
+			cnsVolumeInfo  *cnsvolumeinfov1alpha1.CNSVolumeInfo
 		)
 		if isPodVMOnStretchSupervisorFSSEnabled {
 			cnsVolumeInfo, err = volumeInfoService.GetVolumeInfoForVolumeID(ctx, volumeID)
@@ -3559,7 +3560,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			if isVMPVCStoragePolicyMutabilityEnabled {
 				vacName = cnsVolumeInfo.Spec.VolumeAttributeClassName
 			}
-			faultType, err = common.ExpandVolumeUtil(ctx, c.manager.VcenterManager,
+			faultType, expandedSizeMB, err = common.ExpandVolumeUtilWithCapacity(ctx, c.manager.VcenterManager,
 				c.manager.VcenterConfig.Host, c.manager.VolumeManager, volumeID, volSizeMB,
 				&cnsvolume.ExpandVolumeExtraParams{
 					StorageClassName:                     cnsVolumeInfo.Spec.StorageClassName,
@@ -3570,12 +3571,18 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 					IsPodVMOnStretchSupervisorFSSEnabled: isPodVMOnStretchSupervisorFSSEnabled,
 				})
 		} else {
-			faultType, err = common.ExpandVolumeUtil(ctx, c.manager.VcenterManager,
+			faultType, expandedSizeMB, err = common.ExpandVolumeUtilWithCapacity(ctx, c.manager.VcenterManager,
 				c.manager.VcenterConfig.Host, c.manager.VolumeManager, volumeID, volSizeMB, nil)
 		}
 		if err != nil {
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to expand volume: %+q to size: %d err %+v", volumeID, volSizeMB, err)
+		}
+		// A legacy file share that CNS already holds at a larger size than requested keeps that size.
+		// Report it, and record it in CNSVolumeInfo, instead of the smaller requested size.
+		capacityBytes := volSizeBytes
+		if expandedSizeMB != volSizeMB {
+			capacityBytes = expandedSizeMB * common.MbInBytes
 		}
 
 		// For filesystem block volumes always set nodeExpansionRequired to true, even if requested size is
@@ -3591,7 +3598,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			// Increase capacity in CNSVolumeInfo instance.
 			patch := map[string]interface{}{
 				"spec": map[string]interface{}{
-					"capacity": volSizeBytes,
+					"capacity": capacityBytes,
 				},
 			}
 			patchBytes, err := json.Marshal(patch)
@@ -3608,7 +3615,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 		}
 
 		resp := &csi.ControllerExpandVolumeResponse{
-			CapacityBytes:         int64(units.FileSize(volSizeMB * common.MbInBytes)),
+			CapacityBytes:         int64(units.FileSize(expandedSizeMB * common.MbInBytes)),
 			NodeExpansionRequired: nodeExpansionRequired,
 		}
 		return resp, "", nil
