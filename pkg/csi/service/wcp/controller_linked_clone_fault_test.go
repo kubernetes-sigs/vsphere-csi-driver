@@ -578,6 +578,28 @@ func TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff(t *testing.T) {
 		}
 	})
 
+	t.Run("capability read timeout returns Unavailable without recording a decision", func(t *testing.T) {
+		client := useLinkedClonePVC(t, ct, nil)
+		scripted, infos := scriptCreateVolume(t, ct, client, typed)
+		original := ct.controller.capabilitiesClient
+		t.Cleanup(func() { ct.controller.capabilitiesClient = original })
+		ct.controller.capabilitiesClient = ctrlfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey,
+				ctrlclient.Object, ...ctrlclient.GetOption) error {
+				return apierrors.NewTimeoutError("capability lookup", 0)
+			},
+		}).Build()
+		_, faultType, err := ct.controller.createBlockVolume(ctx, newRequest("pvc-"+uuid.New().String()), true,
+			clusterComputeResourceMoIds)
+		if status.Code(err) != codes.Unavailable || faultType != csifault.CSIInternalFault {
+			t.Fatalf("unexpected failure: %s, %v", faultType, err)
+		}
+		if len(scripted.calls) != 1 || !scripted.calls[0].linkedClone || fallbackRecordedOn(t, client) ||
+			len(infos.linkedClone) != 0 {
+			t.Fatalf("unexpected fallback on timeout: %+v", scripted.calls)
+		}
+	})
+
 	t.Run("the fallback was recorded before it was switched off: a full clone is created at once", func(t *testing.T) {
 		client := useLinkedClonePVC(t, ct, map[string]string{common.AnnKeyLinkedCloneFallback: "true"})
 		scripted, infos := scriptCreateVolume(t, ct, client, fullClone)
@@ -754,18 +776,20 @@ func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
 			},
 		}).Build()
 	c := &controller{capabilitiesClient: client}
-	if c.supportsLinkedCloneFallback(ctx) {
-		t.Fatal("missing Capabilities object enabled fallback")
+	checkCapability := func(want bool) {
+		t.Helper()
+		if got, err := c.supportsLinkedCloneFallback(ctx); err != nil || got != want {
+			t.Fatalf("fallback capability = %t, %v, want %t, nil", got, err, want)
+		}
 	}
+	checkCapability(false) // Missing Capabilities object.
 	capabilities := &wcpcapv1alpha1.Capabilities{
 		ObjectMeta: metav1.ObjectMeta{Name: common.WCPCapabilitiesCRName},
 	}
 	if err := client.Create(ctx, capabilities); err != nil {
 		t.Fatal(err)
 	}
-	if c.supportsLinkedCloneFallback(ctx) {
-		t.Fatal("missing capability enabled fallback")
-	}
+	checkCapability(false) // Missing capability key.
 	for _, enabled := range []bool{true, false, true} {
 		capabilities.Status.Supervisor = map[wcpcapv1alpha1.CapabilityName]wcpcapv1alpha1.CapabilityStatus{
 			common.SupportsCnsLinkedCloneNotSupportedFault: {Activated: enabled},
@@ -773,15 +797,11 @@ func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
 		if err := client.Status().Update(ctx, capabilities); err != nil {
 			t.Fatal(err)
 		}
-		if got := c.supportsLinkedCloneFallback(ctx); got != enabled {
-			t.Fatalf("fallback capability = %t, want %t", got, enabled)
-		}
+		checkCapability(enabled)
 	}
 	timeoutNextRead = true
-	if c.supportsLinkedCloneFallback(ctx) {
-		t.Fatal("failed Capabilities read enabled fallback")
+	if enabled, err := c.supportsLinkedCloneFallback(ctx); enabled || !apierrors.IsTimeout(err) {
+		t.Fatalf("expected a disabled result with the read timeout, got %t, %v", enabled, err)
 	}
-	if !c.supportsLinkedCloneFallback(ctx) {
-		t.Fatal("fallback did not recover after the temporary Capabilities read failure")
-	}
+	checkCapability(true)
 }

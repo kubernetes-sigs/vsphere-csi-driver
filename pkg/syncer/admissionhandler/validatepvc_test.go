@@ -1911,6 +1911,15 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
+			name:     "a linked clone without request metadata cannot be expanded",
+			linkedPV: true,
+		},
+		{
+			name:        "a historical fallback without request metadata can be expanded",
+			annotations: map[string]string{common.AnnKeyLinkedCloneFallback: "true"},
+			linkedPV:    true, verifiedPV: true, expectedAllowed: true,
+		},
+		{
 			name:            "a linked clone PVC with fast-provisioning false cannot be expanded",
 			annotations:     map[string]string{common.AnnKeyLinkedClone: "false"},
 			linkedPV:        true,
@@ -1986,6 +1995,35 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 		})
 	}
 
+	t.Run("snapshot API unavailable", func(t *testing.T) {
+		original := newSnapshotterClient
+		t.Cleanup(func() { newSnapshotterClient = original })
+		newSnapshotterClient = func(context.Context) (snapshotterClientSet.Interface, error) {
+			return nil, errors.New("snapshot API unavailable")
+		}
+		req := expandRequest(t, map[string]string{common.AnnKeyLinkedClone: "true"})
+		useFakeK8sClient(t, testGuestClonePV("pvc", true))
+		for _, guest := range []bool{true, false} {
+			resp := validatePVCForCluster(context.Background(), req, guest)
+			require.False(t, resp.Allowed)
+			assert.Equal(t, metav1.StatusReason(ExpandLinkedCloneVolumeErrorMessage), resp.Result.Reason)
+		}
+		useFakeK8sClient(t, testGuestClonePV("pvc", false))
+		assert.True(t, validatePVCForCluster(context.Background(), expandRequest(t, nil), true).Allowed)
+	})
+
+	t.Run("supervisor expansion", func(t *testing.T) {
+		for _, record := range []string{"", "false", "true"} {
+			annotations := map[string]string{common.AnnKeyLinkedClone: "true"}
+			if record != "" {
+				annotations[common.AnnKeyLinkedCloneFallback] = record
+			}
+			resp := validatePVC(context.Background(), expandRequest(t, annotations))
+			assert.Equal(t, record == "true", resp.Allowed, "fallback record %q", record)
+		}
+		assert.True(t, validatePVC(context.Background(), expandRequest(t, nil)).Allowed)
+	})
+
 	t.Run("guest metadata-only updates", func(t *testing.T) {
 		annotated := expandRequest(t, map[string]string{common.AnnKeyLinkedClone: "false"}).OldObject
 		ordinary := expandRequest(t, nil).OldObject
@@ -2043,6 +2081,11 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 		{
 			name:            "the source PVC is not a linked clone",
 			expectedAllowed: true,
+		},
+		{
+			name:                 "the source is a linked clone without request metadata",
+			linkedPV:             true,
+			expectedMessageMatch: "cannot create a LinkedClone",
 		},
 		{
 			name:                 "the source PVC is a linked clone",

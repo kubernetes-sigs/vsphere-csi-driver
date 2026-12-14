@@ -3591,7 +3591,12 @@ func pvAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 	if pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID] == "" {
 		return
 	}
-	if _, err := reconcileGuestLinkedClonePV(ctx, metadataSyncer.guestClient, pv, nil, nil); err != nil {
+	namespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	if err != nil {
+		log.Warnf("PVAdded: cannot verify fallback for PV %s: %v", pv.Name, err)
+	}
+	if err := protectGuestLinkedCloneSnapshot(ctx, metadataSyncer.guestClient, metadataSyncer.supervisorClient,
+		namespace, pv); err != nil {
 		log.Warnf("PVAdded: %v", err)
 	}
 }

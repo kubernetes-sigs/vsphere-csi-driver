@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,11 +35,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
-	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco/k8sorchestrator"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
@@ -60,7 +61,7 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 		source, err := claims.Create(ctx, fallbackClaimSpec(sc, resource.MustParse("2Gi"), ""), metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 		ginkgo.DeferCleanup(claims.Delete, source.Name, metav1.DeleteOptions{})
-		sourcePVs, err := fpv.WaitForPVClaimBoundPhase(ctx, client,
+		sourcePVs, err := WaitForPVClaimBoundPhase(ctx, client,
 			[]*v1.PersistentVolumeClaim{source}, framework.ClaimProvisionTimeout)
 		framework.ExpectNoError(err)
 
@@ -68,14 +69,16 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 		clone, err := claims.Create(ctx, fallbackClaimSpec(sc, resource.MustParse("2Gi"), snapshot.Name),
 			metav1.CreateOptions{})
 		framework.ExpectNoError(err)
-		ginkgo.DeferCleanup(claims.Delete, clone.Name, metav1.DeleteOptions{})
 
 		if GetBoolEnvVarOrDefault("LINKED_CLONE_FALLBACK_CAPABILITY_DISABLED", false) {
 			verifyLinkedCloneRejection(ctx, client, clone, source, sourcePVs[0])
 			return
 		}
 
-		_, err = fpv.WaitForPVClaimBoundPhase(ctx, client,
+		ginkgo.DeferCleanup(claims.Delete, clone.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &clone.UID},
+		})
+		_, err = WaitForPVClaimBoundPhase(ctx, client,
 			[]*v1.PersistentVolumeClaim{clone}, framework.ClaimProvisionTimeout)
 		framework.ExpectNoError(err)
 		pv := verifyFallbackVolume(ctx, admin, client, namespace, clone.Name, false)
@@ -113,6 +116,20 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 func verifyLinkedCloneRejection(ctx context.Context, client clientset.Interface,
 	clone, source *v1.PersistentVolumeClaim, sourcePV *v1.PersistentVolume) {
 	supervisorClient, supervisorNamespace, supervisorName := client, clone.Namespace, clone.Name
+	var observed *v1.PersistentVolumeClaim
+	ginkgo.DeferCleanup(func(ctx context.Context) {
+		// Stop guest provisioning before cleaning up a pending Supervisor claim.
+		err := client.CoreV1().PersistentVolumeClaims(clone.Namespace).Delete(ctx, clone.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &clone.UID},
+		})
+		if !apierrors.IsNotFound(err) {
+			framework.ExpectNoError(err)
+			framework.ExpectNoError(common.WaitForPVCDeleted(ctx, client, clone.Name, clone.Namespace, pollTimeout))
+		}
+		if guestCluster && observed != nil {
+			framework.ExpectNoError(cleanupRejectedSupervisorClaim(ctx, supervisorClient, observed))
+		}
+	})
 	if guestCluster {
 		supervisorClient, supervisorNamespace = getSvcClientAndNamespace()
 		prefix, ok := strings.CutSuffix(sourcePV.Spec.CSI.VolumeHandle, string(source.UID))
@@ -129,6 +146,10 @@ func verifyLinkedCloneRejection(ctx context.Context, client clientset.Interface,
 			if err != nil {
 				return false, err
 			}
+			if observed == nil {
+				observed = pvc
+			}
+			gomega.Expect(pvc.UID).To(gomega.Equal(observed.UID))
 			gomega.Expect(pvc.Status.Phase).NotTo(gomega.Equal(v1.ClaimBound))
 			gomega.Expect(pvc.Annotations).NotTo(gomega.HaveKey(common.AnnKeyLinkedCloneFallback))
 			events, err := supervisorClient.CoreV1().Events(supervisorNamespace).List(ctx, metav1.ListOptions{
@@ -150,6 +171,45 @@ func verifyLinkedCloneRejection(ctx context.Context, client clientset.Interface,
 	framework.ExpectNoError(err)
 	gomega.Expect(current.Status.Phase).To(gomega.Equal(v1.ClaimPending))
 	gomega.Expect(current.Annotations).NotTo(gomega.HaveKey(common.AnnKeyLinkedCloneFallback))
+}
+
+// No guest PV exists for the rejected request, so DeleteVolume may never
+// run. Only clean up the original unbound claim, even if its name is reused.
+func cleanupRejectedSupervisorClaim(ctx context.Context, client clientset.Interface,
+	observed *v1.PersistentVolumeClaim) error {
+	claims := client.CoreV1().PersistentVolumeClaims(observed.Namespace)
+	return wait.PollUntilContextTimeout(ctx, poll, pollTimeout, true, func(ctx context.Context) (bool, error) {
+		pvc, err := claims.Get(ctx, observed.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if pvc.UID != observed.UID {
+			return true, nil
+		}
+		if pvc.Status.Phase != v1.ClaimPending || pvc.Spec.VolumeName != "" {
+			// Leave a bound volume to the normal guest reclaim path.
+			return false, nil
+		}
+		if pvc.DeletionTimestamp == nil {
+			err = claims.Delete(ctx, pvc.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+				UID: &observed.UID, ResourceVersion: &pvc.ResourceVersion,
+			}})
+		} else if i := slices.Index(pvc.Finalizers, cnsoperatortypes.CNSVolumeFinalizer); i >= 0 {
+			// Mirror pvCSI DeleteVolume for this test claim only.
+			pvc.Finalizers = slices.Delete(pvc.Finalizers, i, i+1)
+			_, err = claims.Update(ctx, pvc, metav1.UpdateOptions{})
+		}
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if apierrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, err
+	})
 }
 
 func fallbackClaimSpec(sc string, size resource.Quantity, snapshot string) *v1.PersistentVolumeClaim {
@@ -263,7 +323,7 @@ func verifyFallbackVolumeOperations(ctx context.Context, admin, client clientset
 	framework.ExpectNoError(err, "linked clone request from a snapshot of the fallback volume")
 	if provisionChild {
 		ginkgo.DeferCleanup(claims.Delete, child.Name, metav1.DeleteOptions{})
-		_, err = fpv.WaitForPVClaimBoundPhase(ctx, client,
+		_, err = WaitForPVClaimBoundPhase(ctx, client,
 			[]*v1.PersistentVolumeClaim{child}, framework.ClaimProvisionTimeout)
 		framework.ExpectNoError(err)
 		verifyFallbackVolume(ctx, admin, client, namespace, child.Name, false)

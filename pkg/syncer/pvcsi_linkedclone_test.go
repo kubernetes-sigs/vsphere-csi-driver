@@ -47,6 +47,7 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 		missingRequest bool
 		wrongLabel     bool
 		replayFirst    bool
+		readFailure    bool
 		sharedSnapshot bool
 		badUID         bool
 		pending        bool
@@ -65,6 +66,13 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			verified: true, wantLabel: "snapshot"},
 		{name: "PV add preserves protection with a stale marker", guestMark: "true", pvMark: "true",
 			replayFirst: true, verified: true, wantLabel: "snapshot"},
+		{name: "PV add restores missing protection with stale markers", guestMark: "true", pvMark: "true",
+			missingLabel: true, replayFirst: true, verified: true, wantLabel: "snapshot"},
+		{name: "PV add corrects the dependency when verification fails", supervisorMark: "true",
+			pvMark: "true", wrongLabel: true, replayFirst: true, readFailure: true,
+			verified: true, wantGuestMark: "true", wantPVMark: "true"},
+		{name: "PV add protects until the supervisor PVC binds", pvMark: "true", supervisorMark: "true",
+			missingLabel: true, replayFirst: true, pending: true, wantPVMark: "true", wantLabel: "snapshot"},
 		{name: "repair missing protection without fallback records", missingLabel: true,
 			verified: true, wantLabel: "snapshot"},
 		{name: "repair incorrect protection without fallback records", wrongLabel: true,
@@ -98,7 +106,7 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 				Status: v1.PersistentVolumeStatus{Phase: v1.VolumeBound},
 			}
 			sv := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: pv.Spec.CSI.VolumeHandle},
+				ObjectMeta: metav1.ObjectMeta{Name: pv.Spec.CSI.VolumeHandle, Namespace: "supervisor"},
 				Spec:       v1.PersistentVolumeClaimSpec{VolumeName: "supervisor-pv"},
 				Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
 			}
@@ -127,6 +135,7 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 				sv.Status.Phase = v1.ClaimPending
 			}
 			client := fake.NewClientset(pvc, pv)
+			supervisor := fake.NewClientset(sv)
 			claims := client.CoreV1().PersistentVolumeClaims(pvc.Namespace)
 			volumes := client.CoreV1().PersistentVolumes()
 			if tt.sharedSnapshot {
@@ -137,8 +146,12 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if tt.replayFirst {
-				_, err := reconcileGuestLinkedClonePV(ctx, client, pv, nil, nil)
-				require.NoError(t, err)
+				if tt.readFailure {
+					supervisor.PrependReactor("get", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+						return true, nil, apierrors.NewTimeoutError("supervisor unavailable", 0)
+					})
+				}
+				require.NoError(t, protectGuestLinkedCloneSnapshot(ctx, client, supervisor, sv.Namespace, pv))
 				livePV, err := volumes.Get(ctx, pv.Name, metav1.GetOptions{})
 				require.NoError(t, err)
 				require.Equal(t, "snapshot", livePV.Labels[sourceKey])
@@ -190,12 +203,11 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			if verified {
 				client.ClearActions()
 				// Replaying the add event from before the repair cannot restore the stale label.
-				_, err := reconcileGuestLinkedClonePV(ctx, client, pv, nil, nil)
-				require.NoError(t, err)
+				require.NoError(t, protectGuestLinkedCloneSnapshot(ctx, client, fake.NewClientset(sv), sv.Namespace, pv))
 				_, err = reconcileGuestLinkedCloneFallback(ctx, client, livePVC, livePV, sv)
 				require.NoError(t, err)
 				for _, action := range client.Actions() {
-					require.True(t, action.Matches("get", "persistentvolumes"), "%v", action)
+					require.Equal(t, "get", action.GetVerb(), "%v", action)
 				}
 			}
 		})

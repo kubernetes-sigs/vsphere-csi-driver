@@ -26,16 +26,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
-	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
+
+func boundSupervisorClaim(pv *v1.PersistentVolume, claim *v1.PersistentVolumeClaim) bool {
+	return claim.Name == pv.Spec.CSI.VolumeHandle && claim.DeletionTimestamp == nil &&
+		claim.Status.Phase == v1.ClaimBound && claim.Spec.VolumeName != ""
+}
 
 func reconcileGuestLinkedCloneFallback(ctx context.Context, guestClient kubernetes.Interface,
 	pvc *v1.PersistentVolumeClaim, pv *v1.PersistentVolume, supervisorPVC *v1.PersistentVolumeClaim) (bool, error) {
-	if !common.IsBoundGuestClonePV(pvc, pv) || supervisorPVC.Name != pv.Spec.CSI.VolumeHandle ||
-		supervisorPVC.DeletionTimestamp != nil || supervisorPVC.Status.Phase != v1.ClaimBound ||
-		supervisorPVC.Spec.VolumeName == "" {
+	if !common.IsBoundGuestClonePV(pvc, pv) || !boundSupervisorClaim(pv, supervisorPVC) {
 		return false, nil
 	}
 
@@ -65,7 +68,9 @@ func reconcileGuestLinkedCloneFallback(ctx context.Context, guestClient kubernet
 	if !common.IsBoundGuestClonePV(livePVC, pv) {
 		return false, nil
 	}
-	matched, err := reconcileGuestLinkedClonePV(ctx, guestClient, pv, livePVC, ptr.To(fallback))
+	matched, err := updateGuestLinkedClonePV(ctx, guestClient, pv, livePVC, func(live *v1.PersistentVolume) bool {
+		return setGuestLinkedCloneMetadata(live, fallback)
+	})
 	if err != nil || !matched {
 		return false, err
 	}
@@ -73,11 +78,75 @@ func reconcileGuestLinkedCloneFallback(ctx context.Context, guestClient kubernet
 		pv.Name, fallback)
 }
 
-// On PV add, only publish protection for PVs without a fallback marker. Full sync
-// verifies the Supervisor decision before removing protection or changing markers.
-// Both paths check the live PV so replay cannot undo a concurrent full-sync repair.
-func reconcileGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Interface,
-	observed *v1.PersistentVolume, pvc *v1.PersistentVolumeClaim, fallback *bool) (bool, error) {
+// A replayed add must never remove protection. Only skip a missing label if
+// the live binding and Supervisor record confirm the historical fallback.
+func protectGuestLinkedCloneSnapshot(ctx context.Context, guest, supervisor kubernetes.Interface,
+	namespace string, observed *v1.PersistentVolume) error {
+	_, err := updateGuestLinkedClonePV(ctx, guest, observed, nil, func(pv *v1.PersistentVolume) bool {
+		key := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
+		source := pv.Spec.CSI.VolumeAttributes[key]
+		if source == "" || pv.Labels[key] == source {
+			return false
+		}
+		if pv.Annotations[common.AnnKeyLinkedCloneFallback] == "true" && namespace != "" && pv.Spec.ClaimRef != nil {
+			ref := pv.Spec.ClaimRef
+			claim, err := guest.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
+			if err == nil && common.IsBoundGuestClonePV(claim, pv) {
+				var sv *v1.PersistentVolumeClaim
+				sv, err = supervisor.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pv.Spec.CSI.VolumeHandle,
+					metav1.GetOptions{})
+				if err == nil && boundSupervisorClaim(pv, sv) && common.IsLinkedCloneFallback(sv) {
+					return false
+				}
+			}
+			if err != nil {
+				logger.GetLogger(ctx).Warnf("Cannot confirm fallback for PV %s, protecting its source snapshot: %v", pv.Name, err)
+			}
+		}
+		if pv.Labels == nil {
+			pv.Labels = make(map[string]string)
+		}
+		pv.Labels[key] = source
+		return true
+	})
+	return err
+}
+
+// Only full sync may change the fallback marker or remove a dependency.
+func setGuestLinkedCloneMetadata(pv *v1.PersistentVolume, fallback bool) bool {
+	sourceKey := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
+	sourceUID := pv.Spec.CSI.VolumeAttributes[sourceKey]
+	marker, marked := pv.Annotations[common.AnnKeyLinkedCloneFallback]
+	wantMarker := fallback && sourceUID != ""
+	label, labeled := pv.Labels[sourceKey]
+	wantLabel := sourceUID != "" && !fallback
+	markerMatches := (!wantMarker && !marked) || (wantMarker && marker == "true")
+	labelMatches := (!wantLabel && !labeled) || (wantLabel && label == sourceUID)
+	if markerMatches && labelMatches {
+		return false
+	}
+	if wantMarker {
+		if pv.Annotations == nil {
+			pv.Annotations = make(map[string]string)
+		}
+		pv.Annotations[common.AnnKeyLinkedCloneFallback] = "true"
+	} else {
+		delete(pv.Annotations, common.AnnKeyLinkedCloneFallback)
+	}
+	if wantLabel {
+		if pv.Labels == nil {
+			pv.Labels = make(map[string]string)
+		}
+		pv.Labels[sourceKey] = sourceUID
+	} else {
+		delete(pv.Labels, sourceKey)
+	}
+	return true
+}
+
+// Re-evaluate the live PV on every retry so replay and full sync cannot overwrite each other's work.
+func updateGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Interface,
+	observed *v1.PersistentVolume, pvc *v1.PersistentVolumeClaim, mutate func(*v1.PersistentVolume) bool) (bool, error) {
 	volumes := guestClient.CoreV1().PersistentVolumes()
 	matched := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -93,37 +162,9 @@ func reconcileGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Int
 			(pvc != nil && !common.IsBoundGuestClonePV(pvc, pv)) {
 			return nil
 		}
-		sourceKey := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
-		sourceUID := pv.Spec.CSI.VolumeAttributes[sourceKey]
-		marker, marked := pv.Annotations[common.AnnKeyLinkedCloneFallback]
-		if fallback == nil && (marker == "true" || sourceUID == "") {
+		if !mutate(pv) {
 			matched = true
 			return nil
-		}
-		wantMarker := fallback != nil && *fallback && sourceUID != ""
-		label, labeled := pv.Labels[sourceKey]
-		wantLabel := sourceUID != "" && (fallback == nil || !*fallback)
-		markerMatches := fallback == nil || (!wantMarker && !marked) || (wantMarker && marker == "true")
-		labelMatches := (!wantLabel && !labeled) || (wantLabel && label == sourceUID)
-		if markerMatches && labelMatches {
-			matched = true
-			return nil
-		}
-		if wantMarker {
-			if pv.Annotations == nil {
-				pv.Annotations = make(map[string]string)
-			}
-			pv.Annotations[common.AnnKeyLinkedCloneFallback] = "true"
-		} else if fallback != nil {
-			delete(pv.Annotations, common.AnnKeyLinkedCloneFallback)
-		}
-		if wantLabel {
-			if pv.Labels == nil {
-				pv.Labels = make(map[string]string)
-			}
-			pv.Labels[sourceKey] = sourceUID
-		} else {
-			delete(pv.Labels, sourceKey)
 		}
 		_, err = volumes.Update(ctx, pv, metav1.UpdateOptions{})
 		if apierrors.IsNotFound(err) {

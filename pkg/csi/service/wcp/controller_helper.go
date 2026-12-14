@@ -128,14 +128,16 @@ func fullCloneRequest(req *csi.CreateVolumeRequest) *csi.CreateVolumeRequest {
 
 // Read the current capability only on the typed fault path so enablement and disablement
 // take effect without a controller restart.
-func (c *controller) supportsLinkedCloneFallback(ctx context.Context) bool {
+func (c *controller) supportsLinkedCloneFallback(ctx context.Context) (bool, error) {
 	capabilities := &wcpcapv1alpha1.Capabilities{}
 	err := c.capabilitiesClient.Get(ctx, ctrlclient.ObjectKey{Name: common.WCPCapabilitiesCRName}, capabilities)
-	if err != nil {
-		logger.GetLogger(ctx).Warnf("Cannot read Supervisor capabilities for linked clone fallback: %v", err)
-		return false
+	if apierrors.IsNotFound(err) {
+		return false, nil
 	}
-	return capabilities.Status.Supervisor[common.SupportsCnsLinkedCloneNotSupportedFault].Activated
+	if err != nil {
+		return false, err
+	}
+	return capabilities.Status.Supervisor[common.SupportsCnsLinkedCloneNotSupportedFault].Activated, nil
 }
 
 // recordLinkedCloneFallback records on the PVC that CSI creates a full clone for it instead of the linked clone it asks

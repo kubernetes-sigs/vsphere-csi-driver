@@ -1419,7 +1419,13 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	}
 	if err != nil {
 		if isLinkedCloneRequest && cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
-			if !c.supportsLinkedCloneFallback(ctx) {
+			enabled, capabilityErr := c.supportsLinkedCloneFallback(ctx)
+			if capabilityErr != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Unavailable,
+					"cannot read Supervisor capability %q for volume %q: %v",
+					common.SupportsCnsLinkedCloneNotSupportedFault, req.Name, capabilityErr)
+			}
+			if !enabled {
 				log.Warnf("linked clone is not supported for volume %q and capability %q is inactive: %v",
 					req.Name, common.SupportsCnsLinkedCloneNotSupportedFault, err)
 				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
