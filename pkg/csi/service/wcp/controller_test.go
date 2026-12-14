@@ -4001,10 +4001,21 @@ func TestWCPExpandFileVolumeGate(t *testing.T) {
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
+// setVCenterVersion makes the connected vCenter report the given version for the rest of the test, so a
+// test does not depend on whether getControllerTest connected to the 7.0.3 simulator or to a vCenter
+// given by the environment. The reported version is restored when the test ends.
+func setVCenterVersion(t *testing.T, vc *cnsvsphere.VirtualCenter, version string) {
+	t.Helper()
+	about := &vc.Client.ServiceContent.About
+	saved := about.Version
+	about.Version = version
+	t.Cleanup(func() { about.Version = saved })
+}
+
 // TestWCPExpandFileVolumeRequiresVCenter90 verifies that expanding a legacy vSAN file share volume is
-// rejected with FailedPrecondition on a vCenter older than 9.0 (the simulator reports 7.0.3), even
-// when the LegacyVsanFileShareExpansion FSS is on, because CNS extend of a file share is confirmed
-// to work only from 9.0. The rejection must be recorded as a file volume, not an unknown one.
+// rejected with FailedPrecondition on a vCenter older than 9.0, even when the LegacyVsanFileShareExpansion
+// FSS is on, because CNS extend of a file share is confirmed to work only from 9.0. From 9.0 the request
+// gets past the gate. The volume does not exist, so it then fails inside CNS, not on the version.
 func TestWCPExpandFileVolumeRequiresVCenter90(t *testing.T) {
 	ct := getControllerTest(t)
 	oldFVS := isVsanFileVolumeServiceFSSEnabled
@@ -4015,16 +4026,38 @@ func TestWCPExpandFileVolumeRequiresVCenter90(t *testing.T) {
 	isVsanFileVolumeServiceFSSEnabled = false
 	assert.NoError(t, commonco.ContainerOrchestratorUtility.EnableFSS(ctx, common.LegacyVsanFileShareExpansion))
 
-	_, err := ct.controller.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
-		VolumeId:      "file:" + uuid.New().String(),
-		CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * common.GbInBytes},
-		VolumeCapability: &csi.VolumeCapability{
-			AccessMode: &csi.VolumeCapability_AccessMode{
-				Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+	expandFileVolume := func() error {
+		_, err := ct.controller.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId:      "file:" + uuid.New().String(),
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 2 * common.GbInBytes},
+			VolumeCapability: &csi.VolumeCapability{
+				AccessMode: &csi.VolumeCapability_AccessMode{
+					Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+				},
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 			},
-			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
-		},
-	})
-	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-	assert.Contains(t, err.Error(), "requires vCenter 9.0 or later")
+		})
+		return err
+	}
+
+	for _, version := range []string{"7.0.3", "8.0.3"} {
+		t.Run("vCenter "+version+" is rejected", func(t *testing.T) {
+			setVCenterVersion(t, ct.vcenter, version)
+			err := expandFileVolume()
+			if assert.Error(t, err) {
+				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+				assert.Contains(t, err.Error(), "requires vCenter 9.0 or later")
+			}
+		})
+	}
+	for _, version := range []string{"9.0.0.0", "9.1.0"} {
+		t.Run("vCenter "+version+" passes the version gate", func(t *testing.T) {
+			setVCenterVersion(t, ct.vcenter, version)
+			err := expandFileVolume()
+			if assert.Error(t, err, "expanding a volume that does not exist must fail") {
+				assert.NotEqual(t, codes.FailedPrecondition, status.Code(err))
+				assert.NotContains(t, err.Error(), "requires vCenter 9.0 or later")
+			}
+		})
+	}
 }
