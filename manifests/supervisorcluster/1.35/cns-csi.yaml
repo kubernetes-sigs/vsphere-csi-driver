@@ -893,6 +893,33 @@ webhooks:
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail
+  - name: mutation-virtualmachine.csi.vsphere.vmware.com
+    clientConfig:
+      service:
+        name: vmware-system-csi-webhook-service
+        namespace: vmware-system-csi
+        path: "/mutate-virtualmachine"
+    rules:
+      - apiGroups:   ["vmoperator.vmware.com"]
+        apiVersions: ["v1alpha6"]
+        operations:  ["UPDATE"]
+        resources:   ["virtualmachines"]
+        scope:       "Namespaced"
+    # pvCSI writes v1alpha2. Equivalent converts the request to v1alpha6 for this webhook.
+    matchPolicy: Equivalent
+    # Only pvCSI updates of VKS node VMs reach the webhook. VM Service VM updates never do.
+    matchConditions:
+      - name: pvcsi-caller
+        expression: "request.userInfo.username.startsWith('system:serviceaccount:') && request.userInfo.username.endsWith('-pvcsi')"
+      - name: vks-node-vm
+        expression: "has(object.metadata.labels) && ('capw.vmware.com/cluster.role' in object.metadata.labels || 'capv.vmware.com/cluster.role' in object.metadata.labels)"
+    # Called again after vm-operator's webhook fills in the default disk mode.
+    reinvocationPolicy: IfNeeded
+    sideEffects: None
+    admissionReviewVersions: ["v1"]
+    # Any failure leaves the volume in its default mode, which still allows snapshots.
+    failurePolicy: Ignore
+    timeoutSeconds: 5
 ---
 kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1
