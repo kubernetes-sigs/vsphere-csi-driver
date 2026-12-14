@@ -18,7 +18,9 @@ package v1alpha1
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -30,8 +32,9 @@ import (
 // common.AnnPolicySyncResult). The two payloads below are the JSON values of those annotations.
 
 const (
-	// PolicySyncPayloadVersion is the version of the hint and result payloads. A reader that
-	// sees a version it does not know reports Failed / InvalidSupervisorHint.
+	// PolicySyncPayloadVersion is the version of the hint and result payloads. A pvCSI that
+	// sees a hint version it does not know reports Failed / InvalidSupervisorHint, using the
+	// sweepUID that ParsePolicySyncHint returns along with the error.
 	PolicySyncPayloadVersion = 1
 )
 
@@ -104,16 +107,27 @@ func MarshalPolicySyncHint(h PolicySyncHint) (string, error) {
 // ParsePolicySyncHint parses the policy-sync-target annotation value. A hint with an unknown
 // version, no sweepUID or no targetVAC is rejected, because pvCSI acts only on targetVAC and
 // ties its result to sweepUID.
+//
+// On error the returned hint is still non-nil whenever the value is a JSON object, and holds
+// every field that decoded, so pvCSI can write a Failed / InvalidSupervisorHint result with the
+// hint's sweepUID; the Supervisor matches results only by sweepUID. The hint is nil only when
+// the value is not a JSON object at all, and then there is no sweep to report to.
 func ParsePolicySyncHint(value string) (*PolicySyncHint, error) {
 	h := &PolicySyncHint{}
 	if err := json.Unmarshal([]byte(value), h); err != nil {
+		// A field of the wrong type (a newer schema, say) does not stop the other fields from
+		// decoding, so the sweepUID can still be reported.
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return h, fmt.Errorf("invalid policy sync hint: %w", err)
+		}
 		return nil, fmt.Errorf("invalid policy sync hint: %w", err)
 	}
 	if h.Version != PolicySyncPayloadVersion {
-		return nil, fmt.Errorf("unsupported policy sync hint version %d", h.Version)
+		return h, fmt.Errorf("unsupported policy sync hint version %d", h.Version)
 	}
 	if h.SweepUID == "" || h.TargetVAC == "" {
-		return nil, fmt.Errorf("policy sync hint must carry sweepUID and targetVAC")
+		return h, fmt.Errorf("policy sync hint must carry sweepUID and targetVAC")
 	}
 	return h, nil
 }
@@ -128,7 +142,13 @@ func MarshalPolicySyncResult(r PolicySyncResult) (string, error) {
 	return string(b), nil
 }
 
-// ParsePolicySyncResult parses the policy-sync-result annotation value.
+// ParsePolicySyncResult parses the policy-sync-result annotation value. The value is written by
+// a VKS cluster, outside the Supervisor's trust boundary, so everything the Supervisor copies
+// into an item is checked here: a result must carry a sweepUID; Applied carries no reason;
+// Failed carries one of GuestFailureReasons. The message is cut to MaxMessageLength.
+//
+// The caller fails the item with Failed / InvalidGuestResult when a result that matches its
+// sweep cannot be parsed, instead of copying it.
 func ParsePolicySyncResult(value string) (*PolicySyncResult, error) {
 	r := &PolicySyncResult{}
 	if err := json.Unmarshal([]byte(value), r); err != nil {
@@ -137,8 +157,21 @@ func ParsePolicySyncResult(value string) (*PolicySyncResult, error) {
 	if r.Version != PolicySyncPayloadVersion {
 		return nil, fmt.Errorf("unsupported policy sync result version %d", r.Version)
 	}
-	if r.State != PolicySyncResultApplied && r.State != PolicySyncResultFailed {
+	if r.SweepUID == "" {
+		return nil, fmt.Errorf("policy sync result must carry sweepUID")
+	}
+	switch r.State {
+	case PolicySyncResultApplied:
+		if r.Reason != "" {
+			return nil, fmt.Errorf("an Applied policy sync result carries no reason, got %q", r.Reason)
+		}
+	case PolicySyncResultFailed:
+		if !slices.Contains(GuestFailureReasons, r.Reason) {
+			return nil, fmt.Errorf("a Failed policy sync result needs a guest failure reason, got %q", r.Reason)
+		}
+	default:
 		return nil, fmt.Errorf("unknown policy sync result state %q", r.State)
 	}
+	r.Message = TruncateMessage(r.Message)
 	return r, nil
 }

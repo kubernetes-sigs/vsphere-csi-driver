@@ -21,6 +21,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 // The CNS batch relocate policy sync is gated on a WCP capability that is set when the
@@ -31,6 +34,8 @@ func TestCNSBatchRelocatePolicySyncCapabilityWiring(t *testing.T) {
 
 	assert.Contains(t, WCPFeatureStates, CNSBatchRelocatePolicySync,
 		"capabilities missing from WCPFeatureStates are never read from the Capabilities CR")
+	// This only re-reads a cached false in IsFSSEnabled. The controller and the pvCSI watcher must
+	// also start HandleLateEnablementOfCapability for it (see the doc of the constant).
 	assert.Contains(t, WCPFeatureStatesSupportsLateEnablement, CNSBatchRelocatePolicySync,
 		"WCP can turn it on after CSI is upgraded, so a cached false must be re-read")
 	assert.Equal(t, CNSBatchRelocatePolicySync, WCPFeatureStateAssociatedWithPVCSI[CNSBatchRelocatePolicySyncFSS],
@@ -38,9 +43,14 @@ func TestCNSBatchRelocatePolicySyncCapabilityWiring(t *testing.T) {
 }
 
 func TestPolicySyncKeysAreDistinctAndNamespaced(t *testing.T) {
+	// Every key the feature uses on any object, including the item labels and the finalizer, so
+	// that a PVC annotation never shares a key with an item label (a selector on one would
+	// silently match nothing on the other).
 	keys := []string{
 		AnnVolumePolicySync, AnnVolumePolicySyncPreviousVAC, LabelPolicySyncPending,
 		AnnPolicySyncTarget, AnnPolicySyncResult, AnnPolicySyncOptOut,
+		policysyncv1alpha1.LabelSync, policysyncv1alpha1.LabelSyncUID, policysyncv1alpha1.LabelState,
+		policysyncv1alpha1.LabelGuestCluster, cnsoperatortypes.CNSVolumePolicySyncFinalizer,
 	}
 	seen := map[string]bool{}
 	for _, k := range keys {

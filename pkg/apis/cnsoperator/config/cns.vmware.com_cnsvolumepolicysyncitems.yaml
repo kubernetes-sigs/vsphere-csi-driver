@@ -107,6 +107,11 @@ spec:
               syncName:
                 description: SyncName is the parent CnsVolumePolicySync.
                 type: string
+              syncUID:
+                description: |-
+                  SyncUID is the UID of the parent CnsVolumePolicySync. A sweep that is deleted and
+                  recreated with the same name has the same syncName but a new syncUID.
+                type: string
               targetVAC:
                 description: TargetVAC is the VAC of toStoragePolicyID.
                 type: string
@@ -119,6 +124,7 @@ spec:
             - pvcName
             - pvcUID
             - syncName
+            - syncUID
             type: object
             x-kubernetes-validations:
             - message: spec is immutable
@@ -144,8 +150,9 @@ spec:
                 format: date-time
                 type: string
               message:
-                description: Message gives the details, for example the text of a
-                  webhook denial.
+                description: |-
+                  Message gives the details, for example the text of a webhook denial. Writers cut it with
+                  TruncateMessage, because a longer value makes the whole item write fail.
                 maxLength: 1024
                 type: string
               modifyRequestedTime:
@@ -164,11 +171,14 @@ spec:
                   PVC:  Planned -> AwaitingGuest -> InProgress -> Succeeded | Failed\n\t
                   \                AwaitingGuest -> Succeeded   (target reached before
                   pvCSI's result)\n\t                 AwaitingGuest -> Failed      (pvCSI
-                  reported Failed, or guest timeout)\n\tInProgress -> Unresolved   (modifyWaitMinutes
-                  passed, or another writer changed the VAC)\n\tAny non-terminal state
-                  -> Skipped   (scan, re-check before the change, or PVC deleted/replaced)\n\nSucceeded,
-                  Failed, Skipped and Unresolved are terminal: an item never leaves
-                  them."
+                  reported Failed, or guest timeout)\n\tPlanned -> Failed          (the
+                  patch or the hint write was rejected)\n\tPlanned -> Skipped         (re-check
+                  before the change; PVC deleted or replaced)\n\tInProgress -> Unresolved
+                  \  (modifyWaitMinutes passed, or another writer changed the VAC)\n\tAwaitingGuest
+                  | InProgress -> Unresolved   (PVC deleted or replaced)\n\nThe scan
+                  creates an item directly in its first state, Planned or Skipped.
+                  Succeeded, Failed,\nSkipped and Unresolved are terminal: an item
+                  never leaves them. In a dry run Planned is final\nas well (see IsFinal)."
                 enum:
                 - Planned
                 - AwaitingGuest

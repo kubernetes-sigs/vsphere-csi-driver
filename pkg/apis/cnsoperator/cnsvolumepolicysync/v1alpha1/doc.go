@@ -23,8 +23,11 @@ limitations under the License.
 //	controller-gen crd paths=./pkg/apis/cnsoperator/cnsvolumepolicysync/... \
 //	    output:crd:dir=pkg/apis/cnsoperator/config
 //
-// TestCnsVolumePolicySyncCRDsPassAPIServerValidation and the other tests in that directory
-// validate the embedded YAML, so a stale CRD fails the unit tests.
+// The tests in that directory (cnsvolumepolicysync_crd_test.go) check the embedded YAML.
+// TestCnsVolumePolicySyncCRDDeclaresEveryGoField fails when a JSON field is added to or removed
+// from a type without regenerating; the other tests pin the enums, limits, defaults, patterns
+// and the text of the CEL rules. A marker change they do not pin can still leave a stale CRD
+// unnoticed, so always regenerate after changing a marker.
 
 // +k8s:deepcopy-gen=package
 // +k8s:defaulter-gen=TypeMeta

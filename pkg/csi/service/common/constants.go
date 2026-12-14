@@ -806,6 +806,13 @@ const (
 	// Kubernetes view of a volume's storage policy after a CNS batch relocate: the
 	// CnsVolumePolicySync controller, its CRDs, and the hint handling on Supervisor PVCs. WCP
 	// sets it at build time; there is no vCenter side switch.
+	//
+	// It is in WCPFeatureStatesSupportsLateEnablement, which only makes IsFSSEnabled re-read the
+	// Capabilities CR while the capability is false; it does not install the CRDs or start the
+	// controller. The consumers therefore have to (1) check it once at startup, never per PVC,
+	// because each check of a false value is a GET on the Capabilities CR, and (2) start
+	// HandleLateEnablementOfCapability for it, in the syncer of the Supervisor and in pvCSI, so
+	// the container restarts and picks it up when WCP turns it on later.
 	CNSBatchRelocatePolicySync = "supports_CNS_batch_relocate_policy_sync"
 	// CNSBatchRelocatePolicySyncFSS is the pvCSI FSS paired with CNSBatchRelocatePolicySync. The
 	// hint watcher in a VKS cluster runs only when both are enabled.
@@ -813,8 +820,10 @@ const (
 
 	// AnnVolumePolicySync is set by a CnsVolumePolicySync sweep on the PVC it changed, with the
 	// name of the sweep as the value, so the change can be traced. It is set on the Supervisor
-	// PVC for a Supervisor PVC, and by pvCSI on the guest PVC for a VKS-backed PVC.
-	AnnVolumePolicySync = "cns.vmware.com/volume-policy-sync"
+	// PVC for a Supervisor PVC, and by pvCSI on the guest PVC for a VKS-backed PVC. Its key differs
+	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
+	// so a label selector on PVCs never matches it.
+	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
 	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
 	// pvCSI applied a sweep's hint.
 	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"

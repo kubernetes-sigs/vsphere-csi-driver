@@ -22,8 +22,15 @@ import (
 
 const (
 	// LabelSync is set on every CnsVolumePolicySyncItem to the name of its parent
-	// CnsVolumePolicySync, so a sweep's items can be listed with a label selector.
+	// CnsVolumePolicySync, so an admin can list a sweep's items with a label selector. A sweep
+	// that is deleted and recreated with the same name has the same value, and the old items
+	// linger until the garbage collector removes them, so the controller must not use this label:
+	// it lists by LabelSyncUID.
 	LabelSync = "cns.vmware.com/volume-policy-sync"
+	// LabelSyncUID is set on every CnsVolumePolicySyncItem to the UID of its parent
+	// CnsVolumePolicySync. The controller lists a sweep's items, and rebuilds its summary, by
+	// this label only.
+	LabelSyncUID = "cns.vmware.com/volume-policy-sync-uid"
 	// LabelState is set on every CnsVolumePolicySyncItem to status.state. It is written in the
 	// same update as the status, so it never disagrees with it.
 	LabelState = "cns.vmware.com/volume-policy-sync-state"
@@ -42,8 +49,9 @@ const (
 	SyncPhaseScanning SyncPhase = "Scanning"
 	// SyncPhaseModifying means the scan is done and the planned changes are being applied.
 	SyncPhaseModifying SyncPhase = "Modifying"
-	// SyncPhaseCompleted means every item reached a terminal state. It is used even when some
-	// items Failed: per-volume failures are reported on the items, not on the sweep.
+	// SyncPhaseCompleted means every item reached a final state (VolumeSyncState.IsFinal): a
+	// terminal state, or Planned in a dry run. It is used even when some items Failed: per-volume
+	// failures are reported on the items, not on the sweep.
 	SyncPhaseCompleted SyncPhase = "Completed"
 	// SyncPhaseFailed is only for sweep-level errors, such as an invalid spec or a CNS query
 	// that keeps failing.
@@ -59,7 +67,7 @@ const (
 	// ConditionScanComplete is True once every item of the sweep has been created.
 	ConditionScanComplete = "ScanComplete"
 	// ConditionReady summarizes the sweep. It is False while the sweep is running or queued and
-	// True when the sweep is Completed.
+	// True when the sweep is Completed (for a dry run: once the scan is done).
 	ConditionReady = "Ready"
 
 	// ReasonScanned is the reason of ScanComplete=True.
@@ -85,9 +93,11 @@ const (
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
 // +kubebuilder:validation:XValidation:rule="(has(self.allVolumes) && self.allVolumes) != (has(self.volumeIDs) && size(self.volumeIDs) > 0)",message="set exactly one of allVolumes=true or a non-empty volumeIDs"
 type CnsVolumePolicySyncSpec struct {
-	// DryRun computes and reports the plan without patching or annotating any PVC.
+	// DryRun computes and reports the plan without patching or annotating any PVC. Its items
+	// stay Planned, and the sweep is Completed once the scan is done. It is always stored, also
+	// when false, so the DryRun printer column never shows <none>.
 	// +optional
-	DryRun bool `json:"dryRun,omitempty"`
+	DryRun bool `json:"dryRun"`
 
 	// AllVolumes sweeps every PVC in the Supervisor. It must be set explicitly, and cannot be
 	// combined with volumeIDs, so an empty spec never changes more than the admin asked for.
@@ -95,7 +105,8 @@ type CnsVolumePolicySyncSpec struct {
 	AllVolumes bool `json:"allVolumes,omitempty"`
 
 	// VolumeIDs limits the sweep to these CNS volume IDs (FCD IDs), for example the volumes that
-	// were just batch-relocated. The controller trims, lower-cases and de-duplicates the list.
+	// were just batch-relocated. An ID cannot be empty or contain whitespace. The controller
+	// lower-cases and de-duplicates the list.
 	// IDs that match no bound PVC in this Supervisor are reported in status.unmatchedVolumeIDs;
 	// they are not errors. These are Supervisor-side FCD IDs: a VKS guest PVC is covered by
 	// listing the FCD ID of its Supervisor PVC.
@@ -107,6 +118,7 @@ type CnsVolumePolicySyncSpec struct {
 	// +kubebuilder:validation:MaxItems=1000
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=64
+	// +kubebuilder:validation:items:Pattern=`^\S+$`
 	// +listType=atomic
 	// +optional
 	VolumeIDs []string `json:"volumeIDs,omitempty"`
@@ -122,18 +134,20 @@ type CnsVolumePolicySyncSpec struct {
 
 	// GuestTimeoutMinutes is how long a VKS-backed PVC may stay AwaitingGuest (hint written, no
 	// response from that cluster's pvCSI) before the item is Failed / GuestNotResponding and the
-	// hint is withdrawn.
+	// hint is withdrawn. At most one week, so the value always fits a time.Duration.
 	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=10080
 	// +optional
 	GuestTimeoutMinutes int32 `json:"guestTimeoutMinutes,omitempty"`
 
 	// ModifyWaitMinutes is how long an item may stay InProgress (the VAC change was requested)
 	// before the sweep stops waiting for it. The item then becomes Unresolved / StillWaiting and
 	// frees its concurrency slot. The PVC is not touched again and the change may still finish
-	// through the normal VAC flow.
+	// through the normal VAC flow. At most one week, so the value always fits a time.Duration.
 	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=10080
 	// +optional
 	ModifyWaitMinutes int32 `json:"modifyWaitMinutes,omitempty"`
 

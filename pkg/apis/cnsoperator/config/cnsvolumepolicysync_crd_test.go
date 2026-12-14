@@ -31,9 +31,9 @@ import (
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 )
 
-// These tests read the CRDs the syncer embeds and applies at startup, so they assert on the
-// shipped artifact rather than a copy. Like the CnsRegisterVolume tests, they inspect the schema;
-// they do not evaluate the CEL rules, which needs the API server's validation packages.
+// These tests read the embedded CRDs, so they assert on the shipped artifact rather than a copy.
+// Like the CnsRegisterVolume tests, they inspect the schema; they do not evaluate the CEL rules,
+// which needs the API server's validation packages.
 
 func loadPolicySyncCRD(t *testing.T, fs embed.FS, name string) *apiextensionsv1.CustomResourceDefinition {
 	t.Helper()
@@ -211,6 +211,9 @@ func TestCnsVolumePolicySyncSpecSchema(t *testing.T) {
 	require.NotNil(t, ids.Items.Schema.MaxLength)
 	assert.EqualValues(t, 1, *ids.Items.Schema.MinLength)
 	assert.EqualValues(t, 64, *ids.Items.Schema.MaxLength)
+	// MinLength alone admits " ": an ID must not be empty after trimming, or the "exactly one
+	// of" rule would admit a spec that covers nothing.
+	assert.Equal(t, `^\S+$`, ids.Items.Schema.Pattern)
 	require.NotNil(t, ids.XListType)
 	assert.Equal(t, "atomic", *ids.XListType)
 
@@ -219,8 +222,9 @@ func TestCnsVolumePolicySyncSpecSchema(t *testing.T) {
 		min, max *float64
 	}{
 		"maxConcurrentModifications": {def: "10", min: ptr(1), max: ptr(200)},
-		"guestTimeoutMinutes":        {def: "30", min: ptr(5)},
-		"modifyWaitMinutes":          {def: "30", min: ptr(5)},
+		// At most a week, so time.Duration(m)*time.Minute never overflows.
+		"guestTimeoutMinutes": {def: "30", min: ptr(5), max: ptr(10080)},
+		"modifyWaitMinutes":   {def: "30", min: ptr(5), max: ptr(10080)},
 		// No default: an unset TTL keeps the CR until someone deletes it.
 		"ttlSecondsAfterFinished": {def: "", min: ptr(0)},
 	} {
@@ -233,7 +237,8 @@ func TestCnsVolumePolicySyncSpecSchema(t *testing.T) {
 
 func ptr(v float64) *float64 { return &v }
 
-// The name is a label value on every item and a prefix of the item names.
+// The name is the value of the sync label on every item, and label values are at most 63
+// characters.
 func TestCnsVolumePolicySyncNameRule(t *testing.T) {
 	root := rootSchema(loadSyncCRD(t))
 	assert.Equal(t, "name must be at most 63 characters", celRules(root)["size(self.metadata.name) <= 63"])
@@ -274,7 +279,8 @@ func TestCnsVolumePolicySyncItemSchema(t *testing.T) {
 
 	spec := root.Properties["spec"]
 	assert.Equal(t, "spec is immutable", celRules(spec)["self == oldSelf"])
-	assert.ElementsMatch(t, []string{"syncName", "pvcName", "pvcUID"}, spec.Required)
+	// syncUID tells the items of a recreated sweep from those of the old one with the same name.
+	assert.ElementsMatch(t, []string{"syncName", "syncUID", "pvcName", "pvcUID"}, spec.Required)
 
 	status := root.Properties["status"]
 	assert.ElementsMatch(t, []string{"state", "lastTransitionTime"}, status.Required)

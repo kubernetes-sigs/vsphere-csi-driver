@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"unicode/utf8"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -26,17 +28,21 @@ import (
 //	VKS-backed PVC:  Planned -> AwaitingGuest -> InProgress -> Succeeded | Failed
 //	                 AwaitingGuest -> Succeeded   (target reached before pvCSI's result)
 //	                 AwaitingGuest -> Failed      (pvCSI reported Failed, or guest timeout)
+//	Planned -> Failed          (the patch or the hint write was rejected)
+//	Planned -> Skipped         (re-check before the change; PVC deleted or replaced)
 //	InProgress -> Unresolved   (modifyWaitMinutes passed, or another writer changed the VAC)
-//	Any non-terminal state -> Skipped   (scan, re-check before the change, or PVC deleted/replaced)
+//	AwaitingGuest | InProgress -> Unresolved   (PVC deleted or replaced)
 //
-// Succeeded, Failed, Skipped and Unresolved are terminal: an item never leaves them.
+// The scan creates an item directly in its first state, Planned or Skipped. Succeeded, Failed,
+// Skipped and Unresolved are terminal: an item never leaves them. In a dry run Planned is final
+// as well (see IsFinal).
 //
 // +kubebuilder:validation:Enum=Planned;AwaitingGuest;InProgress;Succeeded;Failed;Skipped;Unresolved
 type VolumeSyncState string
 
 const (
 	// VolumeSyncStatePlanned means the PVC is out of sync, a target VAC was found, and nothing
-	// has been changed yet. In a dry run every changeable PVC stays here.
+	// has been changed yet. In a dry run every changeable PVC stays here, and Planned is final.
 	VolumeSyncStatePlanned VolumeSyncState = "Planned"
 	// VolumeSyncStateAwaitingGuest means the hint is on the Supervisor PVC of a VKS-backed PVC
 	// and the sweep is waiting for that cluster's pvCSI. It uses a concurrency slot.
@@ -49,11 +55,14 @@ const (
 	// VolumeSyncStateFailed means the change was attempted and did not complete. The PVC is left
 	// as it is; spec.previousVAC says what it was.
 	VolumeSyncStateFailed VolumeSyncState = "Failed"
-	// VolumeSyncStateSkipped means the change was never attempted, or stopped before it was
-	// requested. The PVC is untouched.
+	// VolumeSyncStateSkipped means the change was never requested: the scan or the re-check
+	// before the change found a reason not to, or the PVC was deleted or replaced first. The PVC's
+	// VAC is untouched.
 	VolumeSyncStateSkipped VolumeSyncState = "Skipped"
-	// VolumeSyncStateUnresolved means the change was requested but the sweep stopped waiting for
-	// it. Nothing failed: the PVC is not touched again and the change may still finish.
+	// VolumeSyncStateUnresolved means the change was requested (or, for AwaitingGuest, may have
+	// been) but the sweep stopped following it: it waited modifyWaitMinutes, another writer
+	// changed the VAC, or the PVC was deleted or replaced. Nothing failed: the PVC is not touched
+	// again and, if it still exists, the change may still finish.
 	VolumeSyncStateUnresolved VolumeSyncState = "Unresolved"
 )
 
@@ -64,6 +73,19 @@ func (s VolumeSyncState) IsTerminal() bool {
 		return true
 	}
 	return false
+}
+
+// IsFinal reports whether an item in this state is done for its sweep, which is Completed once
+// every item is final. A dry run never changes anything, so Planned is final there; otherwise
+// IsFinal is IsTerminal.
+func (s VolumeSyncState) IsFinal(dryRun bool) bool {
+	return s.IsTerminal() || (dryRun && s == VolumeSyncStatePlanned)
+}
+
+// IsKnown reports whether s is one of the VolumeSyncState values.
+func (s VolumeSyncState) IsKnown() bool {
+	_, ok := AllowedReasons[s]
+	return ok
 }
 
 // HoldsSlot reports whether an item in this state counts against maxConcurrentModifications.
@@ -103,15 +125,22 @@ const (
 	ReasonGuestWebhookDenied           = "GuestWebhookDenied"
 	ReasonStillWaiting                 = "StillWaiting"
 	ReasonOvertaken                    = "Overtaken"
+	ReasonInvalidGuestResult           = "InvalidGuestResult"
 )
 
-// AllowedReasons lists the reasons each state may carry. Planned, AwaitingGuest, InProgress and
-// Succeeded carry none. The reasons are fixed CamelCase words; the details go in status.message.
+// AllowedReasons lists the reasons each state may carry. It has a key for every state: Planned,
+// AwaitingGuest, InProgress and Succeeded map to no reasons. The reasons are fixed CamelCase
+// words; the details go in status.message.
 //
 // Attached and ModifyInProgress appear under both Skipped and Failed: Skipped means the
 // Supervisor found the condition itself, Failed means pvCSI found it in the guest after the
-// hint was written.
+// hint was written. PVCDeleted and PVCReplaced appear under both Skipped and Unresolved:
+// Skipped before the change was requested, Unresolved after.
 var AllowedReasons = map[VolumeSyncState][]string{
+	VolumeSyncStatePlanned:       nil,
+	VolumeSyncStateAwaitingGuest: nil,
+	VolumeSyncStateInProgress:    nil,
+	VolumeSyncStateSucceeded:     nil,
 	VolumeSyncStateSkipped: {
 		// At scan.
 		ReasonVolumeNotFoundInCNS, ReasonFileVolume, ReasonVKSNodeVolume, ReasonAttached,
@@ -119,24 +148,40 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		ReasonAmbiguousVAC, ReasonPolicyNotAssignedToNamespace, ReasonUnknownEffectivePolicy,
 		ReasonEncryptionPolicyMismatch, ReasonGuestClusterUnavailable,
 		// At re-check, before the change is requested.
-		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged, ReasonPVCReplaced,
-		// Any time before a terminal state.
-		ReasonPVCDeleted,
+		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged,
+		// Any time before the change is requested.
+		ReasonPVCReplaced, ReasonPVCDeleted,
 	},
 	VolumeSyncStateFailed: {
+		// QuotaExceeded, WebhookDenied and PatchFailed are rejections of the patch (or of the
+		// hint write) and come straight from Planned. Infeasible comes from InProgress.
 		ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed, ReasonInfeasible,
-		// VKS-backed only: the Supervisor's own, and what pvCSI reports.
-		ReasonGuestNotResponding, ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint,
-		ReasonNoVACInGuest, ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress,
-		ReasonGuestOptedOut, ReasonGuestWebhookDenied,
+		// VKS-backed only: the Supervisor's own.
+		ReasonGuestNotResponding, ReasonInvalidGuestResult,
+		// VKS-backed only: what pvCSI reports (GuestFailureReasons).
+		ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint, ReasonNoVACInGuest,
+		ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
+		ReasonGuestWebhookDenied,
 	},
-	VolumeSyncStateUnresolved: {ReasonStillWaiting, ReasonOvertaken},
+	VolumeSyncStateUnresolved: {ReasonStillWaiting, ReasonOvertaken, ReasonPVCReplaced, ReasonPVCDeleted},
 }
 
-// IsAllowedReason reports whether reason is valid for state. States that carry no reason only
-// accept the empty string.
+// GuestFailureReasons are the reasons pvCSI may put in a Failed PolicySyncResult. They are the
+// Failed reasons the guest can detect; the Supervisor's own (such as GuestNotResponding) are not
+// among them. Infeasible is reported when the guest PVC goes Infeasible after Applied.
+var GuestFailureReasons = []string{
+	ReasonInfeasible, ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint, ReasonNoVACInGuest,
+	ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
+	ReasonGuestWebhookDenied,
+}
+
+// IsAllowedReason reports whether reason is valid for state. An unknown state accepts nothing,
+// and states that carry no reason only accept the empty string.
 func IsAllowedReason(state VolumeSyncState, reason string) bool {
-	allowed := AllowedReasons[state]
+	allowed, known := AllowedReasons[state]
+	if !known {
+		return false
+	}
 	if reason == "" {
 		return len(allowed) == 0
 	}
@@ -154,6 +199,9 @@ func IsAllowedReason(state VolumeSyncState, reason string) bool {
 type CnsVolumePolicySyncItemSpec struct {
 	// SyncName is the parent CnsVolumePolicySync.
 	SyncName string `json:"syncName"`
+	// SyncUID is the UID of the parent CnsVolumePolicySync. A sweep that is deleted and
+	// recreated with the same name has the same syncName but a new syncUID.
+	SyncUID string `json:"syncUID"`
 	// PVCName is the Supervisor PVC, also for VKS-backed items.
 	PVCName string `json:"pvcName"`
 	// PVCUID guards against a PVC that was deleted and recreated with the same name.
@@ -196,7 +244,8 @@ type CnsVolumePolicySyncItemStatus struct {
 	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Reason string `json:"reason,omitempty"`
-	// Message gives the details, for example the text of a webhook denial.
+	// Message gives the details, for example the text of a webhook denial. Writers cut it with
+	// TruncateMessage, because a longer value makes the whole item write fail.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
@@ -256,9 +305,25 @@ type CnsVolumePolicySyncItemList struct {
 	Items           []CnsVolumePolicySyncItem `json:"items"`
 }
 
-// ItemName returns the deterministic name of the item for a PVC: <syncName>-<pvcUID>. The parent
-// name is limited to 63 characters, so the result is at most 100. Deterministic names make the
-// scan idempotent: AlreadyExists means the item was already created.
-func ItemName(syncName, pvcUID string) string {
-	return syncName + "-" + pvcUID
+// ItemName returns the deterministic name of the item for a PVC: <syncUID>-<pvcUID>, 73
+// characters for two UUIDs. Deterministic names make the scan idempotent: AlreadyExists means
+// this sweep already created the item. The name is built from the sweep's UID, not its name, so a
+// sweep that is deleted and recreated with the same name never collides with the old sweep's
+// items while the garbage collector is still removing them.
+func ItemName(syncUID, pvcUID string) string {
+	return syncUID + "-" + pvcUID
+}
+
+// MaxMessageLength is the CRD limit of status.message, in characters.
+const MaxMessageLength = 1024
+
+// TruncateMessage cuts s to MaxMessageLength characters (not bytes, as the API server counts),
+// so a long webhook denial or guest message never makes an item write fail.
+func TruncateMessage(s string) string {
+	if utf8.RuneCountInString(s) <= MaxMessageLength {
+		return s
+	}
+	const ellipsis = "..."
+	r := []rune(s)
+	return string(r[:MaxMessageLength-len(ellipsis)]) + ellipsis
 }

@@ -75,16 +75,19 @@ spec:
                   combined with volumeIDs, so an empty spec never changes more than the admin asked for.
                 type: boolean
               dryRun:
-                description: DryRun computes and reports the plan without patching
-                  or annotating any PVC.
+                description: |-
+                  DryRun computes and reports the plan without patching or annotating any PVC. Its items
+                  stay Planned, and the sweep is Completed once the scan is done. It is always stored, also
+                  when false, so the DryRun printer column never shows <none>.
                 type: boolean
               guestTimeoutMinutes:
                 default: 30
                 description: |-
                   GuestTimeoutMinutes is how long a VKS-backed PVC may stay AwaitingGuest (hint written, no
                   response from that cluster's pvCSI) before the item is Failed / GuestNotResponding and the
-                  hint is withdrawn.
+                  hint is withdrawn. At most one week, so the value always fits a time.Duration.
                 format: int32
+                maximum: 10080
                 minimum: 5
                 type: integer
               maxConcurrentModifications:
@@ -103,8 +106,9 @@ spec:
                   ModifyWaitMinutes is how long an item may stay InProgress (the VAC change was requested)
                   before the sweep stops waiting for it. The item then becomes Unresolved / StillWaiting and
                   frees its concurrency slot. The PVC is not touched again and the change may still finish
-                  through the normal VAC flow.
+                  through the normal VAC flow. At most one week, so the value always fits a time.Duration.
                 format: int32
+                maximum: 10080
                 minimum: 5
                 type: integer
               ttlSecondsAfterFinished:
@@ -118,7 +122,8 @@ spec:
               volumeIDs:
                 description: |-
                   VolumeIDs limits the sweep to these CNS volume IDs (FCD IDs), for example the volumes that
-                  were just batch-relocated. The controller trims, lower-cases and de-duplicates the list.
+                  were just batch-relocated. An ID cannot be empty or contain whitespace. The controller
+                  lower-cases and de-duplicates the list.
                   IDs that match no bound PVC in this Supervisor are reported in status.unmatchedVolumeIDs;
                   they are not errors. These are Supervisor-side FCD IDs: a VKS guest PVC is covered by
                   listing the FCD ID of its Supervisor PVC.
@@ -130,6 +135,7 @@ spec:
                 items:
                   maxLength: 64
                   minLength: 1
+                  pattern: ^\S+$
                   type: string
                 maxItems: 1000
                 type: array
