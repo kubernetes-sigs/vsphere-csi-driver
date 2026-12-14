@@ -87,7 +87,7 @@ CSI then decides from the PVC alone (section 7).
 **Why the flag is in the value, not in a separate key.** A PVC can be attached to several VMs. The flag describes one attachment, so it lives in that attachment's key and is written and removed with it.
 
 **Finding the VM for the flag:**
-- **Batch:** the batch CR has the VM's name (`CNSBatchAttachmentNameForVM`) and is in the same namespace. GET that `VirtualMachine`. The VM's `status.instanceUUID` must equal the CR's `spec.instanceUUID`.
+- **Batch:** the batch CR has the VM's name (`CNSBatchAttachmentNameForVM`) and is in the same namespace. GET that `VirtualMachine`. The VM's `status.instanceUUID` must equal the CR's `spec.instanceUUID`. The backfill also reads the attached disk mode from this VM (section 5.3).
 - **Legacy:** GET the `VirtualMachine` named by the legacy CR's controller owner reference (vm-operator always sets it, `createCNSAttachment`). The VM's `status.biosUUID` must equal the CR's `spec.nodeuuid`. `isVmCrPresent` is not used, because it lists every VM of the namespace on each call.
 - **VM NotFound, UUID not matched, or a legacy CR with no controller owner:** no flag. That keeps snapshots blocked, which is the safe side.
 - **Any other error:** requeue. The value must be right before it is written.
@@ -137,7 +137,7 @@ A PVC that a worker cannot settle yet (a detach in progress, or an error) goes b
 Holding the PVC's `VolumeLock`, the lock the batch controller already uses:
 1. GET the PVC from the API server. If it has `attach-state-synced`, stop.
 2. Find the CRs that name it, from both indexes. Example: for `ns1/data-1`, the batch CRs `cnsba-1` and `cnsba-2`. GET each one from the API server, because the cache can be behind on deletes and status.
-3. Apply the rules below. For every key whose mode is `dependent_persistent`, find the VM and decide the `vks-node` flag (section 4).
+3. Apply the rules below. For every batch key, GET the VM. It gives the mode the disk is attached with (see the note on the attached mode below). For every key whose resulting mode is `dependent_persistent`, it also decides the `vks-node` flag (section 4).
 4. Unless the PVC was requeued, write the missing keys and `attach-state-synced` in **one patch**. A PVC that no CR names gets only `attach-state-synced`.
 
 **Batch CR rules:**
@@ -146,7 +146,7 @@ Holding the PVC's `VolumeLock`, the lock the batch controller already uses:
 
 | # | CR being deleted | In spec | In status | What it means | Action |
 |---|---|---|---|---|---|
-| 1 | No | Yes | No | Attach pending. An older release may also have attached the disk and crashed before writing the status. | Write `usedby-vm-<spec.instanceUUID>` with the value from the spec `diskMode` and the VM (section 4) |
+| 1 | No | Yes | No | Attach pending. An older release may also have attached the disk and crashed before writing the status. | Write `usedby-vm-<spec.instanceUUID>` with the stricter of the spec `diskMode` and the attached mode, and the `vks-node` flag from the VM (section 4) |
 | 2 | No | Yes | Yes, `VolumeAttached` True | Attached | Same as row 1 |
 | 3 | No | Yes | Yes, `VolumeAttached` False or missing | Attach failed or in progress. The disk can still be attached, for example when only the finalizer step failed. | Same as row 1 |
 | 4 | No | No | Yes | Detach pending or in progress | **Requeue the PVC and stop** |
@@ -156,7 +156,11 @@ Holding the PVC's `VolumeLock`, the lock the batch controller already uses:
 Further notes:
 - **Rows 1 to 3 overwrite a missing or empty value.** A value that is already set came from the new attach controller and is kept.
 - **Empty `spec.instanceUUID`:** requeue.
-- **Spec mode differs from the attached mode.** When the spec `diskMode` differs from the mode vSphere reports, the controller detaches and attaches again. In that window the spec can say independent persistent while the disk is still attached as dependent persistent. Rows 1 to 3 write the spec mode, so this window is open during the backfill. See open items.
+- **Spec mode ahead of the attached mode.** The mode of an attached disk never changes. A user changes it by removing the volume and adding the PVC again with another mode, and vm-operator rejects a mode change under the same volume name, so this is usually a new name. vm-operator then updates the batch spec at once, and the batch controller detaches and attaches the disk again later. Until then the spec can say independent persistent while the disk is still attached as dependent persistent. The batch status has no disk mode, so the batch CR alone cannot tell.
+  - **Where the attached mode comes from.** The `status.volumes[].diskMode` of the VM, which vm-operator fills in from the disk that vSphere reports. The backfill already reads the VM for the `vks-node` flag, so this costs no extra call.
+  - **Which status entry.** An entry whose name is the volume name in the batch spec, or whose `diskUUID` is the `diskUUID` that the batch status recorded for this PVC. The second match finds a disk that is still attached under the name it had before it was added again. An entry whose `diskUUID` differs from the recorded one is another disk that had the same name: ignore it. When several entries match, take the strictest mode.
+  - **What is written.** The stricter of the spec mode and the attached mode, in the order dependent nonpersistent, dependent persistent, independent. The `vks-node` flag is decided on that mode.
+  - **When the attached mode is not known.** The VM is not found or does not match the CR's instance UUID, the status has no entry for the volume, or the entry has no `diskMode` yet. The spec mode is written, and the log says why. The window then stays open, which is a known limit (section 10).
 
 **Legacy CR rules:**
 
@@ -184,7 +188,7 @@ sequenceDiagram
     participant I as Index (informer cache)
     participant P as PVC ns1/data-1
     participant B as Batch CRs cnsba-1, cnsba-2
-    participant M as VirtualMachine vm-a
+    participant M as VirtualMachines vm-a, vm-b
     W->>W: Take VolumeLock ns1/data-1
     W->>P: GET
     P-->>W: No attach-state-synced. usedby-vm-uuid-a is empty.
@@ -192,10 +196,12 @@ sequenceDiagram
     I-->>W: cnsba-1, cnsba-2. No legacy CRs.
     W->>B: GET cnsba-1
     B-->>W: data-1 in spec (persistent) and in status. Not deleting.
-    W->>M: GET
-    M-->>W: No CAPI cluster.role label. Not a VKS node.
+    W->>M: GET vm-a
+    M-->>W: No CAPI cluster.role label. Not a VKS node. Status volume data: Persistent.
     W->>B: GET cnsba-2
     B-->>W: data-1 in spec (independent_persistent) and in status. Not deleting.
+    W->>M: GET vm-b
+    M-->>W: Status volume data: IndependentPersistent.
     W->>P: PATCH usedby-vm-uuid-a: dependent_persistent, usedby-vm-uuid-b: independent_persistent, attach-state-synced: true
     P-->>W: OK
     W->>W: Release VolumeLock
@@ -208,13 +214,15 @@ sequenceDiagram
 5. Two batch CRs, no legacy CRs.
 6. GET `cnsba-1` from the API server.
 7. Row 2: in spec as `persistent`, attached, not deleting. The mode is `dependent_persistent`.
-8. The mode is `dependent_persistent`, so GET the VM, which has the batch CR's name.
-9. `vm-a` has no CAPI label, so the key gets no `vks-node` flag.
+8. GET the VM, which has the batch CR's name.
+9. `vm-a` has no CAPI label, so the key gets no `vks-node` flag. Its status shows the volume as `Persistent`, the same as the spec, so the key stays `dependent_persistent`.
 10. GET `cnsba-2`.
-11. Row 2 again, as `independent_persistent`. No VM read is needed.
-12. One patch fills in the empty value, adds the missing key for `vm-b`, and marks the PVC as synced.
-13. The patch succeeds.
-14. Release the lock.
+11. Row 2 again, with the spec mode `independent_persistent`.
+12. GET `vm-b`.
+13. Its status shows the volume as `IndependentPersistent`, the same as the spec, so the key is `independent_persistent`.
+14. One patch fills in the empty value, adds the missing key for `vm-b`, and marks the PVC as synced.
+15. The patch succeeds.
+16. Release the lock.
 
 **B. A snapshot of a PVC the backfill has not reached yet.**
 
@@ -360,7 +368,7 @@ The backfill is done when the background queue has been filled and every queue i
 
 **Assumptions** (conservative):
 - 50,000 PVCs, the supported scale, all attached, so all in the background queue.
-- **5 API calls per PVC:** GET the PVC, GET 2 attachment CRs (most PVCs have 1; shared disks have more), GET the VM (for the `vks-node` flag, and for the open item), and 1 PATCH. There are no vCenter calls.
+- **5 API calls per PVC:** GET the PVC, GET 2 attachment CRs (most PVCs have 1; shared disks have more), GET the VM (for the `vks-node` flag and the attached mode), and 1 PATCH. There are no vCenter calls.
 - The backfill has **its own client rate limiter**, separate from the syncer's default client (100 QPS, burst 100). So it cannot starve attach, detach or full sync. One limiter covers every per-PVC call (PVC GET and PATCH, attachment CR GETs, VM GETs). The VolumeSnapshot feed has a separate 20 QPS client for its start-up list and watch, which adds a small amount on top of the 20 QPS of the per-PVC work.
 - 8 workers. At 100 ms per call under load, a PVC takes 0.5 s, so 8 workers can do 16 PVCs/s. Up to 80 QPS the rate limiter sets the speed; above that, the workers do.
 
@@ -371,7 +379,7 @@ The backfill is done when the background queue has been filled and every queue i
 | 50 | 10 | 5,000 s ≈ 1.4 h | ≈ 1.7 h |
 | 100 (syncer client default) | 16, limited by the 8 workers (20 with more workers) | 3,125 s ≈ 52 min (≈ 42 min with more workers) | ≈ 1.1 h (≈ 52 min with more workers) |
 
-**Plan for about 4.5 hours at 20 QPS.** Typical numbers are lower: with 1 CR per PVC, a PVC takes 4 calls, so about 2.8 hours. Independent persistent attachments need no VM read, which saves more.
+**Plan for about 4.5 hours at 20 QPS.** Typical numbers are lower: with 1 CR per PVC, a PVC takes 4 calls, so about 2.8 hours.
 
 **Snapshots during the backfill.** A PVC in the priority queue is done in about 0.25 s at 20 QPS, so a single snapshot passes on its first or second external-snapshotter retry, within seconds. A burst of N new snapshots on unmarked PVCs takes N / 4 seconds to clear: 1,000 snapshots take about 4 minutes. The snapshotter's exponential retry backoff can add up to the same again for the last ones.
 
@@ -799,12 +807,13 @@ sequenceDiagram
 - **Unsupported, not covered:** force-deleting an attachment CR while its VM runs, and attaching a disk to a Supervisor VM from the vCenter UI.
 - **The annotations are not protected.** With no blocking webhook, a user who can update a PVC can remove a `usedby` key, or add `vks-node` or `attach-state-synced`, and get a snapshot through. The effect stays within the user's own namespace. Editing these annotations is unsupported.
 - **Removing the CAPI labels from a VKS node VM** leaves `vks-node` on its keys, while vm-operator would then allow VM snapshots of it. CAPV and CAPW manage these labels; changing them by hand is unsupported.
+- **The attached mode can be unknown to the backfill.** When the VM is not found, or its status has no entry or no `diskMode` for the volume (vm-operator has not read the disk yet, or an older vm-operator does not fill it in), the backfill writes the spec mode. If the spec is ahead of the disk at that moment, a snapshot can be admitted while the disk is still attached as dependent. The window ends when the batch controller detaches and attaches the disk again. It applies only to PVCs that the backfill resolves, not to the steady state.
+- **The VM status can lag behind the disk.** If the status still shows the earlier mode after the disk was attached again, the backfill writes the stricter earlier mode, and snapshots stay blocked until the next detach and attach. This only blocks too much, never too little. It happens only when the backfill resolves the PVC before the new attach writes its own key.
+- **A batch CR and a legacy CR that name the same PVC for the same VM:** the batch CR wins and the legacy key is dropped (section 5.3). If the batch spec says independent while the legacy attachment is still on the VM as dependent persistent, a snapshot can be admitted. The backfill does not combine the two modes.
 - **Changing the mode of an attached disk** goes through detach and attach. The batch controller detaches the disk, which removes `usedby-vm`, and the new attach writes the new value, with or without the flag, before `CnsAttach`.
 
 ## 11. Open items
 
-- Close the backfill window where the spec mode is ahead of the attached mode (5.3). One option is to also read the VM CR's `status.volumes[].diskMode`, which vm-operator fills in from vSphere, and write the stricter of the two modes. The backfill already reads the VM for the `vks-node` flag.
-- Overlap of a batch CR and a legacy CR on the same VM (5.3): the batch spec mode wins, so a batch spec of independent can allow a snapshot while the legacy attachment is still on the VM as dependent persistent. This is the same window as the first item.
 - Confirm that the shipped external-snapshotter honours the `volumesnapshot-being-created` contract.
 - Confirm the mode CNS uses when `CnsAttach` gets no disk mode. If it is always independent persistent, the backfill writes `independent_persistent` for legacy attachments, and the limit on snapshotting them goes away.
 - The annotation patches add PVC writes. Several syncer paths update PVCs with `Update()` and can cause 409 conflicts. The bounded retries cover this, but those writers should move to patches.
