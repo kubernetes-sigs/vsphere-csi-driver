@@ -32,6 +32,7 @@ import (
 	cnsregistervolumev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsregistervolume/v1alpha1"
 	cnsunregistervolumev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsunregistervolume/v1alpha1"
 	cnsvolumemetadatav1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
+	cnsvolumepolicysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	infrastoragepolicyinfov1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/infrastoragepolicyinfo/v1alpha1"
 	storagepolicyv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha1"
 	storagepolicyv1alpha2 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha2"
@@ -108,6 +109,10 @@ var (
 	VKSStoragePolicyInfoPlural = "vksstoragepolicyinfos"
 	// VKSRegisterVolumePlural is plural of VKSRegisterVolume
 	VKSRegisterVolumePlural = "vksregistervolumes"
+	// CnsVolumePolicySyncPlural is plural of CnsVolumePolicySync
+	CnsVolumePolicySyncPlural = "cnsvolumepolicysyncs"
+	// CnsVolumePolicySyncItemPlural is plural of CnsVolumePolicySyncItem
+	CnsVolumePolicySyncItemPlural = "cnsvolumepolicysyncitems"
 )
 
 var (
@@ -170,6 +175,14 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		SchemeGroupVersion,
 		&clusterstoragepolicyinfov1alpha1.ClusterStoragePolicyInfo{},
 		&clusterstoragepolicyinfov1alpha1.ClusterStoragePolicyInfoList{},
+	)
+
+	scheme.AddKnownTypes(
+		SchemeGroupVersion,
+		&cnsvolumepolicysyncv1alpha1.CnsVolumePolicySync{},
+		&cnsvolumepolicysyncv1alpha1.CnsVolumePolicySyncList{},
+		&cnsvolumepolicysyncv1alpha1.CnsVolumePolicySyncItem{},
+		&cnsvolumepolicysyncv1alpha1.CnsVolumePolicySyncItemList{},
 	)
 
 	scheme.AddKnownTypes(

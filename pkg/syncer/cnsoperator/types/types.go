@@ -57,6 +57,11 @@ const (
 	// to handle deletion gracefully and prevent race conditions with unregister operations.
 	CNSRegisterVolumeFinalizer = "cns.vmware.com/register-volume"
 
+	// CNSVolumePolicySyncFinalizer is the finalizer on a CnsVolumePolicySync. On delete the
+	// controller removes the hints (and their labels and results) that the sweep wrote on
+	// Supervisor PVCs, so a deleted sweep leaves nothing for a VKS cluster to act on.
+	CNSVolumePolicySyncFinalizer = "cns.vmware.com/volume-policy-sync-cleanup"
+
 	// VSphereCSIDriverName is the vsphere CSI driver name
 	VSphereCSIDriverName = "csi.vsphere.vmware.com"
 

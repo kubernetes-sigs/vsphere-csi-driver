@@ -66,3 +66,13 @@ const EmbedVKSRegisterVolumeCRFileName = "cns.vmware.com_vksregistervolumes.yaml
 var EmbedVKSStoragePolicyInfoCRFile embed.FS
 
 const EmbedVKSStoragePolicyInfoCRFileName = "cns.vmware.com_vksstoragepolicyinfos.yaml"
+
+//go:embed cns.vmware.com_cnsvolumepolicysyncs.yaml
+var EmbedCnsVolumePolicySyncCRFile embed.FS
+
+const EmbedCnsVolumePolicySyncCRFileName = "cns.vmware.com_cnsvolumepolicysyncs.yaml"
+
+//go:embed cns.vmware.com_cnsvolumepolicysyncitems.yaml
+var EmbedCnsVolumePolicySyncItemCRFile embed.FS
+
+const EmbedCnsVolumePolicySyncItemCRFileName = "cns.vmware.com_cnsvolumepolicysyncitems.yaml"
