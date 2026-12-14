@@ -42,6 +42,26 @@ func TestCmdMasksSecrets(t *testing.T) {
 			"export GOVC_URL='https://admin:pw@vc:443';govc sso.user.create -p S3cretTestPwd testuser",
 			"S3cretTestPwd"},
 		{"govc sso.user.update -p", "govc sso.user.update -p S3cretTestPwd testuser", "S3cretTestPwd"},
+		// createVcSession4RestApis builds exactly this command with the vCenter UI password.
+		{"curl -u single quotes",
+			"curl -k -X POST https://10.0.0.1/rest/com/vmware/cis/session -u 'Administrator@vsphere.local:Pa55w0rd!'",
+			"Pa55w0rd!"},
+		{"curl -u password with colon, at and space",
+			"curl -k https://vc/rest/x -u 'admin@vsphere.local:p:w@ss word'", "p:w@ss word"},
+		{"curl -u password with colon keeps no prefix", "curl -k https://vc/rest/x -u 'admin:ab:cd'", "ab:cd"},
+		{"curl -u double quotes", `curl -k https://vc/rest/x -u "admin@vsphere.local:Pa55w0rd!"`, "Pa55w0rd!"},
+		{"curl -u bare", "curl -k https://vc/rest/x -u admin@vsphere.local:Pa55w0rd!", "Pa55w0rd!"},
+		{"curl --user", "curl --user admin:Pa55w0rd! https://vc/rest/x", "Pa55w0rd!"},
+		{"curl --user=", "curl --user='admin:Pa55w0rd!' https://vc/rest/x", "Pa55w0rd!"},
+		{"curl session id header",
+			"curl -k -X PATCH 'https://vc/api/x' -H 'vmware-api-session-id: 9f3a7c21d4e05b' " +
+				"-H 'Content-type: application/json'",
+			"9f3a7c21d4e05b"},
+		{"curl bearer header", `curl -H "Authorization: Bearer eyJhbGciOi.payload.sig" https://vc/api`,
+			"eyJhbGciOi.payload.sig"},
+		{"curl cookie header", "curl --header 'Cookie: JSESSIONID=abc123' https://vc/api", "abc123"},
+		{"curl -u with query string in the url", "curl -k 'https://vc/rest/x?a=1&b=2' -u 'admin:Pa55w0rd!'",
+			"Pa55w0rd!"},
 		{"password with at and colon", "export GOVC_URL='https://u:p@ss:w0rd@vc:443';govc ls", "p@ss:w0rd"},
 		{"env password", "GOVC_PASSWORD='S3cret Value' govc about", "S3cret Value"},
 		{"env token", "export SESSION_TOKEN=abc123def; run", "abc123def"},
@@ -132,6 +152,28 @@ func TestErrorMasksMessageAndKeepsCause(t *testing.T) {
 	clean := errors.New("connection refused")
 	if Error(clean) != clean {
 		t.Error("an error with no credential must be returned as is")
+	}
+}
+
+func TestCmdKeepsCurlUserAndRestOfCommand(t *testing.T) {
+	got := Cmd("curl -k -X POST https://10.0.0.1/rest/com/vmware/cis/session " +
+		"-u 'Administrator@vsphere.local:Pa55w0rd!'")
+	want := "curl -k -X POST https://10.0.0.1/rest/com/vmware/cis/session " +
+		"-u 'Administrator@vsphere.local:" + Mask + "'"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	// curl without a password in -u has nothing to mask.
+	if in := "curl -k https://vc/rest/x -u admin"; Cmd(in) != in {
+		t.Errorf("-u without a password should be unchanged, got %q", Cmd(in))
+	}
+}
+
+func TestCmdKeepsHeaderNamesAndOtherHeaders(t *testing.T) {
+	got := Cmd("curl -H 'vmware-api-session-id: 9f3a7c21d4e05b' -H 'Content-type: application/json' https://vc/api")
+	want := "curl -H 'vmware-api-session-id: " + Mask + "' -H 'Content-type: application/json' https://vc/api"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
 
