@@ -219,3 +219,28 @@ func TestQueueAddAfterMergesIntoAddWhileProcessing(t *testing.T) {
 	p, b := q.Len()
 	assert.Equal(t, 0, p+b, "the key must be queued only once")
 }
+
+func TestQueueIdle(t *testing.T) {
+	q := NewQueue()
+	assert.True(t, q.Idle())
+
+	q.AddBackground(key("a"))
+	assert.False(t, q.Idle(), "a waiting key is work")
+
+	k, _, _ := q.Get()
+	assert.False(t, q.Idle(), "a key that is being processed is work")
+
+	q.AddPriority(k)
+	assert.False(t, q.Idle(), "a key added during processing is held back")
+	q.Done(k)
+	assert.False(t, q.Idle(), "the held-back key is queued again by Done")
+	k, _, _ = q.Get()
+	q.Done(k)
+	assert.True(t, q.Idle())
+
+	q.AddAfter(key("b"), tierBackground, time.Hour)
+	assert.False(t, q.Idle(), "a key waiting for its timer is work")
+	assert.Equal(t, 1, q.Delayed())
+	q.ShutDown()
+	assert.True(t, q.Idle())
+}

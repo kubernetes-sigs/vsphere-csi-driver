@@ -59,20 +59,22 @@ type priorityAdder interface {
 // new VolumeSnapshots from the resource version of the scan, so no create falls between the two.
 // When the watch cannot continue, the feed scans again. The feed keeps no VolumeSnapshot cache.
 //
-// The feed does not stop by itself when the backfill finishes. It only runs while the context it
-// was started with is live, and the start gate keeps it from running once the backfill is done.
+// The feed stops when the finished channel is closed, which happens once the backfill has finished.
+// It also stops when the context it was started with ends.
 type snapshotFeed struct {
 	client   snapclientset.Interface
 	queue    priorityAdder
+	finished <-chan struct{}
 	pageSize int64
 	// minRetryDelay and maxRetryDelay bound the wait after a failure. Zero values use the defaults.
 	minRetryDelay time.Duration
 	maxRetryDelay time.Duration
 }
 
-// newSnapshotFeed returns a feed that adds to the given queue.
-func newSnapshotFeed(client snapclientset.Interface, queue priorityAdder) *snapshotFeed {
-	return &snapshotFeed{client: client, queue: queue, pageSize: snapshotScanPageSize}
+// newSnapshotFeed returns a feed that adds to the given queue and stops when finished is closed.
+func newSnapshotFeed(client snapclientset.Interface, queue priorityAdder,
+	finished <-chan struct{}) *snapshotFeed {
+	return &snapshotFeed{client: client, queue: queue, finished: finished, pageSize: snapshotScanPageSize}
 }
 
 // Start runs the feed until the context is cancelled. It always returns nil on cancellation, and
@@ -82,6 +84,17 @@ func (f *snapshotFeed) Start(ctx context.Context) error {
 	log := logger.GetLogger(ctx)
 	log.Infof("Starting the backfill priority feed from VolumeSnapshots")
 	defer log.Infof("Stopped the backfill priority feed from VolumeSnapshots")
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-f.finished:
+			log.Infof("The attach-state backfill has finished, so the priority feed stops")
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	delay := f.minDelay()
 	for ctx.Err() == nil {
