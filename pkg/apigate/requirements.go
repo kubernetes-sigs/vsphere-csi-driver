@@ -80,6 +80,7 @@ var Requirements = []Requirement{
 	{AvailabilityZonesGVR, ListCheck, "topology and zone-aware provisioning", ""},
 	{VirtualMachinesV1alpha2GVR, DiscoveryCheck, "volume attach and detach", ""},
 	{VirtualMachinesV1alpha5GVR, DiscoveryCheck, "volume attach and detach", ""},
+	{VirtualMachinesV1alpha6GVR, DiscoveryCheck, "disk mode of volumes added to VKS node virtual machines", ""},
 	{VirtualMachineSnapshotsV1alpha5GVR, DiscoveryCheck, "virtual machine snapshot volume accounting", ""},
 	{EncryptionClassesV1alpha1GVR, DiscoveryCheck, "encrypted volume provisioning", ""},
 	{CertificatesV1GVR, DiscoveryCheck, "webhook and quota extension certificate cascade", ""},
