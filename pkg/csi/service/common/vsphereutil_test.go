@@ -569,3 +569,152 @@ func TestCreateBlockVolumeLinkedCloneHostLocalUsesDatastoresNotHosts(t *testing.
 	assert.True(t, ok, "VolumeSource should be a CnsSnapshotVolumeSource")
 	assert.True(t, snapshotVolumeSource.LinkedClone, "LinkedClone should be true")
 }
+
+// fakeQueryVolumeManager is a cnsvolume.Manager whose QueryAllVolume returns a canned result.
+// Any other Manager method panics, so tests fail loudly if the code under test calls one.
+type fakeQueryVolumeManager struct {
+	cnsvolume.Manager
+	result *cnstypes.CnsQueryResult
+	err    error
+}
+
+func (f *fakeQueryVolumeManager) QueryAllVolume(_ context.Context, _ cnstypes.CnsQueryFilter,
+	_ cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
+	return f.result, f.err
+}
+
+func TestShouldQueryVolumeBeforeExpand(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name               string
+		volumeID           string
+		isvSphere8AndAbove bool
+		want               bool
+	}{
+		{"block volume, vSphere below 8", "1234-abcd", false, true},
+		{"block volume, vSphere 8 and above", "1234-abcd", true, false},
+		{"file volume, vSphere below 8", "file:1234-abcd", false, true},
+		{"file volume, vSphere 8 and above", "file:1234-abcd", true, true},
+		{"FVS handle, vSphere below 8", "fv:ns:name", false, true},
+		{"FVS handle, vSphere 8 and above", "fv:ns:name", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, shouldQueryVolumeBeforeExpand(ctx, tt.volumeID, tt.isvSphere8AndAbove))
+		})
+	}
+}
+
+// recordingExpandManager records the ExpandVolume calls it receives.
+type recordingExpandManager struct {
+	cnsvolume.Manager
+	calls []*cnsvolume.ExpandVolumeExtraParams
+	err   error
+}
+
+func (m *recordingExpandManager) ExpandVolume(_ context.Context, _ string, _ int64,
+	extraParams interface{}) (string, error) {
+	params, _ := extraParams.(*cnsvolume.ExpandVolumeExtraParams)
+	m.calls = append(m.calls, params)
+	return "", m.err
+}
+
+// TestReconcileNoopExpand verifies that only a legacy file share asks the volume manager to reconcile its
+// stored operation, that the caller's params are not modified, and that a failure does not propagate.
+func TestReconcileNoopExpand(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("file share without params", func(t *testing.T) {
+		m := &recordingExpandManager{}
+		reconcileNoopExpand(ctx, m, "file:1234-abcd", 2048, nil)
+		require.Len(t, m.calls, 1)
+		assert.True(t, m.calls[0].AlreadyAtRequestedSize)
+	})
+	t.Run("file share keeps the caller's params and does not modify them", func(t *testing.T) {
+		m := &recordingExpandManager{}
+		caller := &cnsvolume.ExpandVolumeExtraParams{Namespace: "ns", StoragePolicyID: "policy"}
+		reconcileNoopExpand(ctx, m, "file:1234-abcd", 2048, caller)
+		require.Len(t, m.calls, 1)
+		assert.True(t, m.calls[0].AlreadyAtRequestedSize)
+		assert.Equal(t, "ns", m.calls[0].Namespace)
+		assert.Equal(t, "policy", m.calls[0].StoragePolicyID)
+		assert.False(t, caller.AlreadyAtRequestedSize, "the caller's params must not be modified")
+	})
+	t.Run("block volume and FVS handle are not reconciled", func(t *testing.T) {
+		m := &recordingExpandManager{}
+		reconcileNoopExpand(ctx, m, "1234-abcd", 2048, nil)
+		reconcileNoopExpand(ctx, m, "fv:ns:name", 2048, nil)
+		assert.Empty(t, m.calls)
+	})
+	t.Run("a manager error does not propagate", func(t *testing.T) {
+		m := &recordingExpandManager{err: assert.AnError}
+		assert.NotPanics(t, func() { reconcileNoopExpand(ctx, m, "file:1234-abcd", 2048, nil) })
+		assert.Len(t, m.calls, 1)
+	})
+}
+
+// TestCapacityAfterNoopExpand verifies that only a legacy file share reports the capacity CNS already
+// holds when the share is larger than the request. Block volumes and FVS handles keep the requested size.
+func TestCapacityAfterNoopExpand(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		volumeID    string
+		requestedMb int64
+		currentMb   int64
+		want        int64
+	}{
+		{"file share larger than requested", "file:1234-abcd", 25 * 1024, 30 * 1024, 30 * 1024},
+		{"file share same as requested", "file:1234-abcd", 25 * 1024, 25 * 1024, 25 * 1024},
+		{"block volume larger than requested", "1234-abcd", 25 * 1024, 30 * 1024, 25 * 1024},
+		{"FVS handle larger than requested", "fv:ns:name", 25 * 1024, 30 * 1024, 25 * 1024},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, capacityAfterNoopExpand(tt.volumeID, tt.requestedMb, tt.currentMb))
+		})
+	}
+}
+
+// TestIsExpansionRequiredFileVolume verifies that for a file volume an expand to the current or a
+// smaller size is reported as not required, so ExpandVolumeUtil does not send CNS a request that
+// CNS would reject.
+func TestIsExpansionRequiredFileVolume(t *testing.T) {
+	ctx := context.Background()
+	const currentMb = int64(1024)
+	fileVolume := &fakeQueryVolumeManager{result: &cnstypes.CnsQueryResult{
+		Volumes: []cnstypes.CnsVolume{{
+			BackingObjectDetails: &cnstypes.CnsVsanFileShareBackingDetails{
+				CnsFileBackingDetails: cnstypes.CnsFileBackingDetails{
+					CnsBackingObjectDetails: cnstypes.CnsBackingObjectDetails{CapacityInMb: currentMb},
+				},
+			},
+		}},
+	}}
+
+	for _, tt := range []struct {
+		name        string
+		requestedMb int64
+		want        bool
+	}{
+		{"larger than current", 2048, true},
+		{"same as current", currentMb, false},
+		{"smaller than current", 512, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, current, err := isExpansionRequired(ctx, "file:1234-abcd", tt.requestedMb, fileVolume)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, currentMb, current)
+		})
+	}
+
+	t.Run("query error", func(t *testing.T) {
+		_, _, err := isExpansionRequired(ctx, "file:1234-abcd", 2048,
+			&fakeQueryVolumeManager{err: assert.AnError})
+		assert.ErrorIs(t, err, assert.AnError)
+	})
+	t.Run("volume not found", func(t *testing.T) {
+		_, _, err := isExpansionRequired(ctx, "file:1234-abcd", 2048,
+			&fakeQueryVolumeManager{result: &cnstypes.CnsQueryResult{}})
+		assert.Error(t, err)
+	})
+}
