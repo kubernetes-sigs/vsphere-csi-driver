@@ -139,6 +139,11 @@ var (
 	IsCSITransactionSupportEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled
 	IsMultipleClustersPerVsphereZoneFSSEnabled bool
+	// IsCnsVolumeAffinityEnabled is true when the supports_cns_volume_affinity capability is
+	// enabled. It is latched at startup: the syncer restarts when the capability flips to
+	// enabled, so event handlers read this value instead of calling IsFSSEnabled, which
+	// re-reads the capabilities CR on every call for late-enablement capabilities.
+	IsCnsVolumeAffinityEnabled bool
 	// ResourceAPIgroupPVC is an empty string as PVC belongs to the core resource group denoted by `""`.
 	ResourceAPIgroupPVC = ""
 
@@ -428,6 +433,15 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.HostLocalStorageSupport) {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.HostLocalStorageSupport, "", "")
+		}
+		// CnsVolumeAffinity gates sending the volume affinity to CNS. If the capability is not
+		// enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities CR and restart
+		// the syncer container when it flips to enabled so the feature becomes active.
+		IsCnsVolumeAffinityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.CnsVolumeAffinity)
+		if !IsCnsVolumeAffinityEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.CnsVolumeAffinity, "", "")
 		}
 		// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory and the
 		// CSINode topology keys for VirtualNodes. Restart the syncer when it flips to enabled.
@@ -4253,6 +4267,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
+			Affinity:              getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor),
 		},
 	}
 

@@ -814,6 +814,12 @@ const (
 	// and PodVM v2 are both enabled; rejected otherwise.
 	AttributeHostLocalTopology = "cns.vmware.com/host-local-topology"
 
+	// CnsVolumeAffinity is the WCP capability that indicates the vCenter accepts and
+	// returns the affinity (zones and host) of a volume in the CNS volume metadata. When it
+	// is enabled on the supervisor, the syncer records a volume's zones from the PV node
+	// affinity in CNS so that clients need not infer them from the datastore.
+	CnsVolumeAffinity = "supports_cns_volume_affinity"
+
 	// PodVMV2Support indicates Supervisor support for cluster-backed virtual nodes.
 	PodVMV2Support = "supports_podvm_v2"
 	// PodVMV2SupportFSS is the pvCSI FSS paired with PodVMV2Support on the supervisor.
@@ -875,6 +881,7 @@ var WCPFeatureStates = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	CnsVolumeAffinity:                       {},
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
@@ -901,6 +908,7 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	CnsVolumeAffinity:                       {},
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},

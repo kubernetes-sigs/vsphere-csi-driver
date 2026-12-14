@@ -1577,6 +1577,8 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 					ContainerCluster:      containerCluster,
 					ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 					EntityMetadata:        volumeToK8sEntityMetadataMap[volumeKey],
+					Affinity: getCnsVolumeAffinity(pv,
+						cnstypes.CnsClusterFlavor(containerCluster.ClusterFlavor)),
 				},
 			}
 			if volumeType == common.BlockVolumeType {

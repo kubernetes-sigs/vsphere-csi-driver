@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -590,6 +591,43 @@ func getTopologySegmentsFromNodeAffinityRules(ctx context.Context,
 	return topologySegments
 }
 
+// getZonesFromNodeAffinityRules returns the sorted, de-duplicated zones listed on the PV's
+// required nodeAffinity, across all node selector terms. The zone order in the PV is not
+// stable, so the result is sorted to let callers compare it with what CNS returns.
+func getZonesFromNodeAffinityRules(pv *v1.PersistentVolume) []string {
+	if pv == nil || pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
+		return nil
+	}
+	var zones []string
+	for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
+		for _, expr := range term.MatchExpressions {
+			if expr.Key == v1.LabelTopologyZone && expr.Operator == v1.NodeSelectorOpIn {
+				zones = append(zones, expr.Values...)
+			}
+		}
+	}
+	slices.Sort(zones)
+	return slices.Compact(zones)
+}
+
+// getCnsVolumeAffinity returns the affinity to record in CNS for a PV, or nil when none
+// should be sent. Affinity is sent only on a Supervisor with the capability enabled, for
+// block volumes whose PV carries a zone. The field is omitted rather than sent empty for
+// other PVs, so CNS never gains affinity for a volume that has none and keeps whatever it
+// already holds.
+func getCnsVolumeAffinity(pv *v1.PersistentVolume,
+	clusterFlavor cnstypes.CnsClusterFlavor) *cnstypes.CnsVolumeAffinity {
+	if clusterFlavor != cnstypes.CnsClusterFlavorWorkload || !IsCnsVolumeAffinityEnabled ||
+		pv == nil || pv.Spec.CSI == nil || IsFileVolume(pv) {
+		return nil
+	}
+	zones := getZonesFromNodeAffinityRules(pv)
+	if len(zones) == 0 {
+		return nil
+	}
+	return &cnstypes.CnsVolumeAffinity{Zones: zones}
+}
+
 // Based on the topology segments, this function locates
 // the right VC for the given volume. If overlapping topology segments are found in nodeAffinity rules,
 // error is returned.
@@ -823,6 +861,7 @@ func createCnsVolume(ctx context.Context, pv *v1.PersistentVolume,
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
+			Affinity:              getCnsVolumeAffinity(pv, metadataSyncer.clusterFlavor),
 		},
 	}
 
