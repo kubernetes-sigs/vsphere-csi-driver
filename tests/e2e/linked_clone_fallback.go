@@ -19,6 +19,7 @@ package e2e
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
 
 	snapv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco/k8sorchestrator"
 )
 
 var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
@@ -58,38 +60,18 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 		source, err := claims.Create(ctx, fallbackClaimSpec(sc, resource.MustParse("2Gi"), ""), metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 		ginkgo.DeferCleanup(claims.Delete, source.Name, metav1.DeleteOptions{})
-		_, err = fpv.WaitForPVClaimBoundPhase(ctx, client,
+		sourcePVs, err := fpv.WaitForPVClaimBoundPhase(ctx, client,
 			[]*v1.PersistentVolumeClaim{source}, framework.ClaimProvisionTimeout)
 		framework.ExpectNoError(err)
 
 		snapshot := createFallbackTestSnapshot(ctx, snapshots, namespace, class, source.Name)
-		clone, err := claims.Create(ctx, fallbackClaimSpec(sc, resource.MustParse("2Gi"), snapshot), metav1.CreateOptions{})
+		clone, err := claims.Create(ctx, fallbackClaimSpec(sc, resource.MustParse("2Gi"), snapshot.Name),
+			metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 		ginkgo.DeferCleanup(claims.Delete, clone.Name, metav1.DeleteOptions{})
 
 		if GetBoolEnvVarOrDefault("LINKED_CLONE_FALLBACK_CAPABILITY_DISABLED", false) {
-			// The same storage class provisions the source above. Wait for external-provisioner
-			// to report that the clone request itself failed, then check that it remains unbound.
-			err = wait.PollUntilContextTimeout(ctx, poll, framework.ClaimProvisionTimeout, true,
-				func(ctx context.Context) (bool, error) {
-					events, err := client.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{
-						FieldSelector: fields.OneTermEqualSelector("involvedObject.uid", string(clone.UID)).String(),
-					})
-					if err != nil {
-						return false, err
-					}
-					for _, event := range events.Items {
-						if event.Reason == "ProvisioningFailed" {
-							return true, nil
-						}
-					}
-					return false, nil
-				})
-			framework.ExpectNoError(err)
-			current, err := claims.Get(ctx, clone.Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
-			gomega.Expect(current.Status.Phase).To(gomega.Equal(v1.ClaimPending))
-			gomega.Expect(current.Annotations).NotTo(gomega.HaveKey(common.AnnKeyLinkedCloneFallback))
+			verifyLinkedCloneRejection(ctx, client, clone, source, sourcePVs[0])
 			return
 		}
 
@@ -101,7 +83,7 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 			supervisorPVC := getPVCFromSupervisorCluster(pv.Spec.CSI.VolumeHandle)
 			gomega.Expect(supervisorPVC.Annotations).To(gomega.HaveKeyWithValue(common.AnnKeyLinkedCloneFallback, "true"))
 		}
-		verifyFallbackVolumeOperations(ctx, admin, client, snapshots, class, namespace, clone.Name, snapshot)
+		verifyFallbackVolumeOperations(ctx, admin, client, snapshots, class, namespace, clone.Name, pv, snapshot, true)
 	})
 
 	ginkgo.It("reconciles a fallback volume provisioned before the guest upgrade", func(ctx context.Context) {
@@ -114,13 +96,61 @@ var _ = ginkgo.Describe("Linked clone full-clone fallback", func() {
 			ginkgo.Skip("requires an upgraded guest cluster")
 		}
 		namespace := GetAndExpectStringEnvVar("LINKED_CLONE_FALLBACK_UPGRADE_NAMESPACE")
-		sourceSnapshot := GetAndExpectStringEnvVar("LINKED_CLONE_FALLBACK_UPGRADE_SNAPSHOT")
+		snapshotName := GetAndExpectStringEnvVar("LINKED_CLONE_FALLBACK_UPGRADE_SNAPSHOT")
 		admin, client := initializeClusterClientsByUserRoles(f.ClientSet)
 		snapshots, class := fallbackSnapshotClient(ctx, f)
-		verifyFallbackVolume(ctx, admin, client, namespace, claim, true)
-		verifyFallbackVolumeOperations(ctx, admin, client, snapshots, class, namespace, claim, sourceSnapshot)
+		pv := verifyFallbackVolume(ctx, admin, client, namespace, claim, true)
+		supervisorPVC := getPVCFromSupervisorCluster(pv.Spec.CSI.VolumeHandle)
+		gomega.Expect(supervisorPVC.Annotations).To(gomega.HaveKeyWithValue(common.AnnKeyLinkedCloneFallback, "true"))
+		snapshot, err := snapshots.SnapshotV1().VolumeSnapshots(namespace).Get(ctx, snapshotName, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		gomega.Expect(pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]).
+			To(gomega.Equal(string(snapshot.UID)), "historical PV must reference the requested source snapshot")
+		verifyFallbackVolumeOperations(ctx, admin, client, snapshots, class, namespace, claim, pv, snapshot, false)
 	})
 })
+
+func verifyLinkedCloneRejection(ctx context.Context, client clientset.Interface,
+	clone, source *v1.PersistentVolumeClaim, sourcePV *v1.PersistentVolume) {
+	supervisorClient, supervisorNamespace, supervisorName := client, clone.Namespace, clone.Name
+	if guestCluster {
+		supervisorClient, supervisorNamespace = getSvcClientAndNamespace()
+		prefix, ok := strings.CutSuffix(sourcePV.Spec.CSI.VolumeHandle, string(source.UID))
+		gomega.Expect(ok && strings.HasSuffix(prefix, "-")).To(gomega.BeTrue(), "expected a pvCSI volume handle")
+		supervisorName = prefix + string(clone.UID)
+	}
+	claims := supervisorClient.CoreV1().PersistentVolumeClaims(supervisorNamespace)
+	err := wait.PollUntilContextTimeout(ctx, poll, framework.ClaimProvisionTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			pvc, err := claims.Get(ctx, supervisorName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			gomega.Expect(pvc.Status.Phase).NotTo(gomega.Equal(v1.ClaimBound))
+			gomega.Expect(pvc.Annotations).NotTo(gomega.HaveKey(common.AnnKeyLinkedCloneFallback))
+			events, err := supervisorClient.CoreV1().Events(supervisorNamespace).List(ctx, metav1.ListOptions{
+				FieldSelector: fields.OneTermEqualSelector("involvedObject.uid", string(pvc.UID)).String(),
+			})
+			if err != nil {
+				return false, err
+			}
+			for _, event := range events.Items {
+				if event.Reason == "ProvisioningFailed" &&
+					strings.Contains(event.Message, "vim.fault.CnsLinkedCloneNotSupportedFault") {
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+	framework.ExpectNoError(err, "waiting for the typed CNS linked clone rejection on the Supervisor PVC")
+	current, err := client.CoreV1().PersistentVolumeClaims(clone.Namespace).Get(ctx, clone.Name, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	gomega.Expect(current.Status.Phase).To(gomega.Equal(v1.ClaimPending))
+	gomega.Expect(current.Annotations).NotTo(gomega.HaveKey(common.AnnKeyLinkedCloneFallback))
+}
 
 func fallbackClaimSpec(sc string, size resource.Quantity, snapshot string) *v1.PersistentVolumeClaim {
 	claim := &v1.PersistentVolumeClaim{
@@ -145,28 +175,28 @@ func fallbackClaimSpec(sc string, size resource.Quantity, snapshot string) *v1.P
 func fallbackSnapshotClient(ctx context.Context, f *framework.Framework) (*snapclient.Clientset, string) {
 	snapshots, err := snapclient.NewForConfig(f.ClientConfig())
 	framework.ExpectNoError(err)
-	classes := snapshots.SnapshotV1().VolumeSnapshotClasses()
-	class, err := classes.Create(ctx, getVolumeSnapshotClassSpec(snapv1.VolumeSnapshotContentDelete, nil),
-		metav1.CreateOptions{})
+	class, err := createVolumeSnapshotClass(ctx, snapshots, string(snapv1.VolumeSnapshotContentDelete))
 	framework.ExpectNoError(err)
-	ginkgo.DeferCleanup(classes.Delete, class.Name, metav1.DeleteOptions{})
 	return snapshots, class.Name
 }
 
 func createFallbackTestSnapshot(ctx context.Context, client *snapclient.Clientset,
-	namespace, class, pvc string) string {
+	namespace, class, pvc string) *snapv1.VolumeSnapshot {
 	snapshots := client.SnapshotV1().VolumeSnapshots(namespace)
 	snapshot, err := snapshots.Create(ctx, getVolumeSnapshotSpec(namespace, class, pvc), metav1.CreateOptions{})
 	framework.ExpectNoError(err)
 	ginkgo.DeferCleanup(func(ctx context.Context) {
-		err := snapshots.Delete(ctx, snapshot.Name, metav1.DeleteOptions{})
+		err := snapshots.Delete(ctx, snapshot.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &snapshot.UID},
+		})
 		if !apierrors.IsNotFound(err) {
 			framework.ExpectNoError(err)
+			framework.ExpectNoError(waitForVolumeSnapshotToBeDeleted(ctx, client, namespace, snapshot.Name))
 		}
 	})
 	_, err = waitForVolumeSnapshotReadyToUse(*client, ctx, namespace, snapshot.Name)
 	framework.ExpectNoError(err)
-	return snapshot.Name
+	return snapshot
 }
 
 func verifyFallbackVolume(ctx context.Context, admin, client clientset.Interface,
@@ -199,20 +229,43 @@ func verifyFallbackVolume(ctx context.Context, admin, client clientset.Interface
 }
 
 func verifyFallbackVolumeOperations(ctx context.Context, admin, client clientset.Interface,
-	snapshots *snapclient.Clientset, class, namespace, claim, sourceSnapshot string) {
-	err := snapshots.SnapshotV1().VolumeSnapshots(namespace).Delete(ctx, sourceSnapshot, metav1.DeleteOptions{})
-	framework.ExpectNoError(err)
-	framework.ExpectNoError(waitForVolumeSnapshotToBeDeleted(ctx, snapshots, namespace, sourceSnapshot))
+	snapshots *snapclient.Clientset, class, namespace, claim string, pv *v1.PersistentVolume,
+	sourceSnapshot *snapv1.VolumeSnapshot, provisionChild bool) {
 	claims := client.CoreV1().PersistentVolumeClaims(namespace)
 	pvc, err := claims.Get(ctx, claim, metav1.GetOptions{})
 	framework.ExpectNoError(err)
+	gomega.Expect(pvc.Spec.VolumeName).To(gomega.Equal(pv.Name))
+	gomega.Expect(pv.Spec.ClaimRef).NotTo(gomega.BeNil())
+	gomega.Expect(pvc.UID).To(gomega.Equal(pv.Spec.ClaimRef.UID))
+	source, err := k8sorchestrator.GetPVCDataSource(ctx, pvc)
+	framework.ExpectNoError(err)
+	gomega.Expect(source).NotTo(gomega.BeNil())
+	gomega.Expect(source.Kind).To(gomega.Equal("VolumeSnapshot"))
+	gomega.Expect(source.APIVersion).To(gomega.Equal(snapv1.GroupName))
+	gomega.Expect(source.Namespace).To(gomega.Equal(sourceSnapshot.Namespace))
+	gomega.Expect(source.Name).To(gomega.Equal(sourceSnapshot.Name))
+	err = snapshots.SnapshotV1().VolumeSnapshots(namespace).Delete(ctx, sourceSnapshot.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &sourceSnapshot.UID},
+	})
+	framework.ExpectNoError(err)
+	framework.ExpectNoError(waitForVolumeSnapshotToBeDeleted(ctx, snapshots, namespace, sourceSnapshot.Name))
 	size := pvc.Spec.Resources.Requests[v1.ResourceStorage]
 	size.Add(resource.MustParse("1Gi"))
 	pvc, err = expandPVCSize(pvc, size, client)
 	framework.ExpectNoError(err)
 	framework.ExpectNoError(waitForPvResizeForGivenPvc(pvc, admin, totalResizeWaitPeriod))
 	newSnapshot := createFallbackTestSnapshot(ctx, snapshots, namespace, class, claim)
-	_, err = claims.Create(ctx, fallbackClaimSpec(*pvc.Spec.StorageClassName, size, newSnapshot),
-		metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
-	framework.ExpectNoError(err, "linked clone admission from a snapshot of the fallback volume")
+	options := metav1.CreateOptions{}
+	if !provisionChild {
+		options.DryRun = []string{metav1.DryRunAll}
+	}
+	child, err := claims.Create(ctx, fallbackClaimSpec(*pvc.Spec.StorageClassName, size, newSnapshot.Name), options)
+	framework.ExpectNoError(err, "linked clone request from a snapshot of the fallback volume")
+	if provisionChild {
+		ginkgo.DeferCleanup(claims.Delete, child.Name, metav1.DeleteOptions{})
+		_, err = fpv.WaitForPVClaimBoundPhase(ctx, client,
+			[]*v1.PersistentVolumeClaim{child}, framework.ClaimProvisionTimeout)
+		framework.ExpectNoError(err)
+		verifyFallbackVolume(ctx, admin, client, namespace, child.Name, false)
+	}
 }

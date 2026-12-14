@@ -39,18 +39,18 @@ func reconcileGuestLinkedCloneFallback(ctx context.Context, guestClient kubernet
 		return false, nil
 	}
 
-	_, requested := pvc.Annotations[common.AnnKeyLinkedClone]
 	_, guestRecord := pvc.Annotations[common.AnnKeyLinkedCloneFallback]
 	_, pvRecord := pv.Annotations[common.AnnKeyLinkedCloneFallback]
+	sourceKey := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
+	sourceUID := pv.Spec.CSI.VolumeAttributes[sourceKey]
+	label, labeled := pv.Labels[sourceKey]
 	fallback := common.IsLinkedCloneFallback(supervisorPVC)
-	if (fallback && !requested) || (!fallback && !guestRecord && !pvRecord) {
+	labelMatches := label == sourceUID && labeled == (sourceUID != "")
+	if !fallback && !guestRecord && !pvRecord && labelMatches {
 		return false, nil
 	}
-
-	sourceKey := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
-	_, labeled := pv.Labels[sourceKey]
 	if fallback && common.IsLinkedCloneFallback(pvc) && !labeled &&
-		(pv.Spec.CSI.VolumeAttributes[sourceKey] == "" || pv.Annotations[common.AnnKeyLinkedCloneFallback] == "true") {
+		((sourceUID == "" && !pvRecord) || (sourceUID != "" && pv.Annotations[common.AnnKeyLinkedCloneFallback] == "true")) {
 		return true, nil
 	}
 
@@ -73,9 +73,9 @@ func reconcileGuestLinkedCloneFallback(ctx context.Context, guestClient kubernet
 		pv.Name, fallback)
 }
 
-// On PV add, fallback is nil and the current PV marker determines whether to publish the label.
-// Full sync supplies the verified Supervisor decision. Update the marker and label together so a
-// concurrent PV add can never restore a stale label after the repair.
+// On PV add, only publish protection for PVs without a fallback marker. Full sync
+// verifies the Supervisor decision before removing protection or changing markers.
+// Both paths check the live PV so replay cannot undo a concurrent full-sync repair.
 func reconcileGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Interface,
 	observed *v1.PersistentVolume, pvc *v1.PersistentVolumeClaim, fallback *bool) (bool, error) {
 	volumes := guestClient.CoreV1().PersistentVolumes()
@@ -96,13 +96,14 @@ func reconcileGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Int
 		sourceKey := common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID
 		sourceUID := pv.Spec.CSI.VolumeAttributes[sourceKey]
 		marker, marked := pv.Annotations[common.AnnKeyLinkedCloneFallback]
-		wantMarker := marker == "true"
-		if fallback != nil {
-			wantMarker = *fallback && sourceUID != ""
+		if fallback == nil && (marker == "true" || sourceUID == "") {
+			matched = true
+			return nil
 		}
+		wantMarker := fallback != nil && *fallback && sourceUID != ""
 		label, labeled := pv.Labels[sourceKey]
-		wantLabel := sourceUID != "" && !wantMarker && (fallback == nil || !*fallback)
-		markerMatches := (!wantMarker && !marked) || (wantMarker && marker == "true")
+		wantLabel := sourceUID != "" && (fallback == nil || !*fallback)
+		markerMatches := fallback == nil || (!wantMarker && !marked) || (wantMarker && marker == "true")
 		labelMatches := (!wantLabel && !labeled) || (wantLabel && label == sourceUID)
 		if markerMatches && labelMatches {
 			matched = true
@@ -113,7 +114,7 @@ func reconcileGuestLinkedClonePV(ctx context.Context, guestClient kubernetes.Int
 				pv.Annotations = make(map[string]string)
 			}
 			pv.Annotations[common.AnnKeyLinkedCloneFallback] = "true"
-		} else {
+		} else if fallback != nil {
 			delete(pv.Annotations, common.AnnKeyLinkedCloneFallback)
 		}
 		if wantLabel {

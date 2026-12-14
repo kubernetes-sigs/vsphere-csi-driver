@@ -37,7 +37,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
 	wcpcapv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 
@@ -739,7 +741,18 @@ func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
 	if err := wcpcapapis.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&wcpcapv1alpha1.Capabilities{}).Build()
+	var timeoutNextRead bool
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&wcpcapv1alpha1.Capabilities{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, client ctrlclient.WithWatch, key ctrlclient.ObjectKey,
+				obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				if timeoutNextRead {
+					timeoutNextRead = false
+					return apierrors.NewTimeoutError("injected capabilities read timeout", 0)
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
 	c := &controller{capabilitiesClient: client}
 	if c.supportsLinkedCloneFallback(ctx) {
 		t.Fatal("missing Capabilities object enabled fallback")
@@ -763,5 +776,12 @@ func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
 		if got := c.supportsLinkedCloneFallback(ctx); got != enabled {
 			t.Fatalf("fallback capability = %t, want %t", got, enabled)
 		}
+	}
+	timeoutNextRead = true
+	if c.supportsLinkedCloneFallback(ctx) {
+		t.Fatal("failed Capabilities read enabled fallback")
+	}
+	if !c.supportsLinkedCloneFallback(ctx) {
+		t.Fatal("fallback did not recover after the temporary Capabilities read failure")
 	}
 }

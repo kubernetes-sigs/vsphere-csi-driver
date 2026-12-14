@@ -594,10 +594,10 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 		return err
 	}
 
-	var verifiedFallbackRecords, failedFallbackRecords int
+	var verifiedLinkedClones, failedLinkedClones int
 	defer func() {
-		log.Infof("FullSync: verified or reconciled %d guest linked clone fallback records, %d failed",
-			verifiedFallbackRecords, failedFallbackRecords)
+		log.Infof("FullSync: verified or reconciled %d guest linked clone volumes, %d failed",
+			verifiedLinkedClones, failedLinkedClones)
 	}()
 
 	for _, pv := range pvList {
@@ -617,12 +617,12 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 					var verified bool
 					verified, err = reconcileGuestLinkedCloneFallback(ctx, metadataSyncer.guestClient, pvc, pv, svPVC)
 					if verified {
-						verifiedFallbackRecords++
+						verifiedLinkedClones++
 					}
 				}
 				if err != nil && !apierrors.IsNotFound(err) {
-					failedFallbackRecords++
-					log.Warnf("FullSync: could not reconcile linked clone fallback for guest PV %q: %v", pv.Name, err)
+					failedLinkedClones++
+					log.Warnf("FullSync: could not reconcile linked clone metadata for guest PV %q: %v", pv.Name, err)
 				}
 			}
 

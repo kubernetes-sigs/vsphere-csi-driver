@@ -43,6 +43,11 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 		supervisorMark string
 		guestMark      string
 		pvMark         string
+		missingLabel   bool
+		missingRequest bool
+		wrongLabel     bool
+		replayFirst    bool
+		sharedSnapshot bool
 		badUID         bool
 		pending        bool
 		conflict       bool
@@ -53,14 +58,23 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 		wantLabel      string
 	}{
 		{name: "historical fallback with false fast provisioning", supervisorMark: "true", conflict: true,
-			verified: true, wantGuestMark: "true", wantPVMark: "true"},
+			sharedSnapshot: true, verified: true, wantGuestMark: "true", wantPVMark: "true"},
 		{name: "normalize invalid guest marker", supervisorMark: "true", guestMark: "false",
 			verified: true, wantGuestMark: "true", wantPVMark: "true"},
-		{name: "clear a stale marker and restore protection", guestMark: "true", pvMark: "true",
+		{name: "clear a stale marker and restore protection", guestMark: "true", pvMark: "true", missingLabel: true,
 			verified: true, wantLabel: "snapshot"},
+		{name: "PV add preserves protection with a stale marker", guestMark: "true", pvMark: "true",
+			replayFirst: true, verified: true, wantLabel: "snapshot"},
+		{name: "repair missing protection without fallback records", missingLabel: true,
+			verified: true, wantLabel: "snapshot"},
+		{name: "repair incorrect protection without fallback records", wrongLabel: true,
+			verified: true, wantLabel: "snapshot"},
+		{name: "backfill a verified fallback with missing request metadata", supervisorMark: "true", missingRequest: true,
+			verified: true, wantGuestMark: "true", wantPVMark: "true"},
 		{name: "same PVC name and different UID", supervisorMark: "true", badUID: true, wantLabel: "snapshot"},
 		{name: "unbound supervisor PVC", guestMark: "true", pending: true, wantGuestMark: "true", wantLabel: "snapshot"},
-		{name: "retry after PVC update failure", supervisorMark: "true", denyUpdate: true, wantPVMark: "true"},
+		{name: "retry after PVC update failure", supervisorMark: "true", denyUpdate: true,
+			wantGuestMark: "true", wantPVMark: "true"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,9 +108,17 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			if tt.guestMark != "" {
 				pvc.Annotations[key] = tt.guestMark
 			}
+			if tt.missingRequest {
+				delete(pvc.Annotations, common.AnnKeyLinkedClone)
+			}
 			if tt.pvMark != "" {
 				pv.Annotations = map[string]string{key: tt.pvMark}
+			}
+			if tt.missingLabel {
 				delete(pv.Labels, sourceKey)
+			}
+			if tt.wrongLabel {
+				pv.Labels[sourceKey] = "wrong-snapshot"
 			}
 			if tt.badUID {
 				pvc.UID = "replacement-uid"
@@ -107,15 +129,31 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			client := fake.NewClientset(pvc, pv)
 			claims := client.CoreV1().PersistentVolumeClaims(pvc.Namespace)
 			volumes := client.CoreV1().PersistentVolumes()
+			if tt.sharedSnapshot {
+				dependent := pv.DeepCopy()
+				dependent.Name = "genuine-linked-clone"
+				dependent.UID = "other-pv"
+				_, err := volumes.Create(ctx, dependent, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			if tt.replayFirst {
+				_, err := reconcileGuestLinkedClonePV(ctx, client, pv, nil, nil)
+				require.NoError(t, err)
+				livePV, err := volumes.Get(ctx, pv.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, "snapshot", livePV.Labels[sourceKey])
+			}
 			if tt.conflict || tt.denyUpdate {
 				conflict := tt.conflict
+				denyUpdate := tt.denyUpdate
 				client.PrependReactor("update", "persistentvolumeclaims", func(ktesting.Action) (bool, runtime.Object, error) {
 					if conflict {
 						conflict = false
 						return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"},
 							pvc.Name, errors.New("concurrent update"))
 					}
-					if tt.denyUpdate {
+					if denyUpdate {
+						denyUpdate = false
 						return true, nil, errors.New("injected write failure")
 					}
 					return false, nil, nil
@@ -125,10 +163,14 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			verified, err := reconcileGuestLinkedCloneFallback(ctx, client, pvc, pv, sv)
 			if tt.denyUpdate {
 				require.Error(t, err)
+				require.False(t, verified)
+				verified, err = reconcileGuestLinkedCloneFallback(ctx, client, pvc, pv, sv)
+				require.NoError(t, err)
+				require.True(t, verified)
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, tt.verified, verified)
+			require.Equal(t, tt.verified || tt.denyUpdate, verified)
 			livePVC, err := claims.Get(ctx, pvc.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			livePV, err := volumes.Get(ctx, pv.Name, metav1.GetOptions{})
@@ -138,7 +180,14 @@ func TestReconcileGuestLinkedCloneFallback(t *testing.T) {
 			require.Equal(t, tt.wantLabel, livePV.Labels[sourceKey])
 			require.Equal(t, "snapshot", livePV.Spec.CSI.VolumeAttributes[sourceKey])
 
-			if tt.verified {
+			if tt.sharedSnapshot {
+				dependents, err := volumes.List(ctx, metav1.ListOptions{LabelSelector: sourceKey + "=snapshot"})
+				require.NoError(t, err)
+				require.Len(t, dependents.Items, 1)
+				require.Equal(t, "genuine-linked-clone", dependents.Items[0].Name)
+			}
+
+			if verified {
 				client.ClearActions()
 				// Replaying the add event from before the repair cannot restore the stale label.
 				_, err := reconcileGuestLinkedClonePV(ctx, client, pv, nil, nil)

@@ -27,10 +27,12 @@ Here are the detailed steps on how to run e2e tests on [Multi master k8s cluster
 ### Linked clone full-clone fallback
 
 Run the suite with the Ginkgo focus `Linked clone full-clone fallback` against both Supervisor and guest clusters.
+Set `VOLUME_SNAPSHOT_CLASS_DELETE` to the configured snapshot class for the cluster under test.
 Set `LINKED_CLONE_FALLBACK_STORAGE_CLASS` to an expandable StorageClass backed by a policy that permits full clones
 and causes CNS to reject linked clones. Enable the Supervisor capability
-`supports_cns_linked_clone_not_supported_fault` for the first run. For a second run, disable the capability and set
-`LINKED_CLONE_FALLBACK_CAPABILITY_DISABLED=true`.
+`supports_cns_linked_clone_not_supported_fault` for the first run. The test provisions a fallback volume, expands it,
+and provisions another fallback from a new snapshot of the expanded volume. For a second run, disable the capability and
+set `LINKED_CLONE_FALLBACK_CAPABILITY_DISABLED=true`. The test checks the typed CNS rejection on the Supervisor PVC.
 
 For the guest upgrade case, provision a fallback PVC with a pre-upgrade pvCSI that leaves
 `linked-clone-source-uid` on the guest PV, then upgrade the guest without recreating the claim. Set

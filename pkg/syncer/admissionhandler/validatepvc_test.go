@@ -1902,6 +1902,7 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 		// linkedPV models an existing linked clone with a stale or manually set PVC record.
 		linkedPV        bool
 		verifiedPV      bool
+		protectedPV     bool
 		expectedAllowed bool
 	}{
 		{
@@ -1912,7 +1913,13 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 		{
 			name:            "a linked clone PVC with fast-provisioning false cannot be expanded",
 			annotations:     map[string]string{common.AnnKeyLinkedClone: "false"},
+			linkedPV:        true,
 			expectedAllowed: false,
+		},
+		{
+			name:            "an ordinary PVC with stale fast provisioning metadata can be expanded",
+			annotations:     map[string]string{common.AnnKeyLinkedClone: "false"},
+			expectedAllowed: true,
 		},
 		{
 			name: "a linked clone PVC that fell back to a full clone can be expanded",
@@ -1942,11 +1949,22 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			expectedAllowed: false,
 		},
 		{
+			name: "fallback markers cannot override an active dependency label",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "true",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			linkedPV:    true,
+			verifiedPV:  true,
+			protectedPV: true,
+		},
+		{
 			name: "a linked clone PVC whose fallback annotation is not true cannot be expanded",
 			annotations: map[string]string{
 				common.AnnKeyLinkedClone:         "true",
 				common.AnnKeyLinkedCloneFallback: "false",
 			},
+			linkedPV:        true,
 			expectedAllowed: false,
 		},
 	}
@@ -1956,6 +1974,9 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			if test.verifiedPV {
 				pv.Annotations = map[string]string{common.AnnKeyLinkedCloneFallback: "true"}
 			}
+			if test.protectedPV {
+				pv.Labels = map[string]string{common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID: "snapshot-uid"}
+			}
 			useFakeK8sClient(t, pv)
 			resp := validatePVCForCluster(context.Background(), expandRequest(t, test.annotations), true)
 			assert.Equal(t, test.expectedAllowed, resp.Allowed)
@@ -1964,6 +1985,22 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("guest metadata-only updates", func(t *testing.T) {
+		annotated := expandRequest(t, map[string]string{common.AnnKeyLinkedClone: "false"}).OldObject
+		ordinary := expandRequest(t, nil).OldObject
+		req := expandRequest(t, nil)
+		useFakeK8sClient(t, testGuestClonePV("pvc", false))
+		req.OldObject, req.Object = ordinary, annotated
+		assert.False(t, validatePVCForCluster(context.Background(), req, true).Allowed,
+			"adding fast provisioning after PVC creation must be rejected")
+		req.OldObject, req.Object = annotated, ordinary
+		assert.True(t, validatePVCForCluster(context.Background(), req, true).Allowed,
+			"an ordinary bound volume can have stale fast provisioning metadata removed")
+		useFakeK8sClient(t, testGuestClonePV("pvc", true))
+		assert.False(t, validatePVCForCluster(context.Background(), req, true).Allowed,
+			"a genuine linked clone must keep its fast provisioning annotation")
+	})
 }
 
 // TestValidateGuestPVCOperationSecondLevelLinkedClone verifies that a linked clone cannot be created from a snapshot of
@@ -2010,6 +2047,7 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 		{
 			name:                 "the source PVC is a linked clone",
 			sourceAnnotations:    map[string]string{common.AnnKeyLinkedClone: "true"},
+			linkedPV:             true,
 			expectedAllowed:      false,
 			expectedMessageMatch: "cannot create a LinkedClone",
 		},
@@ -2037,6 +2075,7 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 				common.AnnKeyLinkedClone:         "true",
 				common.AnnKeyLinkedCloneFallback: "false",
 			},
+			linkedPV:             true,
 			expectedAllowed:      false,
 			expectedMessageMatch: "cannot create a LinkedClone",
 		},
@@ -2044,6 +2083,7 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 			// pvCSI provisions a linked clone for a guest PVC that has the annotation, whatever its value.
 			name:                 "the source PVC is a linked clone with the annotation set to false",
 			sourceAnnotations:    map[string]string{common.AnnKeyLinkedClone: "false"},
+			linkedPV:             true,
 			expectedAllowed:      false,
 			expectedMessageMatch: "cannot create a LinkedClone",
 		},
