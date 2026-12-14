@@ -27,6 +27,7 @@ import (
 	neturl "net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1172,6 +1173,20 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	return nil
 }
 
+// DisconnectAll logs out every client of vc: PBM, vim25 and CNS. A failure is logged, not returned, because
+// the caller is discarding vc either way.
+func (vc *VirtualCenter) DisconnectAll(ctx context.Context) {
+	log := logger.GetLogger(ctx)
+	host := vc.Config.Host
+	if err := vc.DisconnectPbm(ctx); err != nil {
+		log.Warnf("failed to disconnect VC pbm %s, couldn't unregister", host)
+	}
+	if err := vc.Disconnect(ctx); err != nil {
+		log.Warnf("failed to disconnect VC %s, couldn't unregister", host)
+	}
+	vc.DisconnectCns(ctx)
+}
+
 // ClientVersion returns the vCenter API version reported by the current client. ok is false while
 // there is no client: before the first Connect, or after Disconnect. The version of a connected
 // client can itself be empty, so callers must test ok, not the string, to tell "unknown" from "empty".
@@ -1394,6 +1409,48 @@ func UnregisterVirtualCenterForHost(ctx context.Context, host commontypes.FQDN) 
 	}
 	delete(vCenterInstances, host)
 	return nil
+}
+
+// ReplaceVirtualCenterInstance makes vc, which the caller has already connected, the instance registered for
+// vc.Config.Host, in both the virtual center manager and the instance cache. It is used on config reload, once
+// the caller has switched everything that uses the vCenter (volume manager, auth manager) over to vc.
+//
+// The instances vc replaces are logged out after the swap, and outside vCenterInstancesLock: the one registered
+// for vc's host before, and, if previousHost names a different host, the one registered for previousHost, whose
+// entry is removed. Logging them out only now means an operation that still reads the registry during the switch
+// gets a connected instance, and reusing the caller's connected vc means the reload opens no session it does not
+// keep.
+func ReplaceVirtualCenterInstance(ctx context.Context, vc *VirtualCenter, previousHost commontypes.FQDN) {
+	log := logger.GetLogger(ctx)
+	host := vc.Config.Host
+	GetVirtualCenterManager(ctx) // initializes vcManagerInst, the registry the swap below writes to
+	mgr := vcManagerInst
+
+	var replaced []*VirtualCenter
+	keep := func(old *VirtualCenter) {
+		if old != nil && old != vc && !slices.Contains(replaced, old) {
+			replaced = append(replaced, old)
+		}
+	}
+	vCenterInstancesLock.Lock()
+	keep(vCenterInstances[host])
+	if old, loaded := mgr.virtualCenters.Swap(host, vc); loaded {
+		keep(old.(*VirtualCenter))
+	}
+	vCenterInstances[host] = vc
+	if !previousHost.IsEmpty() && previousHost != host {
+		keep(vCenterInstances[previousHost])
+		delete(vCenterInstances, previousHost)
+		if old, loaded := mgr.virtualCenters.LoadAndDelete(previousHost); loaded {
+			keep(old.(*VirtualCenter))
+		}
+	}
+	vCenterInstancesLock.Unlock()
+
+	log.Infof("vCenterInstance for vCenter %q replaced; logging out %d previous instance(s)", host, len(replaced))
+	for _, old := range replaced {
+		old.DisconnectAll(ctx)
+	}
 }
 
 // UnregisterAllVirtualCenters helps unregister and logout all registered vCenter instances

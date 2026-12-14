@@ -20,14 +20,18 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/govmomi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25/mo"
 
 	cnsvolumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -41,16 +45,36 @@ import (
 // This file is named so that its tests run after TestSyncerWorkflows. ReloadConfiguration retrieves the
 // process wide volume manager instance, which TestSyncerWorkflows initializes.
 
-// resetRecordingManager records the vCenter instances passed to ResetManager.
+// resetRecordingManager records the vCenter instances passed to ResetManager. onReset, if set, runs at the
+// moment of the reset, so a test can check the state the rest of the process sees while the switch happens.
 type resetRecordingManager struct {
 	cnsvolumes.Manager
 	resetVCs []*cnsvsphere.VirtualCenter
 	resetErr error
+	onReset  func(vc *cnsvsphere.VirtualCenter)
 }
 
 func (m *resetRecordingManager) ResetManager(_ context.Context, vc *cnsvsphere.VirtualCenter) error {
 	m.resetVCs = append(m.resetVCs, vc)
+	if m.onReset != nil {
+		m.onReset(vc)
+	}
 	return m.resetErr
+}
+
+// liveSessions returns how many sessions the vcsim server holds, not counting the one used to ask.
+func liveSessions(t *testing.T, server *url.URL) int {
+	t.Helper()
+	ctx := context.Background()
+	u := *server
+	u.User = simulator.DefaultLogin
+	client, err := govmomi.NewClient(ctx, &u, true)
+	require.NoError(t, err)
+	defer func() { _ = client.Logout(ctx) }()
+	var sm mo.SessionManager
+	require.NoError(t, property.DefaultCollector(client.Client).RetrieveOne(ctx,
+		*client.ServiceContent.SessionManager, []string{"sessionList"}, &sm))
+	return len(sm.SessionList) - 1
 }
 
 // workloadReloadTestEnv is a Supervisor metadata syncer wired to a vcsim vCenter that is reachable as
@@ -61,6 +85,7 @@ type workloadReloadTestEnv struct {
 	volMgr   *resetRecordingManager
 	port     string
 	confPath string
+	server   *url.URL
 }
 
 func (e *workloadReloadTestEnv) writeConfig(t *testing.T, host string) {
@@ -82,7 +107,8 @@ func newWorkloadReloadTestEnv(t *testing.T) *workloadReloadTestEnv {
 	server := model.Service.NewServer()
 	t.Cleanup(server.Close)
 
-	e := &workloadReloadTestEnv{port: server.URL.Port(), confPath: filepath.Join(t.TempDir(), "csi-vsphere.conf")}
+	e := &workloadReloadTestEnv{port: server.URL.Port(), confPath: filepath.Join(t.TempDir(), "csi-vsphere.conf"),
+		server: server.URL}
 	t.Setenv("VSPHERE_CSI_CONFIG", e.confPath)
 	e.writeConfig(t, "localhost")
 
@@ -147,6 +173,75 @@ func TestWorkloadReloadConfigurationForcedReconnectCreatesNewInstance(t *testing
 	assert.NotSame(t, old, e.volMgr.resetVCs[0], "a forced reconnect must create a new vCenter instance")
 	assert.NotNil(t, e.volMgr.resetVCs[0].Client)
 	assert.Nil(t, old.Client, "the previous session must be logged out")
+}
+
+// TestWorkloadReloadConfigurationReconnectLeavesNoExtraSession guards against the reload opening a session only
+// to check the new credentials and never closing it: after reconnects, vCenter must hold exactly one session for
+// the syncer, the one it uses.
+func TestWorkloadReloadConfigurationReconnectLeavesNoExtraSession(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnv(t)
+	_, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	before := liveSessions(t, e.server)
+
+	for i := 0; i < 3; i++ {
+		// A reload swaps in the process wide volume manager. Put the recording manager back first, so the
+		// process wide one, which other tests in this package use, is never reset to this test's vCenter.
+		e.syncer.volumeManager = e.volMgr
+		require.NoError(t, ReloadConfiguration(e.syncer, true))
+	}
+
+	assert.Equal(t, before, liveSessions(t, e.server), "each reload must close every session it does not keep")
+	require.Len(t, e.volMgr.resetVCs, 3)
+	current := e.volMgr.resetVCs[2]
+	_, connected := current.ClientVersion()
+	assert.True(t, connected, "the instance the volume manager uses must stay connected")
+	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, e.vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, current, registered, "the registry must hold the instance the volume manager uses")
+	cached, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	assert.Same(t, registered, cached, "the registry and the instance cache must hold the same instance")
+}
+
+// TestWorkloadReloadConfigurationReconnectSwitchesBeforeDisconnecting guards against logging out the instance in
+// use before its replacement is stored: operations that run during the switch must see a connected instance.
+func TestWorkloadReloadConfigurationReconnectSwitchesBeforeDisconnecting(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnv(t)
+	old, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	oldConnectedAtReset := false
+	e.volMgr.onReset = func(vc *cnsvsphere.VirtualCenter) {
+		_, oldConnectedAtReset = old.ClientVersion()
+	}
+
+	require.NoError(t, ReloadConfiguration(e.syncer, true))
+
+	assert.True(t, oldConnectedAtReset, "the previous instance must still be connected when the new one is stored")
+	_, connected := old.ClientVersion()
+	assert.False(t, connected, "the previous instance must be logged out once the new one is in use")
+}
+
+// TestWorkloadReloadConfigurationReconnectFailedSwitchKeepsCurrentSession checks that when the switch fails after
+// the new session is open, the instance the syncer still uses is kept and the new session is logged out.
+func TestWorkloadReloadConfigurationReconnectFailedSwitchKeepsCurrentSession(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnv(t)
+	old, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	e.volMgr.resetErr = fmt.Errorf("reset failed")
+	before := liveSessions(t, e.server)
+
+	require.Error(t, ReloadConfiguration(e.syncer, true))
+
+	_, connected := old.ClientVersion()
+	assert.True(t, connected, "the instance still in use must stay connected when the switch fails")
+	assert.Equal(t, before, liveSessions(t, e.server), "the abandoned new session must be logged out")
+	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, e.vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, old, registered, "the registry must keep the instance still in use")
 }
 
 // vcsim accepts any password, so an unusable new config is simulated with an unreachable vCenter port.

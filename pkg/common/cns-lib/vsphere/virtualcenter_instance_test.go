@@ -209,3 +209,120 @@ func TestUnregisterAllVirtualCentersClearsCache(t *testing.T) {
 	assert.Empty(t, vCenterInstances, "logged out instances must not be handed out again")
 	vCenterInstancesLock.RUnlock()
 }
+
+// connectedNewInstance returns a new, connected instance for vcconfig that is not registered anywhere, the way
+// a config reload builds one.
+func connectedNewInstance(t *testing.T, vcconfig *VirtualCenterConfig) *VirtualCenter {
+	t.Helper()
+	cfg := *vcconfig
+	vc := &VirtualCenter{Config: &cfg, ClientMutex: &sync.Mutex{}}
+	require.NoError(t, vc.Connect(context.Background()))
+	return vc
+}
+
+func isConnected(vc *VirtualCenter) bool {
+	_, ok := vc.ClientVersion()
+	return ok
+}
+
+func TestReplaceVirtualCenterInstance_SameHostSwapsThenLogsOutPrevious(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	old, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	vc := connectedNewInstance(t, vcconfig)
+
+	ReplaceVirtualCenterInstance(ctx, vc, vcconfig.Host)
+
+	assert.True(t, isConnected(vc), "the new instance must stay connected")
+	assert.False(t, isConnected(old), "the previous instance must be logged out")
+	registered, err := GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, vc, registered)
+	cached, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	assert.Same(t, vc, cached, "the instance cache must return the new instance without reconnecting")
+}
+
+// TestReplaceVirtualCenterInstance_LogsOutDirectlyRegisteredVC covers the WCP controller, which registers its
+// vCenter with the manager directly at init, so the instance cache has no entry for it.
+func TestReplaceVirtualCenterInstance_LogsOutDirectlyRegisteredVC(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	old, err := GetVirtualCenterManager(ctx).RegisterVirtualCenter(ctx, vcconfig)
+	require.NoError(t, err)
+	require.NoError(t, old.Connect(ctx))
+	vc := connectedNewInstance(t, vcconfig)
+
+	ReplaceVirtualCenterInstance(ctx, vc, vcconfig.Host)
+
+	assert.False(t, isConnected(old), "the directly registered previous instance must be logged out")
+	registered, err := GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, vc, registered)
+}
+
+func TestReplaceVirtualCenterInstance_HostChangeDropsPreviousHost(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	oldConfig := *vcconfig
+	oldConfig.Host = commontypes.NewFQDN("localhost") // the same vcsim, reached under another name
+	old, err := GetVirtualCenterInstanceForVCenterConfig(ctx, &oldConfig, false)
+	require.NoError(t, err)
+	vc := connectedNewInstance(t, vcconfig)
+
+	ReplaceVirtualCenterInstance(ctx, vc, oldConfig.Host)
+
+	assert.False(t, isConnected(old), "the previous host's instance must be logged out")
+	assert.False(t, GetVirtualCenterManager(ctx).IsVirtualCenterRegistered(oldConfig.Host))
+	vCenterInstancesLock.RLock()
+	_, cached := vCenterInstances[oldConfig.Host]
+	vCenterInstancesLock.RUnlock()
+	assert.False(t, cached, "the previous host must be dropped from the instance cache")
+	registered, err := GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, vc, registered)
+	assert.True(t, isConnected(vc))
+}
+
+func TestReplaceVirtualCenterInstance_AlreadyRegisteredInstanceIsNotLoggedOut(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	vc, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+
+	ReplaceVirtualCenterInstance(ctx, vc, vcconfig.Host)
+
+	assert.True(t, isConnected(vc), "replacing an instance with itself must not log it out")
+}
+
+// TestReplaceVirtualCenterInstance_ConcurrentReadersSeeOneOfTheInstances runs readers of the registry during a
+// replace (run with -race). Each must get either the previous or the new instance, never a missing one.
+func TestReplaceVirtualCenterInstance_ConcurrentReadersSeeOneOfTheInstances(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	old, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	vc := connectedNewInstance(t, vcconfig)
+
+	const readers = 8
+	seen := make([]*VirtualCenter, readers)
+	var wg sync.WaitGroup
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got, err := GetVirtualCenterInstanceForVCenterHost(ctx, vcconfig.Host, false)
+			if err == nil {
+				seen[i] = got
+			}
+		}(i)
+	}
+	ReplaceVirtualCenterInstance(ctx, vc, vcconfig.Host)
+	wg.Wait()
+
+	for i := 0; i < readers; i++ {
+		require.NotNil(t, seen[i], "reader %d found no instance", i)
+		assert.True(t, seen[i] == old || seen[i] == vc, "reader %d got an unexpected instance", i)
+	}
+}

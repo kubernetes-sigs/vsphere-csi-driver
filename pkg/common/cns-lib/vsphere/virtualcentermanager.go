@@ -151,13 +151,7 @@ func (m *defaultVirtualCenterManager) UnregisterVirtualCenter(ctx context.Contex
 		}
 		return err
 	}
-	if err = vc.DisconnectPbm(ctx); err != nil {
-		log.Warnf("failed to disconnect VC pbm %s, couldn't unregister", host)
-	}
-	if err = vc.Disconnect(ctx); err != nil {
-		log.Warnf("failed to disconnect VC %s, couldn't unregister", host)
-	}
-	vc.DisconnectCns(ctx)
+	vc.DisconnectAll(ctx)
 	m.virtualCenters.Delete(host)
 	log.Infof("Successfully unregistered VC %s", host)
 	return nil
