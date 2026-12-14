@@ -34,8 +34,8 @@ func TestCNSBatchRelocatePolicySyncCapabilityWiring(t *testing.T) {
 
 	assert.Contains(t, WCPFeatureStates, CNSBatchRelocatePolicySync,
 		"capabilities missing from WCPFeatureStates are never read from the Capabilities CR")
-	// This only re-reads a cached false in IsFSSEnabled. The controller and the pvCSI watcher must
-	// also start HandleLateEnablementOfCapability for it (see the doc of the constant).
+	// This only re-reads a cached false in IsFSSEnabled. The syncer also starts
+	// HandleLateEnablementOfCapability for it (see the doc of the constant).
 	assert.Contains(t, WCPFeatureStatesSupportsLateEnablement, CNSBatchRelocatePolicySync,
 		"WCP can turn it on after CSI is upgraded, so a cached false must be re-read")
 	assert.Equal(t, CNSBatchRelocatePolicySync, WCPFeatureStateAssociatedWithPVCSI[CNSBatchRelocatePolicySyncFSS],
