@@ -37,6 +37,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
+	wcpcapv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -208,7 +211,24 @@ func newLinkedCloneRequestBuilder(t *testing.T, ct *controllerTest,
 		IsMultipleClustersPerVsphereZoneFSSEnabled = originalMultiCluster
 	})
 	IsMultipleClustersPerVsphereZoneFSSEnabled = true
-	fss := map[string]bool{common.LinkedCloneSupport: true, common.LinkedCloneFullCloneFallback: true}
+	capabilityEnabled, overridden := fssOverrides[common.SupportsCnsLinkedCloneNotSupportedFault]
+	supervisorCapabilities := &wcpcapv1alpha1.Capabilities{
+		ObjectMeta: metav1.ObjectMeta{Name: common.WCPCapabilitiesCRName},
+		Status: wcpcapv1alpha1.CapabilitiesStatus{
+			Supervisor: map[wcpcapv1alpha1.CapabilityName]wcpcapv1alpha1.CapabilityStatus{
+				common.SupportsCnsLinkedCloneNotSupportedFault: {Activated: !overridden || capabilityEnabled},
+			},
+		},
+	}
+	scheme := runtime.NewScheme()
+	if err := wcpcapapis.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	originalCapabilitiesClient := ct.controller.capabilitiesClient
+	t.Cleanup(func() { ct.controller.capabilitiesClient = originalCapabilitiesClient })
+	ct.controller.capabilitiesClient = ctrlfake.NewClientBuilder().
+		WithScheme(scheme).WithObjects(supervisorCapabilities).Build()
+	fss := map[string]bool{common.LinkedCloneSupport: true}
 	for name, enabled := range fssOverrides {
 		fss[name] = enabled
 	}
@@ -515,8 +535,8 @@ func TestCreateBlockVolumeLinkedCloneFallbackRetry(t *testing.T) {
 func TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff(t *testing.T) {
 	ct := getControllerTest(t)
 	newRequest := newLinkedCloneRequestBuilder(t, ct, map[string]bool{
-		common.FCDTransactionSupport:        true,
-		common.LinkedCloneFullCloneFallback: false,
+		common.FCDTransactionSupport:                   true,
+		common.SupportsCnsLinkedCloneNotSupportedFault: false,
 	})
 	typedErr := errors.New("linked clone is not supported (" + csifault.VimFaultCnsLinkedCloneNotSupported + "): " +
 		lcCryptoReason)
@@ -711,5 +731,37 @@ func TestFullCloneRequest(t *testing.T) {
 				t.Errorf("fullCloneRequest changed its argument: %+v, want %+v", req, original)
 			}
 		})
+	}
+}
+
+func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := wcpcapapis.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&wcpcapv1alpha1.Capabilities{}).Build()
+	c := &controller{capabilitiesClient: client}
+	if c.supportsLinkedCloneFallback(ctx) {
+		t.Fatal("missing Capabilities object enabled fallback")
+	}
+	capabilities := &wcpcapv1alpha1.Capabilities{
+		ObjectMeta: metav1.ObjectMeta{Name: common.WCPCapabilitiesCRName},
+	}
+	if err := client.Create(ctx, capabilities); err != nil {
+		t.Fatal(err)
+	}
+	if c.supportsLinkedCloneFallback(ctx) {
+		t.Fatal("missing capability enabled fallback")
+	}
+	for _, enabled := range []bool{true, false, true} {
+		capabilities.Status.Supervisor = map[wcpcapv1alpha1.CapabilityName]wcpcapv1alpha1.CapabilityStatus{
+			common.SupportsCnsLinkedCloneNotSupportedFault: {Activated: enabled},
+		}
+		if err := client.Status().Update(ctx, capabilities); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.supportsLinkedCloneFallback(ctx); got != enabled {
+			t.Fatalf("fallback capability = %t, want %t", got, enabled)
+		}
 	}
 }

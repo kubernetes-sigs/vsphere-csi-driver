@@ -594,6 +594,12 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 		return err
 	}
 
+	var verifiedFallbackRecords, failedFallbackRecords int
+	defer func() {
+		log.Infof("FullSync: verified or reconciled %d guest linked clone fallback records, %d failed",
+			verifiedFallbackRecords, failedFallbackRecords)
+	}()
+
 	for _, pv := range pvList {
 		if pv.Spec.ClaimRef != nil && pv.Status.Phase == v1.VolumeBound {
 			svPVC, err := metadataSyncer.supervisorClient.CoreV1().PersistentVolumeClaims(supervisorNamespace).
@@ -604,6 +610,22 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				log.Error(msg)
 				continue
 			}
+			if pv.Spec.CSI.VolumeAttributes[common.AttributeDiskType] == common.DiskTypeBlockVolume {
+				pvc, err := metadataSyncer.pvcLister.PersistentVolumeClaims(pv.Spec.ClaimRef.Namespace).
+					Get(pv.Spec.ClaimRef.Name)
+				if err == nil {
+					var verified bool
+					verified, err = reconcileGuestLinkedCloneFallback(ctx, metadataSyncer.guestClient, pvc, pv, svPVC)
+					if verified {
+						verifiedFallbackRecords++
+					}
+				}
+				if err != nil && !apierrors.IsNotFound(err) {
+					failedFallbackRecords++
+					log.Warnf("FullSync: could not reconcile linked clone fallback for guest PV %q: %v", pv.Name, err)
+				}
+			}
+
 			// Add label to Supervisor PVC that contains guest cluster details, if not present already.
 			key := fmt.Sprintf("%s/%s", metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
 				metadataSyncer.configInfo.GetCfg().GC.ClusterDistribution)

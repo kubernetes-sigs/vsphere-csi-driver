@@ -1852,13 +1852,11 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	origBlockVolumeSnapshotEnabled := featureGateBlockVolumeSnapshotEnabled
 	origK8sClient := newK8sClient
 	origSnapshotterClient := newSnapshotterClient
-	origHonorLinkedCloneFallback := honorLinkedCloneFallback
 	defer func() {
 		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
 		featureGateBlockVolumeSnapshotEnabled = origBlockVolumeSnapshotEnabled
 		newK8sClient = origK8sClient
 		newSnapshotterClient = origSnapshotterClient
-		honorLinkedCloneFallback = origHonorLinkedCloneFallback
 	}()
 	featureIsLinkedCloneSupportEnabled = true
 	featureGateBlockVolumeSnapshotEnabled = true
@@ -1875,9 +1873,11 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	expandRequest := func(t *testing.T, annotations map[string]string) *admissionv1.AdmissionRequest {
 		pvc := func(size string) []byte {
 			raw, err := json.Marshal(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc", Annotations: annotations},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pvc", UID: "claim-uid", Annotations: annotations},
+				Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					StorageClassName: &storageClassName,
+					VolumeName:       "pvc-claim-uid",
 					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 					VolumeMode:       &volumeMode,
 					Resources: corev1.VolumeResourceRequirements{
@@ -1899,8 +1899,9 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	tests := []struct {
 		name        string
 		annotations map[string]string
-		// notHonored is when the webhook does not trust the fallback record: the FSS is off in the guest cluster.
-		notHonored      bool
+		// linkedPV models an existing linked clone with a stale or manually set PVC record.
+		linkedPV        bool
+		verifiedPV      bool
 		expectedAllowed bool
 	}{
 		{
@@ -1909,8 +1910,8 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
-			name:            "a linked clone PVC cannot be expanded",
-			annotations:     map[string]string{common.AnnKeyLinkedClone: "true"},
+			name:            "a linked clone PVC with fast-provisioning false cannot be expanded",
+			annotations:     map[string]string{common.AnnKeyLinkedClone: "false"},
 			expectedAllowed: false,
 		},
 		{
@@ -1922,12 +1923,22 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
-			name: "a linked clone PVC that fell back to a full clone cannot be expanded if the record is not trusted",
+			name: "a repaired historical full clone can be expanded",
+			annotations: map[string]string{
+				common.AnnKeyLinkedClone:         "false",
+				common.AnnKeyLinkedCloneFallback: "true",
+			},
+			linkedPV:        true,
+			verifiedPV:      true,
+			expectedAllowed: true,
+		},
+		{
+			name: "a genuine linked clone with a stale fallback record cannot be expanded",
 			annotations: map[string]string{
 				common.AnnKeyLinkedClone:         "true",
 				common.AnnKeyLinkedCloneFallback: "true",
 			},
-			notHonored:      true,
+			linkedPV:        true,
 			expectedAllowed: false,
 		},
 		{
@@ -1941,8 +1952,12 @@ func TestValidatePVCExpandLinkedClone(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			honorLinkedCloneFallback = !test.notHonored
-			resp := validatePVC(context.Background(), expandRequest(t, test.annotations))
+			pv := testGuestClonePV("pvc", test.linkedPV)
+			if test.verifiedPV {
+				pv.Annotations = map[string]string{common.AnnKeyLinkedCloneFallback: "true"}
+			}
+			useFakeK8sClient(t, pv)
+			resp := validatePVCForCluster(context.Background(), expandRequest(t, test.annotations), true)
 			assert.Equal(t, test.expectedAllowed, resp.Allowed)
 			if !test.expectedAllowed {
 				assert.Equal(t, metav1.StatusReason(ExpandLinkedCloneVolumeErrorMessage), resp.Result.Reason)
@@ -1958,12 +1973,10 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	origLinkedCloneEnabled := featureIsLinkedCloneSupportEnabled
 	origK8sClient := newK8sClient
 	origSnapshotterClient := newSnapshotterClient
-	origHonorLinkedCloneFallback := honorLinkedCloneFallback
 	t.Cleanup(func() {
 		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
 		newK8sClient = origK8sClient
 		newSnapshotterClient = origSnapshotterClient
-		honorLinkedCloneFallback = origHonorLinkedCloneFallback
 	})
 	featureIsLinkedCloneSupportEnabled = true
 
@@ -1985,8 +1998,8 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	tests := []struct {
 		name              string
 		sourceAnnotations map[string]string
-		// notHonored is when the webhook does not trust the fallback record: the FSS is off in the guest cluster.
-		notHonored           bool
+		// linkedPV models an existing linked clone with a stale or manually set PVC record.
+		linkedPV             bool
 		expectedAllowed      bool
 		expectedMessageMatch string
 	}{
@@ -2009,12 +2022,12 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 			expectedAllowed: true,
 		},
 		{
-			name: "the source PVC is a linked clone that fell back to a full clone, but the record is not trusted",
+			name: "the source PVC is a genuine linked clone with a stale fallback record",
 			sourceAnnotations: map[string]string{
 				common.AnnKeyLinkedClone:         "true",
 				common.AnnKeyLinkedCloneFallback: "true",
 			},
-			notHonored:           true,
+			linkedPV:             true,
 			expectedAllowed:      false,
 			expectedMessageMatch: "cannot create a LinkedClone",
 		},
@@ -2037,17 +2050,18 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			honorLinkedCloneFallback = !tt.notHonored
 			kubeClient := fake.NewClientset(
 				&storagev1.StorageClass{
 					ObjectMeta: metav1.ObjectMeta{Name: storageClassName},
 					Parameters: map[string]string{common.AttributeSupervisorStorageClass: supervisorSCName},
 				},
 				&corev1.PersistentVolumeClaim{
-					ObjectMeta: metav1.ObjectMeta{Name: sourcePVCName, Namespace: namespace,
+					ObjectMeta: metav1.ObjectMeta{Name: sourcePVCName, Namespace: namespace, UID: "claim-uid",
 						Annotations: tt.sourceAnnotations},
-					Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: str(storageClassName), Resources: size},
-				})
+					Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: str(storageClassName),
+						Resources: size, VolumeName: "pvc-claim-uid"},
+					Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+				}, testGuestClonePV(sourcePVCName, tt.linkedPV))
 			snapshotClient := snapshotclientfake.NewClientset(&snapshotv1.VolumeSnapshot{
 				ObjectMeta: metav1.ObjectMeta{Name: snapshotName, Namespace: namespace},
 				Spec: snapshotv1.VolumeSnapshotSpec{
@@ -2063,7 +2077,7 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 
 			raw, err := json.Marshal(&corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: linkedClonePVC, Namespace: namespace,
-					Annotations: map[string]string{common.AnnKeyLinkedClone: "true"}},
+					Annotations: map[string]string{common.AnnKeyLinkedClone: "false"}},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					StorageClassName: str(storageClassName),
 					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -2087,5 +2101,22 @@ func TestValidateGuestPVCOperationSecondLevelLinkedClone(t *testing.T) {
 				assert.Contains(t, resp.Result.Message, tt.expectedMessageMatch)
 			}
 		})
+	}
+}
+
+func testGuestClonePV(pvcName string, linked bool) *corev1.PersistentVolume {
+	attributes := map[string]string{common.AttributeDiskType: common.DiskTypeBlockVolume}
+	if linked {
+		attributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID] = "snapshot-uid"
+	}
+	return &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-claim-uid"},
+		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{Namespace: "ns", Name: pvcName, UID: "claim-uid"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+				Driver: "csi.vsphere.vmware.com", VolumeHandle: "guest-cluster-claim-uid", VolumeAttributes: attributes,
+			}},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeBound},
 	}
 }

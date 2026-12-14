@@ -587,7 +587,8 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			return err
 		}
 
-		// Initialize supervisor cluser client.
+		// Keep the guest client for PV events and full-sync reconciliation.
+		metadataSyncer.guestClient = k8sClient
 		metadataSyncer.supervisorClient, err = k8s.NewSupervisorClient(ctx, restClientConfig)
 		if err != nil {
 			log.Errorf("Failed to create supervisorClient. Error: %+v", err)
@@ -3587,17 +3588,11 @@ func pvAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		return
 	}
 
-	vsUID, ok := pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]
-	if !ok {
-		// Not a linked clone volume, nothing to do
+	if pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID] == "" {
 		return
 	}
-	err := metadataSyncer.coCommonInterface.UpdatePersistentVolumeLabel(ctx, pv.Name,
-		common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID, vsUID)
-	if err != nil {
-		log.Errorf("PVAdded: Error updating PV label with key: %s, value: %s error: %v",
-			common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID, vsUID, err)
-		return
+	if _, err := reconcileGuestLinkedClonePV(ctx, metadataSyncer.guestClient, pv, nil, nil); err != nil {
+		log.Warnf("PVAdded: %v", err)
 	}
 }
 

@@ -110,6 +110,11 @@ func getVolumeMode(pvc corev1.PersistentVolumeClaim) corev1.PersistentVolumeMode
 
 // validatePVC helps validate AdmissionReview requests for PersistentVolumeClaim.
 func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
+	return validatePVCForCluster(ctx, req, false)
+}
+
+func validatePVCForCluster(ctx context.Context, req *admissionv1.AdmissionRequest,
+	guest bool) *admissionv1.AdmissionResponse {
 	if !featureGateBlockVolumeSnapshotEnabled && !featureIsVACPolicyMutabilityEnabled {
 		// If none of the features backed by this function are enabled, skip
 		// validation for PersistentVolumeClaim.
@@ -244,14 +249,12 @@ func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admiss
 		if featureIsLinkedCloneSupportEnabled && allowed {
 			// If the LinkedClone PVC annotation is being removed
 			if req.Operation == admissionv1.Update {
-				oldPVCLinkedClone := metav1.HasAnnotation(oldPVC.ObjectMeta, common.AttributeIsLinkedClone) &&
-					oldPVC.Annotations[common.AnnKeyLinkedClone] == "true"
-
-				if oldPVCLinkedClone {
-					newPVCLinkedClone := metav1.HasAnnotation(newPVC.ObjectMeta, common.AttributeIsLinkedClone) &&
-						newPVC.Annotations[common.AnnKeyLinkedClone] == "true"
-
-					if !newPVCLinkedClone {
+				_, oldHasLinkedClone := oldPVC.Annotations[common.AnnKeyLinkedClone]
+				_, newHasLinkedClone := newPVC.Annotations[common.AnnKeyLinkedClone]
+				oldIsLinkedClone := oldHasLinkedClone && (guest || oldPVC.Annotations[common.AnnKeyLinkedClone] == "true")
+				if oldIsLinkedClone {
+					if !newHasLinkedClone || (oldPVC.Annotations[common.AnnKeyLinkedClone] == "true" &&
+						newPVC.Annotations[common.AnnKeyLinkedClone] != "true") {
 						allowed = false
 						result = &metav1.Status{
 							Reason: UpdateLinkedCloneVolumeAnnErrorMessage,
@@ -262,14 +265,11 @@ func validatePVC(ctx context.Context, req *admissionv1.AdmissionRequest) *admiss
 			// If the LinkedClone PVC is being expanded. A PVC that fell back to a full clone keeps its linked clone
 			// annotation, but its volume is not a linked clone: it can be expanded.
 			if req.Operation == admissionv1.Update && newReq.Cmp(oldReq) > 0 && allowed {
-				if metav1.HasAnnotation(oldPVC.ObjectMeta, common.AttributeIsLinkedClone) {
-					if oldPVC.Annotations[common.AnnKeyLinkedClone] == "true" &&
-						!isHonoredLinkedCloneFallback(&oldPVC) {
-						allowed = false
-						result = &metav1.Status{
-							Reason: ExpandLinkedCloneVolumeErrorMessage,
-						}
-					}
+				_, requested := oldPVC.Annotations[common.AnnKeyLinkedClone]
+				if requested && (guest || oldPVC.Annotations[common.AnnKeyLinkedClone] == "true") &&
+					!isConfirmedLinkedCloneFallback(ctx, &oldPVC, guest) {
+					allowed = false
+					result = &metav1.Status{Reason: ExpandLinkedCloneVolumeErrorMessage}
 				}
 			}
 		}
@@ -521,7 +521,6 @@ func validateVACCompatibility(ctx context.Context, pvc corev1.PersistentVolumeCl
 // validateGuestPVCOperation helps validate AdmissionReview requests for PersistentVolumeClaim.
 func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
 	log := logger.GetLogger(ctx)
-	isLinkedCLoneRequest := false
 	log.Debugf("validateGuestPVCOperation called with the request %s/%s", req.Namespace, req.Name)
 	if !featureIsLinkedCloneSupportEnabled {
 		return &admissionv1.AdmissionResponse{
@@ -550,13 +549,7 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 	log.Debugf("validateGuestPVCOperation called with the PVC %s/%s", pvc.Namespace, pvc.Name)
 
-	if metav1.HasAnnotation(pvc.ObjectMeta, common.AttributeIsLinkedClone) {
-		if pvc.Annotations[common.AnnKeyLinkedClone] == "true" {
-			isLinkedCLoneRequest = true
-		}
-	}
-
-	if !isLinkedCLoneRequest {
+	if _, requested := pvc.Annotations[common.AnnKeyLinkedClone]; !requested {
 		return &admissionv1.AdmissionResponse{
 			Allowed: true,
 		}
@@ -906,7 +899,7 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 		// The annotation only has to exist, whatever its value: pvCSI provisions a linked clone for a guest PVC that
 		// has it (IsLinkedCloneRequest), including one set to "false".
 		if metav1.HasAnnotation(sourcePVC.ObjectMeta, common.AnnKeyLinkedClone) &&
-			!isHonoredLinkedCloneFallback(sourcePVC) {
+			!isConfirmedLinkedCloneFallback(ctx, sourcePVC, true) {
 			errMsg := fmt.Sprintf("cannot create a LinkedClone "+
 				"from a VolumeSnapshot %s/%s that is created from another LinkedClone %s/%s",
 				volumeSnapshot.Namespace, volumeSnapshot.Name, sourcePVC.Namespace, sourcePVC.Name)
@@ -924,9 +917,32 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 }
 
-// isHonoredLinkedCloneFallback reports whether the webhooks handle the linked clone PVC as the full clone that CSI
-// created for it instead (see common.AnnKeyLinkedCloneFallback): it has the record, and the webhooks trust it
-// (honorLinkedCloneFallback).
-func isHonoredLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
-	return honorLinkedCloneFallback && common.IsLinkedCloneFallback(pvc)
+// Guest admission corroborates the PVC record with the bound PV. A historical fallback
+// can still carry the immutable linked clone attribute, so full sync records its verified outcome on the PV.
+func isConfirmedLinkedCloneFallback(ctx context.Context, pvc *corev1.PersistentVolumeClaim, guest bool) bool {
+	if !common.IsLinkedCloneFallback(pvc) {
+		return false
+	}
+	if !guest {
+		return true
+	}
+	if pvc.Spec.VolumeName == "" {
+		return false
+	}
+	client, err := newK8sClient(ctx)
+	if err != nil {
+		logger.GetLogger(ctx).Warnf("Could not verify linked clone fallback on PVC %s/%s: %v", pvc.Namespace, pvc.Name, err)
+		return false
+	}
+	pv, err := client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+	if err != nil {
+		logger.GetLogger(ctx).Warnf("Could not read guest PV %s to verify linked clone fallback: %v",
+			pvc.Spec.VolumeName, err)
+		return false
+	}
+	if !common.IsBoundGuestClonePV(pvc, pv) {
+		return false
+	}
+	_, linked := pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]
+	return !linked || pv.Annotations[common.AnnKeyLinkedCloneFallback] == "true"
 }
