@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/google/uuid"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo"
 )
@@ -319,4 +321,46 @@ func GetVolumeManagerFromVCHost(ctx context.Context, managers *common.Managers, 
 		return nil, logger.LogNewErrorf(log, "failed to find vCenter %q under volume managers.", vCenterHost)
 	}
 	return volumeMgr, nil
+}
+
+// validateStoragePolicyIDParam enforces the CNAS-12663 rules for the "storagepolicyid"
+// StorageClass parameter on the vanilla flavour: it requires the StoragePolicyIDSupport
+// feature state, and it is unsupported on multi-vCenter deployments, where a storage
+// policy ID is not meaningful across vCenters. It is a no-op if the StorageClass does not
+// set storagepolicyid.
+//
+// This MUST be called on the raw req.Parameters map before common.ParseStorageClassParams
+// runs. common.ParseStorageClassParams cannot perform this check itself -- see its doc
+// comment -- so it accepts and stores storagepolicyid unconditionally; calling this gate
+// first is what prevents an FSS-disabled request from falling through to
+// ParseStorageClassParams's generic "invalid parameters" error.
+func (c *controller) validateStoragePolicyIDParam(ctx context.Context, params map[string]string) error {
+	log := logger.GetLogger(ctx)
+	policyID := common.GetStoragePolicyIDFromParams(params)
+	if policyID == "" {
+		return nil
+	}
+	if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.StoragePolicyIDSupport) {
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"StorageClass parameter %q is not supported because the %q feature is not "+
+				"enabled on this cluster; use %q instead.",
+			common.AttributeStoragePolicyID, common.StoragePolicyIDSupport, common.AttributeStoragePolicyName)
+	}
+	if len(c.managers.VcenterConfigs) > 1 {
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"StorageClass parameter %q is not supported on a multi-vCenter deployment, because a "+
+				"storage policy ID is specific to one vCenter; use %q instead.",
+			common.AttributeStoragePolicyID, common.AttributeStoragePolicyName)
+	}
+	if len(policyID) != 36 {
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"StorageClass parameter %q value %q is not a valid UUID.",
+			common.AttributeStoragePolicyID, policyID)
+	}
+	if _, err := uuid.Parse(policyID); err != nil {
+		return logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"StorageClass parameter %q value %q is not a valid UUID.",
+			common.AttributeStoragePolicyID, policyID)
+	}
+	return nil
 }

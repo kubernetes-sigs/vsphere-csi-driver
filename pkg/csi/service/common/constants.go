@@ -869,6 +869,16 @@ const (
 	// share (CNS file volume, "file:<uuid>") RWX volumes in the vanilla driver. It does not apply to
 	// the new File Volume Service (FVS) volumes. Not associated with any WCP capability.
 	LegacyVsanFileShareExpansion = "legacy-vsan-file-share-expansion"
+
+	// StoragePolicyIDSupport is the vanilla-only FSS gating the "storagepolicyid"
+	// StorageClass parameter (see AttributeStoragePolicyID), which references a vSphere
+	// storage policy by its immutable SPBM profile UUID instead of its mutable display
+	// name, so provisioning survives a vCenter-side policy rename (CNAS-12663). Checked
+	// in the vanilla controller before ParseStorageClassParams runs; see
+	// ParseStorageClassParams's doc comment for why the check cannot live in the parser
+	// itself. Not supported on multi-vCenter deployments, since a storage policy ID is
+	// specific to one vCenter.
+	StoragePolicyIDSupport = "storage-policy-id-support"
 )
 
 var WCPFeatureStates = map[string]struct{}{

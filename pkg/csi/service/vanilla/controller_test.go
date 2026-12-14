@@ -426,6 +426,166 @@ func TestCreateVolumeWithStoragePolicy(t *testing.T) {
 	}
 }
 
+// TestCreateVolumeWithStoragePolicyID is the by-ID counterpart of
+// TestCreateVolumeWithStoragePolicy: it provisions using "storagepolicyid" instead of
+// "storagepolicyname" and asserts the resulting CNS volume carries the same resolved
+// profile ID, proving the by-ID path reaches CNS correctly end-to-end (CNAS-12663).
+func TestCreateVolumeWithStoragePolicyID(t *testing.T) {
+	ct := getControllerTest(t)
+
+	restoreFSS := enableStoragePolicyIDSupportFSS(t)
+	defer restoreFSS()
+
+	storagePolicyName := "vSAN Default Storage Policy"
+	if v := os.Getenv("VSPHERE_STORAGE_POLICY_NAME"); v != "" {
+		storagePolicyName = v
+	}
+
+	// Resolve the policy's UUID up front, the same way the existing by-name test resolves
+	// it afterward for assertion -- here it also becomes the storagepolicyid input.
+	pc, err := pbm.NewClient(ctx, ct.vcenter.Client.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileID, err := pc.ProfileIDByName(ctx, storagePolicyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	params := make(map[string]string)
+	if v := os.Getenv("VSPHERE_DATASTORE_URL"); v != "" {
+		params[common.AttributeDatastoreURL] = v
+	}
+	params[common.AttributeStoragePolicyID] = profileID
+
+	capabilities := []*csi.VolumeCapability{
+		{
+			AccessMode: &csi.VolumeCapability_AccessMode{
+				Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+			},
+		},
+	}
+
+	reqCreate := &csi.CreateVolumeRequest{
+		Name: testVolumeName + "-" + uuid.New().String(),
+		CapacityRange: &csi.CapacityRange{
+			RequiredBytes: 1 * common.GbInBytes,
+		},
+		Parameters:         params,
+		VolumeCapabilities: capabilities,
+	}
+
+	respCreate, err := ct.controller.CreateVolume(ctx, reqCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volID := respCreate.Volume.VolumeId
+	defer func() {
+		_, _ = ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volID})
+	}()
+
+	queryFilter := cnstypes.CnsQueryFilter{
+		VolumeIds: []cnstypes.CnsVolumeId{{Id: volID}},
+	}
+	queryResult, err := ct.vcenter.CnsClient.QueryVolume(ctx, &queryFilter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queryResult.Volumes) != 1 || queryResult.Volumes[0].VolumeId.Id != volID {
+		t.Fatalf("failed to find the newly created volume with ID: %s", volID)
+	}
+	if queryResult.Volumes[0].StoragePolicyId != profileID {
+		t.Fatalf("expected volume policy ID %q (from storagepolicyid), got %q",
+			profileID, queryResult.Volumes[0].StoragePolicyId)
+	}
+}
+
+// TestCreateVolumeWithStoragePolicyIDAndNonexistentName is the sharpest test of the
+// CNAS-12663 decision that, when both storagepolicyid and storagepolicyname are set, the
+// ID is authoritative and the name is never resolved against PBM. It sets storagepolicyid
+// to a real policy's UUID and storagepolicyname to a policy name that does not exist, and
+// asserts the create succeeds using the ID. If the implementation ever started resolving
+// or validating the name, this test would fail with a "policy not found" error instead of
+// succeeding.
+func TestCreateVolumeWithStoragePolicyIDAndNonexistentName(t *testing.T) {
+	ct := getControllerTest(t)
+
+	restoreFSS := enableStoragePolicyIDSupportFSS(t)
+	defer restoreFSS()
+
+	storagePolicyName := "vSAN Default Storage Policy"
+	if v := os.Getenv("VSPHERE_STORAGE_POLICY_NAME"); v != "" {
+		storagePolicyName = v
+	}
+
+	pc, err := pbm.NewClient(ctx, ct.vcenter.Client.Client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileID, err := pc.ProfileIDByName(ctx, storagePolicyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	params := map[string]string{
+		common.AttributeStoragePolicyID:   profileID,
+		common.AttributeStoragePolicyName: "this-policy-name-does-not-exist-and-must-not-be-looked-up",
+	}
+
+	capabilities := []*csi.VolumeCapability{
+		{
+			AccessMode: &csi.VolumeCapability_AccessMode{
+				Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+			},
+		},
+	}
+
+	reqCreate := &csi.CreateVolumeRequest{
+		Name: testVolumeName + "-" + uuid.New().String(),
+		CapacityRange: &csi.CapacityRange{
+			RequiredBytes: 1 * common.GbInBytes,
+		},
+		Parameters:         params,
+		VolumeCapabilities: capabilities,
+	}
+
+	respCreate, err := ct.controller.CreateVolume(ctx, reqCreate)
+	if err != nil {
+		t.Fatalf("expected create to succeed using storagepolicyid despite a nonexistent "+
+			"storagepolicyname, got error: %v", err)
+	}
+	volID := respCreate.Volume.VolumeId
+	defer func() {
+		_, _ = ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volID})
+	}()
+
+	queryResult, err := ct.vcenter.CnsClient.QueryVolume(ctx, &cnstypes.CnsQueryFilter{
+		VolumeIds: []cnstypes.CnsVolumeId{{Id: volID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queryResult.Volumes) != 1 || queryResult.Volumes[0].StoragePolicyId != profileID {
+		t.Fatalf("expected volume provisioned with policy ID %q, got query result: %+v",
+			profileID, queryResult.Volumes)
+	}
+}
+
+// enableStoragePolicyIDSupportFSS enables common.StoragePolicyIDSupport on the shared
+// getControllerTest(t) singleton's commonco.ContainerOrchestratorUtility fake, and returns
+// a func that disables it again. getControllerTest's fake CO interface defaults the flag
+// to unset/false (see unittestcommon.GetFakeContainerOrchestratorInterface), consistent
+// with the flag defaulting off until GA.
+func enableStoragePolicyIDSupportFSS(t *testing.T) func() {
+	t.Helper()
+	if err := commonco.ContainerOrchestratorUtility.EnableFSS(ctx, common.StoragePolicyIDSupport); err != nil {
+		t.Fatalf("failed to enable %s FSS: %v", common.StoragePolicyIDSupport, err)
+	}
+	return func() {
+		_ = commonco.ContainerOrchestratorUtility.DisableFSS(ctx, common.StoragePolicyIDSupport)
+	}
+}
+
 // Create new Storage Policy and pass this storage policy's name through parameters to CreateVolume
 // function call. Verify that volume creation succeeds and it uses newly created storage policy.
 func TestCreateVolumeWithNewlyCreatedStoragePolicy(t *testing.T) {

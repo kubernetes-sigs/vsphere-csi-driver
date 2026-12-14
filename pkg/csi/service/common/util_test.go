@@ -390,6 +390,15 @@ func isStorageClassParamsEqual(expected *StorageClassParams, actual *StorageClas
 	if expected.StoragePolicyName != actual.StoragePolicyName {
 		return false
 	}
+	if expected.StoragePolicyID != actual.StoragePolicyID {
+		return false
+	}
+	if expected.CSIMigration != actual.CSIMigration {
+		return false
+	}
+	if expected.Datastore != actual.Datastore {
+		return false
+	}
 	return true
 }
 
@@ -422,6 +431,83 @@ func TestParseStorageClassParamsWithValidParams(t *testing.T) {
 	}
 	if !isStorageClassParamsEqual(expectedScParams, actualScParams) {
 		t.Errorf("Expected: %+v\n Actual: %+v", expectedScParams, actualScParams)
+	}
+}
+
+func TestParseStorageClassParamsWithStoragePolicyIDOnly(t *testing.T) {
+	params := map[string]string{
+		AttributeStoragePolicyID: "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+	}
+	expectedScParams := &StorageClassParams{
+		StoragePolicyID: "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+	}
+	actualScParams, err := ParseStorageClassParams(ctx, params)
+	if err != nil {
+		t.Errorf("failed to parse params: %+v", params)
+	}
+	if !isStorageClassParamsEqual(expectedScParams, actualScParams) {
+		t.Errorf("Expected: %+v\n Actual: %+v", expectedScParams, actualScParams)
+	}
+}
+
+func TestParseStorageClassParamsWithStoragePolicyIDMixedCaseKey(t *testing.T) {
+	params := map[string]string{
+		"storagePolicyID": "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+	}
+	expectedScParams := &StorageClassParams{
+		StoragePolicyID: "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+	}
+	actualScParams, err := ParseStorageClassParams(ctx, params)
+	if err != nil {
+		t.Errorf("failed to parse params: %+v", params)
+	}
+	if !isStorageClassParamsEqual(expectedScParams, actualScParams) {
+		t.Errorf("Expected: %+v\n Actual: %+v", expectedScParams, actualScParams)
+	}
+}
+
+func TestParseStorageClassParamsWithStoragePolicyIDAndName(t *testing.T) {
+	// Per CNAS-12663 decision: when both storagepolicyid and storagepolicyname are set,
+	// ParseStorageClassParams stores both without error. The ID-wins-over-name precedence
+	// is enforced downstream (by the resolver), not here.
+	params := map[string]string{
+		AttributeStoragePolicyID:   "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+		AttributeStoragePolicyName: "Gold Replicated Policy",
+	}
+	expectedScParams := &StorageClassParams{
+		StoragePolicyID:   "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+		StoragePolicyName: "Gold Replicated Policy",
+	}
+	actualScParams, err := ParseStorageClassParams(ctx, params)
+	if err != nil {
+		t.Errorf("failed to parse params: %+v", params)
+	}
+	if !isStorageClassParamsEqual(expectedScParams, actualScParams) {
+		t.Errorf("Expected: %+v\n Actual: %+v", expectedScParams, actualScParams)
+	}
+}
+
+func TestParseStorageClassParamsWithStoragePolicyNameOnlyRegression(t *testing.T) {
+	// Regression guard: a by-name-only StorageClass must parse identically to how it did
+	// before storagepolicyid was introduced.
+	params := map[string]string{
+		AttributeDatastoreURL:      "ds1",
+		AttributeStoragePolicyName: "policy1",
+	}
+	expectedScParams := &StorageClassParams{
+		DatastoreURL:      "ds1",
+		StoragePolicyName: "policy1",
+	}
+	actualScParams, err := ParseStorageClassParams(ctx, params)
+	if err != nil {
+		t.Errorf("failed to parse params: %+v", params)
+	}
+	if !isStorageClassParamsEqual(expectedScParams, actualScParams) {
+		t.Errorf("Expected: %+v\n Actual: %+v", expectedScParams, actualScParams)
+	}
+	if actualScParams.StoragePolicyID != "" {
+		t.Errorf("expected StoragePolicyID to be empty for a by-name-only StorageClass, got %q",
+			actualScParams.StoragePolicyID)
 	}
 }
 

@@ -547,6 +547,10 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 	}
 	volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
 
+	if err := c.validateStoragePolicyIDParam(ctx, req.Parameters); err != nil {
+		return nil, csifault.CSIInvalidArgumentFault, err
+	}
+
 	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters)
 	// TODO: Need to figure out the fault returned by ParseStorageClassParams.
 	// Currently, just return "csi.fault.Internal".
@@ -857,8 +861,18 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 				}
 
 				// If Storage policy is given, check if it exists in the VC. If not found, continue to next VC.
+				// NOTE (CNAS-12663): scParams.StoragePolicyID is never non-empty here. The
+				// controller's validateStoragePolicyIDParam gate rejects storagepolicyid on
+				// any multi-vCenter deployment, and multi-vCenter vanilla always implies
+				// topology (this loop's only caller). So this loop, by construction, only
+				// ever runs the by-name resolution below; by-id short-circuits before
+				// reaching this function.
 				var storagePolicyID string
-				if scParams.StoragePolicyName != "" {
+				if scParams.StoragePolicyID != "" {
+					storagePolicyID = scParams.StoragePolicyID
+					log.Infof("Using storage policy ID %q from the StorageClass for vCenter %q",
+						storagePolicyID, vcHost)
+				} else if scParams.StoragePolicyName != "" {
 					storagePolicyID, err = vcenter.GetStoragePolicyIDByName(ctx, scParams.StoragePolicyName)
 					if err != nil {
 						// TODO: As govmomi doesn't support locale and all error messages are
@@ -991,16 +1005,14 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 
 			// If Storage policy is given, check if it exists in the VC.
 			// If not found, fail Volume Creation
-			var storagePolicyID string
-			if scParams.StoragePolicyName != "" {
-				storagePolicyID, err = vcenter.GetStoragePolicyIDByName(ctx, scParams.StoragePolicyName)
-				if err != nil {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to get policy ID for storage policy name %q. Error: %+v",
-						scParams.StoragePolicyName, err.Error())
-				}
-				log.Infof("Found ID %q for storage policy name %q in vCenter %q", storagePolicyID,
-					scParams.StoragePolicyName, vcHost)
+			storagePolicyID, err := common.ResolveStoragePolicyID(ctx, vcenter, scParams)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to resolve storage policy for vCenter %q. Error: %+v", vcHost, err)
+			}
+			if storagePolicyID != "" {
+				log.Infof("Using storage policy ID %q for vCenter %q (storagepolicyid=%q, storagepolicyname=%q)",
+					storagePolicyID, vcHost, scParams.StoragePolicyID, scParams.StoragePolicyName)
 			}
 			sharedDatastores, err = c.nodeMgr.GetSharedDatastoresInK8SCluster(ctx)
 			if err != nil || len(sharedDatastores) == 0 {
@@ -1207,6 +1219,10 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 	}
 	volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
 
+	if err := c.validateStoragePolicyIDParam(ctx, req.Parameters); err != nil {
+		return nil, csifault.CSIInvalidArgumentFault, err
+	}
+
 	// Parsing storage class params.
 	scParams, err := common.ParseStorageClassParams(ctx, req.Parameters)
 	// TODO: Need to figure out the fault returned by ParseStorageClassParams.
@@ -1351,8 +1367,16 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 						"failed to get vCenter instance for host %q. Error: %+v", vcHost, err)
 				}
 				// If Storage policy is given, check if it exists in the VC. If not found, continue to next VC.
+				// NOTE (CNAS-12663): scParams.StoragePolicyID is never non-empty here, for
+				// the same reason as the block topology loop above -- multi-vCenter vanilla
+				// always implies topology, and by-id is rejected on multi-vCenter before
+				// this function runs.
 				var storagePolicyID string
-				if scParams.StoragePolicyName != "" {
+				if scParams.StoragePolicyID != "" {
+					storagePolicyID = scParams.StoragePolicyID
+					log.Infof("Using storage policy ID %q from the StorageClass for vCenter %q",
+						storagePolicyID, vcenter.Config.Host)
+				} else if scParams.StoragePolicyName != "" {
 					storagePolicyID, err = vcenter.GetStoragePolicyIDByName(ctx, scParams.StoragePolicyName)
 					if err != nil {
 						// TODO: As govmomi doesn't support locale and all error messages are
@@ -1414,7 +1438,12 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 				log.Infof("fsEnabledCandidateDatastores %v", fsEnabledCandidateDatastores)
 
 				// Filter Storage policy compatible datastores from candidate datastores list.
-				if scParams.StoragePolicyName != "" {
+				// NOTE (CNAS-12663): this guard must be on the resolved storagePolicyID, not
+				// scParams.StoragePolicyName. A by-id-only file volume (no
+				// storagepolicyname set) has a non-empty storagePolicyID but an empty
+				// StoragePolicyName; guarding on the name here would silently skip
+				// policy-compatibility datastore filtering for such a request.
+				if storagePolicyID != "" {
 					// Check storage policy compatibility.
 					var candidateDSMoRef []types.ManagedObjectReference
 					for _, ds := range fsEnabledCandidateDatastores {
@@ -1430,8 +1459,8 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 					for _, ds := range compat.CompatibleDatastores() {
 						compatibleDsMoids[ds.HubId] = struct{}{}
 					}
-					log.Infof("Datastores compatible with storage policy %q are %+v",
-						scParams.StoragePolicyName, compatibleDsMoids)
+					log.Infof("Datastores compatible with storage policy ID %q are %+v",
+						storagePolicyID, compatibleDsMoids)
 
 					// Filter compatible datastores from candidate datastores list.
 					var compatibleDatastores []*cnsvsphere.DatastoreInfo
@@ -1441,8 +1470,8 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 						}
 					}
 					if len(compatibleDatastores) == 0 {
-						errMsg := fmt.Sprintf("No compatible datastores found for storage policy %q on VC %q",
-							scParams.StoragePolicyName, vcHost)
+						errMsg := fmt.Sprintf("No compatible datastores found for storage policy ID %q on VC %q",
+							storagePolicyID, vcHost)
 						log.Warn(errMsg)
 						combinedErrMssgs = append(combinedErrMssgs, errMsg)
 						continue

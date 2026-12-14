@@ -245,6 +245,16 @@ func IsValidVolumeCapabilities(ctx context.Context, volCaps []*csi.VolumeCapabil
 
 // ParseStorageClassParams parses the params in the CSI CreateVolumeRequest API
 // call back to StorageClassParams structure.
+//
+// NOTE on storagepolicyid (CNAS-12663): this function always accepts and parses
+// storagepolicyid into StoragePolicyID, with no feature-state check. It cannot check the
+// feature state itself, because pkg/csi/service/common cannot import
+// pkg/csi/service/common/commonco without an import cycle. Enforcement (feature-state
+// gate and multi-vCenter rejection) is the caller's responsibility and today is done by
+// the vanilla controller's validateStoragePolicyIDParam, called before this function on
+// both the CreateVolume block and file paths. Any future caller of ParseStorageClassParams
+// that accepts storagepolicyid from a StorageClass must perform the same gating, or it
+// will silently honor the parameter even when the feature is disabled.
 func ParseStorageClassParams(ctx context.Context, params map[string]string) (*StorageClassParams, error) {
 	log := logger.GetLogger(ctx)
 	scParams := &StorageClassParams{
@@ -258,6 +268,8 @@ func ParseStorageClassParams(ctx context.Context, params map[string]string) (*St
 			scParams.DatastoreURL = value
 		} else if param == AttributeStoragePolicyName {
 			scParams.StoragePolicyName = value
+		} else if param == AttributeStoragePolicyID {
+			scParams.StoragePolicyID = value
 		} else if param == AttributeFsType {
 			log.Warnf("param 'fstype' is deprecated, please use 'csi.storage.k8s.io/fstype' instead")
 		} else if param == CSIMigrationParams {

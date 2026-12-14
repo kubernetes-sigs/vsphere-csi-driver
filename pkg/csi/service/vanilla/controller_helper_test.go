@@ -18,11 +18,18 @@ package vanilla
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
+	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 )
 
 func TestValidateVanillaControllerExpandVolumeRequest_RejectsFileVolume(t *testing.T) {
@@ -165,5 +172,141 @@ func TestIsNodeExpansionRequiredFileVolume(t *testing.T) {
 	}
 	if isNodeExpansionRequired(true, block) {
 		t.Error("file volume with block capability must not require node expansion")
+	}
+}
+
+// newTestControllerForStoragePolicyIDValidation builds a bare *controller carrying only
+// what validateStoragePolicyIDParam reads (c.managers.VcenterConfigs), rather than going
+// through the shared getControllerTest(t) singleton, which mutates a package-global
+// commonco.ContainerOrchestratorUtility and would leak FSS state across tests in this
+// package (see CNAS-12663 risk R6).
+func newTestControllerForStoragePolicyIDValidation(vcenterCount int) *controller {
+	vcenterConfigs := make(map[commontypes.FQDN]*cnsvsphere.VirtualCenterConfig, vcenterCount)
+	for i := 0; i < vcenterCount; i++ {
+		host := commontypes.NewFQDN(fmt.Sprintf("vc-%d.test", i))
+		vcenterConfigs[host] = &cnsvsphere.VirtualCenterConfig{Host: host}
+	}
+	return &controller{
+		managers: &common.Managers{VcenterConfigs: vcenterConfigs},
+	}
+}
+
+// setFakeFSS installs a fresh FakeK8SOrchestrator as
+// commonco.ContainerOrchestratorUtility with storage-policy-id-support set per enabled,
+// and returns a restore func. It does not touch the shared getControllerTest(t)
+// singleton.
+func setFakeFSS(t *testing.T, enabled bool) func() {
+	t.Helper()
+	original := commonco.ContainerOrchestratorUtility
+	fakeCO, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	if err != nil {
+		t.Fatalf("failed to create fake CO interface: %v", err)
+	}
+	commonco.ContainerOrchestratorUtility = fakeCO
+	if enabled {
+		if err := commonco.ContainerOrchestratorUtility.EnableFSS(context.Background(),
+			common.StoragePolicyIDSupport); err != nil {
+			t.Fatalf("failed to enable FSS: %v", err)
+		}
+	}
+	return func() { commonco.ContainerOrchestratorUtility = original }
+}
+
+func TestValidateStoragePolicyIDParam(t *testing.T) {
+	const validUUID = "251bce41-cb24-41df-b46b-7c75aed3c4ee"
+	const anotherValidUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	testCases := []struct {
+		name        string
+		vcenters    int
+		fssEnabled  bool
+		params      map[string]string
+		expectError bool
+		expectCode  codes.Code
+	}{
+		{
+			name:        "no storagepolicyid param - FSS off - allowed",
+			vcenters:    1,
+			fssEnabled:  false,
+			params:      map[string]string{common.AttributeStoragePolicyName: "some-policy"},
+			expectError: false,
+		},
+		{
+			name:        "storagepolicyid set - FSS off - rejected",
+			vcenters:    1,
+			fssEnabled:  false,
+			params:      map[string]string{common.AttributeStoragePolicyID: validUUID},
+			expectError: true,
+			expectCode:  codes.InvalidArgument,
+		},
+		{
+			name:        "storagepolicyid set - FSS on - single VC - valid UUID - allowed",
+			vcenters:    1,
+			fssEnabled:  true,
+			params:      map[string]string{common.AttributeStoragePolicyID: validUUID},
+			expectError: false,
+		},
+		{
+			name:        "storagepolicyid set - FSS on - multi VC - rejected",
+			vcenters:    2,
+			fssEnabled:  true,
+			params:      map[string]string{common.AttributeStoragePolicyID: validUUID},
+			expectError: true,
+			expectCode:  codes.InvalidArgument,
+		},
+		{
+			name:        "storagepolicyid set - FSS on - malformed UUID - rejected",
+			vcenters:    1,
+			fssEnabled:  true,
+			params:      map[string]string{common.AttributeStoragePolicyID: "not-a-uuid"},
+			expectError: true,
+			expectCode:  codes.InvalidArgument,
+		},
+		{
+			name:       "both storagepolicyid and storagepolicyname - FSS on - single VC - allowed (ID wins, decision 2)",
+			vcenters:   1,
+			fssEnabled: true,
+			params: map[string]string{
+				common.AttributeStoragePolicyID:   anotherValidUUID,
+				common.AttributeStoragePolicyName: "this-name-is-never-looked-up",
+			},
+			expectError: false,
+		},
+		{
+			name:       "both storagepolicyid and storagepolicyname - FSS off - still rejected",
+			vcenters:   1,
+			fssEnabled: false,
+			params: map[string]string{
+				common.AttributeStoragePolicyID:   anotherValidUUID,
+				common.AttributeStoragePolicyName: "some-policy",
+			},
+			expectError: true,
+			expectCode:  codes.InvalidArgument,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := setFakeFSS(t, tc.fssEnabled)
+			defer restore()
+
+			c := newTestControllerForStoragePolicyIDValidation(tc.vcenters)
+			err := c.validateStoragePolicyIDParam(context.Background(), tc.params)
+
+			if tc.expectError {
+				if err == nil {
+					t.Fatalf("expected an error, got nil")
+				}
+				st, ok := status.FromError(err)
+				if !ok {
+					t.Fatalf("expected a gRPC status error, got: %v", err)
+				}
+				if st.Code() != tc.expectCode {
+					t.Errorf("expected code %v, got %v (message: %q)", tc.expectCode, st.Code(), st.Message())
+				}
+			} else if err != nil {
+				t.Fatalf("expected no error, got: %v", err)
+			}
+		})
 	}
 }

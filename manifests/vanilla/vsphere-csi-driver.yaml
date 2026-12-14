@@ -152,6 +152,7 @@ data:
   "pv-to-backingdiskobjectid-mapping": "false"
   "high-pv-node-density": "false" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "legacy-vsan-file-share-expansion": "false"
+  "storage-policy-id-support": "false" # When enabled, allows a vanilla StorageClass to reference a storage policy by its immutable UUID via "storagepolicyid", instead of only by its mutable display name. Not supported on multi-vCenter deployments.
 kind: ConfigMap
 metadata:
   name: internal-feature-states.csi.vsphere.vmware.com

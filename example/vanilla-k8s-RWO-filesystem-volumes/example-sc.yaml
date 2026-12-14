@@ -10,3 +10,11 @@ parameters:
   datastoreurl: "ds:///vmfs/volumes/vsan:52cdfa80721ff516-ea1e993113acfc77/"  # Optional Parameter
   storagepolicyname: "vSAN Default Storage Policy"  # Optional Parameter
   csi.storage.k8s.io/fstype: "ext4"  # Optional Parameter
+  # storagepolicyid: "251bce41-cb24-41df-b46b-7c75aed3c4ee"  # Optional Parameter, alternative to storagepolicyname.
+    # References the storage policy by its immutable SPBM profile UUID instead of its
+    # mutable display name, so provisioning survives a vCenter-side rename of the policy.
+    # If both storagepolicyid and storagepolicyname are set, storagepolicyid is
+    # authoritative and storagepolicyname is informational only (not resolved or
+    # validated). Requires the "storage-policy-id-support" feature state to be enabled.
+    # Not supported on multi-vCenter deployments, since a storage policy ID is specific
+    # to one vCenter -- use storagepolicyname there instead.

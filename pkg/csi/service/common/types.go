@@ -97,8 +97,14 @@ type CreateVolumeSpec struct {
 type StorageClassParams struct {
 	DatastoreURL      string
 	StoragePolicyName string
-	CSIMigration      string
-	Datastore         string
+	// StoragePolicyID is the storage policy's immutable SPBM profile UUID, set via the
+	// "storagepolicyid" StorageClass parameter (vanilla only). When set, it is
+	// authoritative: it is used directly without a PBM name lookup, and if
+	// StoragePolicyName is also set, the name is treated as a human-readable comment and
+	// is neither validated nor resolved. See ResolveStoragePolicyID.
+	StoragePolicyID string
+	CSIMigration    string
+	Datastore       string
 }
 
 type CryptoKeyID struct {

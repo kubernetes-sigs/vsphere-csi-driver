@@ -64,6 +64,30 @@ type CreateBlockVolumeOptions struct {
 	VolFromSnapshotOnTargetDs      bool
 }
 
+// ResolveStoragePolicyID returns the storage policy ID to provision a volume with. If the
+// StorageClass supplied storagepolicyid, it is returned verbatim with no PBM lookup — that
+// is the entire point of the by-ID form: it survives a vCenter-side rename of the policy,
+// which the by-name form does not (see CNAS-12663). Otherwise storagepolicyname, if set,
+// is resolved against PBM. Returns "" with a nil error if the StorageClass named no policy
+// at all.
+//
+// NOTE: this function is called from CreateBlockVolumeUtil and CreateFileVolumeUtil, which
+// are shared with the WCP (supervisor) flavour. WCP passes a CreateVolumeSpec with an empty
+// ScParams and a pre-resolved spec.StoragePolicyID set directly; for such a call both
+// branches below are skipped and "" is returned. Callers MUST only overwrite
+// spec.StoragePolicyID when the returned value is non-empty, or they will silently blank
+// WCP's pre-resolved storage policy on every call.
+func ResolveStoragePolicyID(ctx context.Context, vc *vsphere.VirtualCenter,
+	scParams *StorageClassParams) (string, error) {
+	if scParams.StoragePolicyID != "" {
+		return scParams.StoragePolicyID, nil
+	}
+	if scParams.StoragePolicyName == "" {
+		return "", nil
+	}
+	return vc.GetStoragePolicyIDByName(ctx, scParams.StoragePolicyName)
+}
+
 // CreateBlockVolumeUtil is the helper function to create CNS block volume.
 func CreateBlockVolumeUtil(
 	ctx context.Context,
@@ -83,16 +107,17 @@ func CreateBlockVolumeUtil(
 		// Currently, just return csi.fault.Internal.
 		return nil, csifault.CSIInternalFault, err
 	}
-	if spec.ScParams.StoragePolicyName != "" {
-		// Get Storage Policy ID from Storage Policy Name.
-		spec.StoragePolicyID, err = vc.GetStoragePolicyIDByName(ctx, spec.ScParams.StoragePolicyName)
-		if err != nil {
-			log.Errorf("Error occurred while getting Profile Id from Profile Name: %s, err: %+v",
-				spec.ScParams.StoragePolicyName, err)
-			// TODO: need to extract fault from err returned by GetStoragePolicyIDByName.
-			// Currently, just return csi.fault.Internal.
-			return nil, csifault.CSIInternalFault, err
-		}
+	if resolvedPolicyID, rErr := ResolveStoragePolicyID(ctx, vc, spec.ScParams); rErr != nil {
+		log.Errorf("Error occurred while resolving storage policy for StorageClass params %+v, err: %+v",
+			spec.ScParams, rErr)
+		// TODO: need to extract fault from err returned by GetStoragePolicyIDByName.
+		// Currently, just return csi.fault.Internal.
+		return nil, csifault.CSIInternalFault, rErr
+	} else if resolvedPolicyID != "" {
+		// Only overwrite spec.StoragePolicyID when ResolveStoragePolicyID actually
+		// resolved something. WCP callers pass an empty ScParams with
+		// spec.StoragePolicyID already set; this guard is what keeps that value intact.
+		spec.StoragePolicyID = resolvedPolicyID
 	}
 
 	username, err := vc.ConfiguredOrActiveUser(ctx)
@@ -614,16 +639,17 @@ func CreateFileVolumeUtil(ctx context.Context, clusterFlavor cnstypes.CnsCluster
 	*cnsvolume.CnsVolumeInfo, string, error) {
 	log := logger.GetLogger(ctx)
 	var err error
-	if spec.ScParams.StoragePolicyName != "" {
-		// Get Storage Policy ID from Storage Policy Name.
-		spec.StoragePolicyID, err = vc.GetStoragePolicyIDByName(ctx, spec.ScParams.StoragePolicyName)
-		if err != nil {
-			log.Errorf("Error occurred while getting Profile Id from Profile Name: %q, err: %+v",
-				spec.ScParams.StoragePolicyName, err)
-			// TODO: need to extract fault from err returned by GetStoragePolicyIDByName.
-			// Currently, just return csi.fault.Internal.
-			return nil, csifault.CSIInternalFault, err
-		}
+	if resolvedPolicyID, rErr := ResolveStoragePolicyID(ctx, vc, spec.ScParams); rErr != nil {
+		log.Errorf("Error occurred while resolving storage policy for StorageClass params %+v, err: %+v",
+			spec.ScParams, rErr)
+		// TODO: need to extract fault from err returned by GetStoragePolicyIDByName.
+		// Currently, just return csi.fault.Internal.
+		return nil, csifault.CSIInternalFault, rErr
+	} else if resolvedPolicyID != "" {
+		// Only overwrite spec.StoragePolicyID when ResolveStoragePolicyID actually
+		// resolved something. WCP callers pass an empty ScParams with
+		// spec.StoragePolicyID already set; this guard is what keeps that value intact.
+		spec.StoragePolicyID = resolvedPolicyID
 	}
 
 	var datastoreMorefs []vim25types.ManagedObjectReference

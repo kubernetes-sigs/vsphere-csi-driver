@@ -2,7 +2,12 @@ package common
 
 import (
 	"context"
+	"crypto/tls"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -10,8 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/govmomi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	pbmsim "github.com/vmware/govmomi/pbm/simulator"
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -471,6 +479,166 @@ func TestCreateBlockVolumeFromSnapshotTargetDatastore(t *testing.T) {
 			tc.validateFunc(t, capturedCreateSpec.Datastores)
 		})
 	}
+}
+
+// TestResolveStoragePolicyID covers the storagepolicyid/storagepolicyname precedence rules
+// from CNAS-12663, without touching vCenter for the ID-only and neither-set cases.
+func TestResolveStoragePolicyID(t *testing.T) {
+	testCases := []struct {
+		name       string
+		scParams   *StorageClassParams
+		expectedID string
+	}{
+		{
+			name:       "ID only",
+			scParams:   &StorageClassParams{StoragePolicyID: "251bce41-cb24-41df-b46b-7c75aed3c4ee"},
+			expectedID: "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+		},
+		{
+			name: "ID and name both set - ID wins, name is not resolved",
+			scParams: &StorageClassParams{
+				StoragePolicyID:   "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+				StoragePolicyName: "this-policy-name-does-not-exist-and-must-not-be-looked-up",
+			},
+			expectedID: "251bce41-cb24-41df-b46b-7c75aed3c4ee",
+		},
+		{
+			name:       "neither set - WCP/guest shape",
+			scParams:   &StorageClassParams{},
+			expectedID: "",
+		},
+	}
+
+	// A VirtualCenter with a nil Client: if ResolveStoragePolicyID ever tried a PBM
+	// lookup for these cases, it would panic or error here, failing the test loudly
+	// rather than silently doing an unwanted network call.
+	vc := &vsphere.VirtualCenter{}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := ResolveStoragePolicyID(context.Background(), vc, tc.scParams)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.expectedID, id)
+		})
+	}
+}
+
+// TestCreateBlockVolumeUtilPreservesWCPPreResolvedStoragePolicyID is the regression test for
+// the CNAS-12663 shared-code invariant: WCP calls CreateBlockVolumeUtil with an empty
+// ScParams and a pre-resolved spec.StoragePolicyID set directly (see wcp/controller.go
+// createBlockVolume/createFileVolume). ResolveStoragePolicyID must return "" for that empty
+// ScParams, and CreateBlockVolumeUtil must leave spec.StoragePolicyID untouched in that case
+// rather than overwriting it with the empty result. If this guard regresses, every
+// supervisor volume would be silently provisioned with no storage policy.
+//
+// Because spec.StoragePolicyID is non-empty, this exercises CreateBlockVolumeUtil's real
+// datastore/policy-compatibility check (isDataStoreCompatible -> PbmCheckCompatibility), so
+// the test needs a fully connected vcsim VirtualCenter with the PBM SDK registered, not just
+// a bare govmomi client.
+func TestCreateBlockVolumeUtilPreservesWCPPreResolvedStoragePolicyID(t *testing.T) {
+	const wcpPreResolvedPolicyID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	ctx := context.Background()
+
+	model := simulator.VPX()
+	defer model.Remove()
+	require.NoError(t, model.Create(), "failed to create virtual VC for govmomi client")
+	model.Service.TLS = new(tls.Config)
+	model.Service.RegisterSDK(pbmsim.New())
+
+	s := model.Service.NewServer()
+	defer s.Close()
+
+	// VirtualCenter.Connect reads /etc/cloud/csi-vsphere.conf (or $VSPHERE_CSI_CONFIG) to
+	// build a session user-agent string; point it at a minimal valid config so Connect
+	// succeeds against vcsim.
+	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte(
+		"[Global]\ncluster-id = \"c\"\n\n"+
+			"[VirtualCenter \""+s.URL.Hostname()+"\"]\nuser = \"user@vsphere.local\"\npassword = \"pass\"\n"+
+			"datacenters = \"DC0\"\ninsecure-flag = \"true\"\n"), 0600))
+	t.Setenv("VSPHERE_CSI_CONFIG", confPath)
+
+	vc := &vsphere.VirtualCenter{
+		Config: &vsphere.VirtualCenterConfig{
+			Host:     commontypes.NewFQDN(s.URL.Hostname()),
+			Port:     mustAtoi(t, s.URL.Port()),
+			Insecure: true,
+			Username: "user",
+			Password: "pass", // simulator.DefaultLogin
+		},
+		ClientMutex: &sync.Mutex{},
+	}
+	require.NoError(t, vc.Connect(ctx), "initial connect to vcsim should succeed")
+
+	// Any real datastore from the default VPX inventory: the PBM simulator's
+	// PbmCheckCompatibility reports every known datastore as compatible, so which one we
+	// pick is not load-bearing for this test.
+	finder := find.NewFinder(vc.Client.Client, false)
+	dc, err := finder.DefaultDatacenter(ctx)
+	require.NoError(t, err, "failed to find a default datacenter in vcsim inventory")
+	finder.SetDatacenter(dc)
+	datastore, err := finder.DefaultDatastore(ctx)
+	require.NoError(t, err, "failed to find a default datastore in vcsim inventory")
+	var dsMo mo.Datastore
+	require.NoError(t, datastore.Properties(ctx, datastore.Reference(), []string{"info"}, &dsMo))
+
+	datastoreInfo := &vsphere.DatastoreInfo{
+		Datastore: &vsphere.Datastore{Datastore: datastore},
+		Info:      dsMo.Info.GetDatastoreInfo(),
+	}
+
+	originalGetVCenter := getVCenterInternal
+	getVCenterInternal = func(_ context.Context, _ *Manager) (*vsphere.VirtualCenter, error) {
+		return vc, nil
+	}
+	defer func() { getVCenterInternal = originalGetVCenter }()
+
+	var capturedCreateSpec *cnstypes.CnsVolumeCreateSpec
+	mockVolumeManager := &mockVolumeManager{
+		createVolumeFunc: func(_ context.Context, spec *cnstypes.CnsVolumeCreateSpec,
+			_ interface{}) (*cnsvolume.CnsVolumeInfo, string, error) {
+			capturedCreateSpec = spec
+			return &cnsvolume.CnsVolumeInfo{VolumeID: cnstypes.CnsVolumeId{Id: "test-volume-id"}}, "", nil
+		},
+	}
+
+	manager := &Manager{
+		VolumeManager: mockVolumeManager,
+		CnsConfig:     &config.Config{},
+	}
+	manager.CnsConfig.Global.ClusterID = "test-cluster"
+	manager.CnsConfig.VirtualCenter = map[commontypes.FQDN]*config.VirtualCenterConfig{
+		vc.Config.Host: {User: "test-user"},
+	}
+
+	// Shape exactly as WCP's createBlockVolume constructs it: StoragePolicyID pre-resolved
+	// by WCP, ScParams a bare empty struct (wcp/controller.go).
+	spec := &CreateVolumeSpec{
+		Name:            "test-volume",
+		CapacityMB:      1024,
+		VolumeType:      BlockVolumeType,
+		StoragePolicyID: wcpPreResolvedPolicyID,
+		ScParams:        &StorageClassParams{},
+	}
+
+	_, _, err = CreateBlockVolumeUtil(ctx, cnstypes.CnsClusterFlavorWorkload,
+		manager, spec, []*vsphere.DatastoreInfo{datastoreInfo}, []string{}, CreateBlockVolumeOptions{}, nil)
+
+	require.NoError(t, err, "CreateBlockVolumeUtil should not return an error")
+	require.NotNil(t, capturedCreateSpec, "Create spec should have been captured")
+	require.Len(t, capturedCreateSpec.Profile, 1, "expected exactly one storage policy profile on the create spec")
+	profileSpec, ok := capturedCreateSpec.Profile[0].(*types.VirtualMachineDefinedProfileSpec)
+	require.True(t, ok, "expected a VirtualMachineDefinedProfileSpec")
+	assert.Equal(t, wcpPreResolvedPolicyID, profileSpec.ProfileId,
+		"WCP's pre-resolved StoragePolicyID must survive CreateBlockVolumeUtil unchanged")
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	require.NoError(t, err)
+	return n
 }
 
 // TestCreateBlockVolumeLinkedCloneHostLocalUsesDatastoresNotHosts verifies that, for a host-local
