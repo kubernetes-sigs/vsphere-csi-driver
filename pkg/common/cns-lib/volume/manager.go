@@ -2572,7 +2572,13 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 // QueryVolume returns volumes matching the given filter.
 func (m *defaultManager) QueryVolume(ctx context.Context,
 	queryFilter cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error) {
-	vc := m.vc()
+	return m.queryVolume(ctx, m.vc(), queryFilter)
+}
+
+// queryVolume is QueryVolume on the given VirtualCenter. Operations that query a volume after
+// their own work (the snapshot capacity lookups) call it with the VirtualCenter they loaded.
+func (m *defaultManager) queryVolume(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	queryFilter cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error) {
 	ctx, cancelFunc := ensureOperationContextHasATimeout(ctx)
 	defer cancelFunc()
 	internalQueryVolume := func() (*cnstypes.CnsQueryResult, error) {
@@ -3081,7 +3087,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 				}
 				if isStorageQuotaM2FSSEnabled && m.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
 					// The persisted size was measured by an earlier attempt; measure it again.
-					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 					if err != nil {
 						return nil, err
 					}
@@ -3211,7 +3217,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 				}
 				if isStorageQuotaM2FSSEnabled && m.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
 					log.Infof("get aggregated Snapshot Capacity for volume with volumeID %q", volumeID)
-					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 					if err != nil {
 						return nil, logger.LogNewErrorf(log, "Failed to get aggregated snapshot size for volume %q with"+
 							" error %v", volumeID, err)
@@ -3331,7 +3337,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 		aggregatedSnapshotCapacityInMb := snapshotCreateResult.AggregatedSnapshotCapacityInMb
 		if !invokedNewCreateSnapshotTask {
 			// A resumed task may have completed before this call; measure the size now.
-			aggregatedSnapshotCapacityInMb, err = queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+			aggregatedSnapshotCapacityInMb, err = queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 			if err != nil {
 				return nil, err
 			}
@@ -3662,7 +3668,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 					}
 					if isStorageQuotaM2FSSEnabled && m.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
 						// The persisted size was measured by an earlier attempt; measure it again.
-						aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+						aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 						if err != nil {
 							return nil, err
 						}
@@ -3715,7 +3721,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 					snapshotID, volumeID)
 				if isStorageQuotaM2FSSEnabled && m.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
 					//  return updated cnssnapshotinfo
-					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 					if err != nil {
 						return nil, logger.LogNewErrorf(log,
 							"Failed to get aggregated snapshot size for volume %q with error %v", volumeID, err)
@@ -3773,7 +3779,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 			if validateSnapshotDeleted(ctx, m, vc, volumeID, snapshotID) {
 				if isStorageQuotaM2FSSEnabled && m.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
 					log.Infof("get aggregated Snapshot Capacity for volume with volumeID %q", volumeID)
-					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+					aggregatedSnapshotCapacityInMb, err := queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 					if err != nil {
 						return nil, logger.LogNewErrorf(log, "Failed to get aggregated snapshot size for volume %q with"+
 							" error %v", volumeID, err)
@@ -3889,7 +3895,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 		aggregatedSnapshotCapacityInMb := snapshotDeleteResult.AggregatedSnapshotCapacityInMb
 		if !invokedNewDeleteSnapshotTask {
 			// A resumed task may have completed before this call; measure the size now.
-			aggregatedSnapshotCapacityInMb, err = queryAggregatedSnapshotCapacityInMb(ctx, m, volumeID)
+			aggregatedSnapshotCapacityInMb, err = queryAggregatedSnapshotCapacityInMb(ctx, m, vc, volumeID)
 			if err != nil {
 				return nil, err
 			}
@@ -4220,14 +4226,29 @@ func (m *defaultManager) reRegisterVolume(ctx context.Context, vc *cnsvsphere.Vi
 	return nil
 }
 
-// queryAggregatedSnapshotCapacityInMb is QueryAggregatedSnapshotCapacityInMb; tests replace it.
-var queryAggregatedSnapshotCapacityInMb = QueryAggregatedSnapshotCapacityInMb
+// queryAggregatedSnapshotCapacityInMb is QueryAggregatedSnapshotCapacityInMb for the snapshot
+// helpers: it queries the VirtualCenter the operation loaded instead of loading m's again, so a
+// reload during the operation cannot send the lookup to another vCenter. Tests replace it.
+var queryAggregatedSnapshotCapacityInMb = func(ctx context.Context, m *defaultManager,
+	vc *cnsvsphere.VirtualCenter, volumeID string) (int64, error) {
+	return aggregatedSnapshotCapacityInMb(ctx, volumeID,
+		func(ctx context.Context, queryFilter cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error) {
+			return m.queryVolume(ctx, vc, queryFilter)
+		})
+}
 
 // QueryAggregatedSnapshotCapacityInMb returns the aggregated snapshot capacity, in MB, that CNS
 // currently records for the block volume volumeID. -1 means CNS cannot report it.
 func QueryAggregatedSnapshotCapacityInMb(ctx context.Context, m Manager, volumeID string) (int64, error) {
+	return aggregatedSnapshotCapacityInMb(ctx, volumeID, m.QueryVolume)
+}
+
+// aggregatedSnapshotCapacityInMb queries volumeID with queryVolume and returns its aggregated
+// snapshot capacity in MB.
+func aggregatedSnapshotCapacityInMb(ctx context.Context, volumeID string,
+	queryVolume func(context.Context, cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error)) (int64, error) {
 	log := logger.GetLogger(ctx)
-	queryResult, err := m.QueryVolume(ctx, cnstypes.CnsQueryFilter{
+	queryResult, err := queryVolume(ctx, cnstypes.CnsQueryFilter{
 		VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeID}},
 	})
 	if err != nil {
