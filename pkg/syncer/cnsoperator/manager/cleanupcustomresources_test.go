@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
@@ -323,6 +324,29 @@ func TestCleanupPVCs(t *testing.T) {
 			},
 			"ns-2": {
 				"pvc-3": false,
+			},
+		})
+	})
+
+	t.Run("WhenPVCIsAttachedThroughLegacyCR", func(tt *testing.T) {
+		// Setup - a deleting PVC that only has a usedby-legacy key is attached through a legacy
+		// CnsNodeVmAttachment, which no batch CR names. Its finalizer must stay, because the legacy
+		// controller removes it after the detach. A PVC with a usedby-vm key and no batch CR is still orphaned.
+		legacyAttached := createTestPVCWithDeletion("pvc-legacy", "ns-1", true, false)
+		legacyAttached.Annotations = map[string]string{
+			attachintent.UsedByLegacyPrefix + "4210a3f4-1111-2222-3333-444455556666": "dependent_persistent",
+		}
+		orphan := createTestPVCWithDeletion("pvc-orphan", "ns-1", true, true)
+		k8sClient := setup(tt, []*corev1.PersistentVolumeClaim{legacyAttached, orphan}, nil)
+
+		// Execute
+		cleanupOrphanedBatchAttachPVCs(context.Background(), rest.Config{})
+
+		// Assert
+		assertPVCState(tt, k8sClient, map[string]map[string]bool{
+			"ns-1": {
+				"pvc-legacy": true,
+				"pvc-orphan": false,
 			},
 		})
 	})
