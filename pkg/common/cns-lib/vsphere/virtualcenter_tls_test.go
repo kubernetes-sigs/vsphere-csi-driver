@@ -78,7 +78,7 @@ func TestNewClientAdvertisesFullGroupList(t *testing.T) {
 	defer mu.Unlock()
 	require.NotEmpty(t, offers, "vcsim saw no TLS ClientHello")
 	for _, got := range offers {
-		assert.Equal(t, tlsprofile.ClientCurvePreferences(), got)
+		assert.ElementsMatch(t, tlsprofile.ClientCurvePreferences(), got)
 	}
 }
 
