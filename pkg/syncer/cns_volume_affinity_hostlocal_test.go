@@ -19,7 +19,6 @@ package syncer
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,15 +223,13 @@ func TestCsiPVUpdatedSendsHost(t *testing.T) {
 }
 
 func TestGetAffinityBackfillSpecsHost(t *testing.T) {
-	now := time.Now()
 	cluster := backfillContainerCluster()
 	nodes := map[string]string{"esx-1": "host-10"}
 	pvs := []*v1.PersistentVolume{hostLocalBackfillPV("vol-1", "zone-a", "esx-1")}
-	run := func(t *testing.T, cns cnstypes.CnsVolume, hostMoIDs map[string]string,
-		at time.Time) ([]cnstypes.CnsVolumeMetadataUpdateSpec, int) {
+	run := func(t *testing.T, cns cnstypes.CnsVolume,
+		hostMoIDs map[string]string) []affinityBackfillSpec {
 		t.Helper()
-		return getAffinityBackfillSpecs(context.Background(), []cnstypes.CnsVolume{cns}, pvs, cluster,
-			affinityBackfillVC, at, hostMoIDs)
+		return getAffinityBackfillSpecs([]cnstypes.CnsVolume{cns}, pvs, cluster, hostMoIDs)
 	}
 	withCnsHost := func(zones []string, host *vimtypes.ManagedObjectReference) cnstypes.CnsVolume {
 		vol := cnsBackfillVolume("vol-1")
@@ -242,18 +239,15 @@ func TestGetAffinityBackfillSpecsHost(t *testing.T) {
 
 	t.Run("sends zones and host when CNS has neither", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, pending := run(t, cnsBackfillVolume("vol-1"), nodes, now)
+		specs := run(t, cnsBackfillVolume("vol-1"), nodes)
 		require.Len(t, specs, 1)
-		assert.Equal(t, 1, pending)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}, Host: hostRef("host-10")},
 			specs[0].Metadata.Affinity)
 	})
 
 	t.Run("sends only the host when CNS has the zones", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, _ := run(t, withCnsHost([]string{"zone-a"}, nil), nodes, now)
+		specs := run(t, withCnsHost([]string{"zone-a"}, nil), nodes)
 		require.Len(t, specs, 1)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Host: hostRef("host-10")}, specs[0].Metadata.Affinity,
 			"the zones CNS holds are not sent again")
@@ -261,61 +255,48 @@ func TestGetAffinityBackfillSpecsHost(t *testing.T) {
 
 	t.Run("sends only the zones when CNS has the host", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
 		cns := cnsBackfillVolume("vol-1")
 		cns.Metadata.Affinity = &cnstypes.CnsVolumeAffinity{Host: hostRef("host-10")}
-		specs, _ := run(t, cns, nodes, now)
+		specs := run(t, cns, nodes)
 		require.Len(t, specs, 1)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}}, specs[0].Metadata.Affinity)
 	})
 
 	t.Run("sends nothing when CNS has both", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, pending := run(t, withCnsHost([]string{"zone-a"}, hostRef("host-10")), nodes, now)
+		specs := run(t, withCnsHost([]string{"zone-a"}, hostRef("host-10")), nodes)
 		assert.Empty(t, specs)
-		assert.Zero(t, pending)
 	})
 
 	t.Run("does not replace a host CNS already holds", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, _ := run(t, withCnsHost([]string{"zone-a"}, hostRef("host-99")), nodes, now)
+		specs := run(t, withCnsHost([]string{"zone-a"}, hostRef("host-99")), nodes)
 		assert.Empty(t, specs)
 	})
 
 	t.Run("sends only the zones when the node is not in the map", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, _ := run(t, cnsBackfillVolume("vol-1"), map[string]string{}, now)
+		specs := run(t, cnsBackfillVolume("vol-1"), map[string]string{})
 		require.Len(t, specs, 1)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}}, specs[0].Metadata.Affinity)
 	})
 
-	t.Run("a host found later is sent although the zones were sent a moment ago", func(t *testing.T) {
+	t.Run("a host found later is sent in the next cycle", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
 		// First cycle: the node map is cold, so only the zones go out.
-		specs, _ := run(t, cnsBackfillVolume("vol-1"), map[string]string{}, now)
+		specs := run(t, cnsBackfillVolume("vol-1"), map[string]string{})
 		require.Len(t, specs, 1)
-		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now, specs[0].Metadata.Affinity)
+		assert.Nil(t, specs[0].Metadata.Affinity.Host)
 
-		// Next cycle: CNS still returns nothing and the map is warm. The host goes out now,
-		// without waiting for the retry interval of the zones.
-		specs, _ = run(t, cnsBackfillVolume("vol-1"), nodes, now.Add(time.Minute))
+		// Next cycle: CNS returns the zones and the map is warm, so the host goes out.
+		specs = run(t, withCnsHost([]string{"zone-a"}, nil), nodes)
 		require.Len(t, specs, 1)
-		assert.Equal(t, hostRef("host-10"), specs[0].Metadata.Affinity.Host)
-		markAffinityBackfillAttempted(affinityBackfillVC, "vol-1", now.Add(time.Minute), specs[0].Metadata.Affinity)
-
-		// Everything has now been sent, so the volume is left alone until the interval is over.
-		specs, _ = run(t, cnsBackfillVolume("vol-1"), nodes, now.Add(2*time.Minute))
-		assert.Empty(t, specs)
+		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Host: hostRef("host-10")}, specs[0].Metadata.Affinity)
 	})
 
 	t.Run("sends no host without a node map", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
-		resetAffinityBackfillState(t)
-		specs, _ := run(t, withCnsHost([]string{"zone-a"}, nil), nil, now)
+		specs := run(t, withCnsHost([]string{"zone-a"}, nil), nil)
 		assert.Empty(t, specs, "the host-local capability is off, so there is nothing to send")
 	})
 }

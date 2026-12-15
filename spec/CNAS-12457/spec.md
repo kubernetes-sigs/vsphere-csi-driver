@@ -216,15 +216,11 @@ CSI does not add affinity to the `CreateVolume` spec for dynamic provisioning: t
 2. For each block volume whose PV yields an affinity (§7.2), builds the part CNS lacks: the zones when CNS returns none, and the host when the PV yields one and CNS returns none. It never sends a value CNS already holds, and it does not replace a host CNS holds.
 3. Sends one `UpdateVolumeMetadata` per volume. The spec carries only the container cluster and the affinity, with no entity metadata, so the other full sync updates are not repeated.
 
-The first cycle on a large Supervisor is bounded:
+The pass keeps no state between cycles. It compares the PVs with what CNS returns in this cycle, so a volume whose update succeeds drops out of the next cycle and a volume whose update fails is sent again. As in the other full sync updates, there is no per-cycle cap and a failed update is logged and the pass goes on to the next volume. A `NotFound` fault on the call means the volume is gone and is not counted as a failure.
 
-| Bound | Value | Behaviour |
-|---|---|---|
-| Volumes per cycle | 500 (`affinityBackfillMaxPerCycle`) | Volumes not yet tried go first, in volume ID order, then the ones tried longest ago. Volumes that keep failing can't hold back the rest. |
-| Retry interval | 6 hours (`affinityBackfillAttemptTTL`) | A volume is skipped for 6 hours after full sync sent its affinity, unless it now needs a part that wasn't sent then (for example a host that couldn't be resolved before). The record is in memory only: a syncer restart starts over. Entries for volumes no longer in CNS, and entries older than the interval, are pruned every cycle. |
-| Consecutive failures | 3 (`affinityBackfillMaxConsecutiveFailures`) | The pass stops early, for example on a vCenter that refuses the field. A `NotFound` fault on the call is skipped and does not count. |
+The specs come from a snapshot taken at the start of the cycle, and in the Workload flavor `UpdateVolumeMetadata` re-registers a volume that CNS reports as not registered. So each call holds the per-VC volume operations lock, the one PV deletion unregisters under, and first re-reads the PV from the lister. The volume is skipped if its PV is gone, is being deleted, no longer names the volume, or is Released with reclaim policy `Delete`. A volume unregistered while the pass runs is therefore never re-registered by it. The lock is taken per volume, so the pass never holds off PV deletion for long. PVs that are Released with reclaim policy `Delete` are also left out when the specs are built, as `pvUpdated` does.
 
-**Observability.** The `vsphere_cns_volume_affinity_pending{vc}` gauge reports how many volumes still need zones or a host after each cycle's comparison, before the cap and the retry interval are applied. It falls to zero once the backfill has caught up. Each cycle that sends updates logs one line with the number updated, failed and pending.
+**Observability.** The `vsphere_cns_volume_affinity_pending{vc}` gauge reports how many volumes still need zones or a host after each cycle's comparison. It falls to zero once the backfill has caught up. Each cycle that sends updates logs one line with the number updated, failed and pending.
 
 ### 7.4 Tests
 
@@ -232,7 +228,7 @@ The first cycle on a large Supervisor is bounded:
 |---|---|
 | `pkg/syncer/cns_volume_affinity_test.go` | Zone extraction, gating, `csiPVUpdated` update and static create, full sync create spec |
 | `pkg/syncer/cns_volume_affinity_hostlocal_test.go` | Hostname extraction rules, node map gating, host in `csiPVUpdated` and in backfill specs |
-| `pkg/syncer/fullsync_affinity_test.go` | Backfill selection, ordering, cap and retry interval; pruning; early stop and `NotFound` handling |
+| `pkg/syncer/fullsync_affinity_test.go` | Backfill selection, failures going on to the next volume, retry on the next cycle, `NotFound` handling, and the lock and PV re-check before each call |
 
 ## 8. Compatibility and upgrades
 
@@ -245,7 +241,7 @@ The table describes the zone information available to the updated UI. vCenter 9.
 | Affinity-aware | Earlier than 9.2 | CSI omits the unsupported field | All zones of the current datastore when the updated UI is in use. |
 | Older | Earlier than 9.2 | Neither component supports the field | All zones of the current datastore when the updated UI is in use. |
 
-For new volumes, the gap normally lasts until CSI sends the first post-create metadata update. For existing volumes it lasts until a full sync cycle reaches the volume. Full sync runs every 30 minutes by default and backfills up to 500 volumes per cycle, so a Supervisor with N volumes to fill catches up in about N/500 cycles. A volume full sync already updated within the last 6 hours waits out that interval, for example after CNS loses its record again. An older UI retains the single-zone behaviour described in §2.
+For new volumes, the gap normally lasts until CSI sends the first post-create metadata update. For existing volumes it lasts until a full sync cycle reaches the volume. Full sync runs every 30 minutes by default and backfills every volume that needs it in each cycle, so existing volumes catch up in the first cycle after the capability is enabled. A volume whose update fails, or whose record CNS loses again, is sent in the next cycle. An older UI retains the single-zone behaviour described in §2.
 
 Older CSI drivers omit the field from their metadata updates, including full sync, and CNS preserves its value.
 

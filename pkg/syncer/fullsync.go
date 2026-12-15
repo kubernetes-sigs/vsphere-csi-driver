@@ -592,7 +592,7 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 	// Run after the other updates so that a slow or failing backfill never delays them.
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsCnsVolumeAffinityEnabled {
 		fullSyncBackfillAffinity(ctx, volumesWithMetadata, k8sPVs, containerCluster, volManager, vc,
-			getHostMoIDsForAffinity(ctx, metadataSyncer))
+			getHostMoIDsForAffinity(ctx, metadataSyncer), volumeOperationsLock[vc], metadataSyncer.pvLister.Get)
 	}
 
 	cleanupCnsMaps(k8sPVMap, vc)
