@@ -74,12 +74,17 @@ There is a related gap. When the UI can't work out a zone for a Supervisor group
 
 ## 3. Goals
 
-- **Display all zones for a volume in the vSphere Client.** The UI shows the complete zone set cached by CNS when available. Otherwise, it uses the existing datastore lookup. If the volume's current datastore is reachable from multiple zones, that lookup reports every one of them.
-- CSI supplies zones for all Supervisor block volumes whose Kubernetes PV has zone affinity, including newly provisioned, existing and re-registered volumes.
-- CSI uses the existing metadata update API during full sync to backfill missing zones and, for host-local volumes, a missing host.
-- CNS caches the complete zone set supplied by CSI and preserves it across datastore moves. For host-local volumes, CNS also records the host selected at creation.
-- Group selected volumes by namespace and affinity. Offer only destination datastores in the volume's namespace. For a zonal volume, the datastore must belong to all of the volume's zones. For a host-local volume, the bound host must be able to access the datastore.
-- Preserve compatibility with older CSI drivers and vCenter versions.
+CSI driver (this spec):
+
+- Supply zones for all Supervisor block volumes whose Kubernetes PV has zone affinity, including newly provisioned, existing and re-registered volumes.
+- Supply the host of a host-local volume that CSI registers, where CNS has no placement result.
+- Use the existing metadata update API during full sync to backfill missing zones and, for host-local volumes, a missing host.
+- Preserve compatibility with older vCenter versions, by sending the field only when vCenter supports it.
+
+Work in other components that this spec depends on:
+
+- **CNS (vCenter):** cache the zone set supplied by CSI in the CNS database and return it in volume queries. For host-local volumes, also record the host selected at creation. The rows are keyed by volume ID, which a datastore move does not change, so they survive the move although they are not stored on the FCD (§6.1).
+- **vSphere Client:** display all zones for a volume, from CNS when available and otherwise from the existing datastore lookup, which then reports every zone the current datastore is reachable from. Group volumes for batch migrate by namespace and affinity, and offer only destination datastores in the volume's namespace: for a zonal volume, the datastore must belong to all of the volume's zones; for a host-local volume, the bound host must be able to access it.
 
 ## 4. Non-goals
 
@@ -119,7 +124,7 @@ flowchart TB
 1. **Dynamic provisioning.** CSI uses the placement result to determine the complete set of zones it records in the PV's node affinity. It sends that same set to CNS in the metadata update it already issues after creation. CNS can complete provisioning without waiting for zones or looking up cluster-to-zone associations.
 2. **Static provisioning and re-registration.** CSI supplies the zone set for the PV when it registers the disk if the value is already available, or in a subsequent metadata update. For an existing PV, CSI reads its recorded node affinity even if the disk has moved since it was unregistered.
 3. **Backfill.** During full sync, CSI compares the PV with the metadata CNS returns. If the PV has zones and CNS has none, CSI sends the full set in the existing metadata update. This covers pre-upgrade volumes, missed post-create updates and recovery after CNS loses a cached zone set.
-4. **Display and migration.** The vSphere Client shows the volume's zones in the volume list and details. For a zonal volume, the destination datastore must belong to the same namespace as the volume and to every zone in the volume's zone set. The datastore may also belong to additional zones. Batch migrate groups zonal volumes by namespace and exact zone set. It groups vanilla volumes separately.
+4. **Display and migration (vSphere Client).** The vSphere Client shows the volume's zones in the volume list and details. For a zonal volume, the destination datastore must belong to the same namespace as the volume and to every zone in the volume's zone set. The datastore may also belong to additional zones. Batch migrate groups zonal volumes by namespace and exact zone set. It groups vanilla volumes separately.
 
 #### UI fallback when CNS has no zones
 
@@ -137,7 +142,7 @@ Volume V starts on datastore `ds1`, which belongs only to `zone1`. CSI records `
 1. **Dynamic provisioning.** CNS records the host from the placement result when it creates the volume on that host's local datastore. The host is available in query results as soon as creation completes.
 2. **Zone update.** CSI sends only the zone recorded on the PV in its subsequent metadata update. It does not query CNS first and does not send the host, which CNS already holds from placement. A host-local volume can therefore have a host before it has a cached zone, and both afterwards. Full sync can fill in a missing zone even when the host is already present.
 3. **Re-registration and backfill.** Registering an existing disk produces no new placement result. CSI resolves the bound node in the PV's node affinity to its vCenter host reference and supplies it to CNS. During full sync, CSI uses the same lookup to restore a missing host through the existing metadata update, even if CNS already has the zone.
-4. **Display and migration.** The UI shows the host and the zone in the volume list and details. While the zone is missing, the Zones column uses the same all-datastore-zones fallback. Batch migrate groups host-local volumes separately by namespace and bound host. The UI offers destination datastores that belong to the volume's namespace, are mounted on and accessible from that host, and satisfy the existing storage policy checks. After relocation, CNS returns the same bound host it returned before the move.
+4. **Display and migration (vSphere Client).** The UI shows the host and the zone in the volume list and details. While the zone is missing, the Zones column uses the same all-datastore-zones fallback. Batch migrate groups host-local volumes separately by namespace and bound host. The UI offers destination datastores that belong to the volume's namespace, are mounted on and accessible from that host, and satisfy the existing storage policy checks. After relocation, CNS returns the same bound host it returned before the move.
 
 ## 6. CNS metadata and persistence
 
@@ -161,7 +166,7 @@ The CNS database holds one volume-level `vsphere_zone` row per distinct zone sup
 | Dynamic provisioning (all volumes, including volumes created from snapshots and linked clones) | Each new volume has its own affinity record in CNS. For a host-local volume, record the host selected for that volume at creation. Cache the zones CSI sends for the new volume's PV in the post-create metadata update. |
 | Ordinary metadata update or restart | Preserve the cached value of each omitted field. On restart, load the zones and host from the database. |
 | Refresh system labels from first-class disk (FCD) metadata | Keep the cached zones and host. The database holds the only CNS copy of these values. |
-| Datastore move | Preserve the cached zone set and, for a host-local volume, its original bound host. |
+| Datastore move | Preserve the cached zone set and, for a host-local volume, its original bound host. The rows are keyed by volume ID, which the move does not change. The relocate path updates the volume's row in place and rebuilds only the system labels, so the affinity rows are not touched. If CNS instead deletes the volume record, for example because it cannot find the volume during the relocate, the affinity is lost with it and full sync restores it. |
 | Rediscovery after loss of the database record | Omit missing fields from query results. CSI restores the PV's zones and, for a host-local volume, its original host binding during full sync (§7.3). The UI shows all zones of the current datastore while zones are missing. |
 | Unregister or delete | Remove the registration's affinity rows from the database. On re-registration, CSI supplies the PV's zones and, for a host-local volume, its bound host. |
 
