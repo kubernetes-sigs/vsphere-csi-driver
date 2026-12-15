@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // The Supervisor PVC behind a VKS guest PVC is the channel between the Supervisor sweep and the
@@ -33,8 +35,8 @@ import (
 
 const (
 	// PolicySyncPayloadVersion is the version of the hint and result payloads. A pvCSI that
-	// sees a hint version it does not know reports Failed / InvalidSupervisorHint, using the
-	// sweepUID that ParsePolicySyncHint returns along with the error.
+	// sees a hint version it does not know reports Failed / InvalidSupervisorHint if
+	// ParsePolicySyncHint returns a sweepUID along with the error.
 	PolicySyncPayloadVersion = 1
 )
 
@@ -85,8 +87,8 @@ type PolicySyncResult struct {
 	Version  int                   `json:"version"`
 	SweepUID string                `json:"sweepUID"`
 	State    PolicySyncResultState `json:"state"`
-	// GuestPVCNamespace and GuestPVCName are in every result: pvCSI always knows them from the
-	// guest PV's claimRef.
+	// pvCSI fills in GuestPVCNamespace and GuestPVCName from the guest PV's claimRef.
+	// The parser also accepts results that omit these fields.
 	GuestPVCNamespace string      `json:"guestPVCNamespace,omitempty"`
 	GuestPVCName      string      `json:"guestPVCName,omitempty"`
 	Reason            string      `json:"reason,omitempty"`
@@ -108,11 +110,14 @@ func MarshalPolicySyncHint(h PolicySyncHint) (string, error) {
 // version, no sweepUID or no targetVAC is rejected, because pvCSI acts only on targetVAC and
 // ties its result to sweepUID.
 //
-// On error the returned hint is still non-nil whenever the value is a JSON object, and holds
-// every field that decoded, so pvCSI can write a Failed / InvalidSupervisorHint result with the
-// hint's sweepUID; the Supervisor matches results only by sweepUID. The hint is nil only when
-// the value is not a JSON object at all, and then there is no sweep to report to.
+// On error a JSON object can still yield a partial hint with the fields that decoded.
+// pvCSI reports Failed / InvalidSupervisorHint only if the returned hint has a non-empty
+// SweepUID, which the Supervisor uses to match the result. Malformed JSON and non-object
+// values yield a nil hint.
 func ParsePolicySyncHint(value string) (*PolicySyncHint, error) {
+	if !strings.HasPrefix(strings.TrimLeft(value, " \t\r\n"), "{") {
+		return nil, errors.New("invalid policy sync hint: expected a JSON object")
+	}
 	h := &PolicySyncHint{}
 	if err := json.Unmarshal([]byte(value), h); err != nil {
 		// A field of the wrong type (a newer schema, say) does not stop the other fields from
@@ -143,9 +148,9 @@ func MarshalPolicySyncResult(r PolicySyncResult) (string, error) {
 }
 
 // ParsePolicySyncResult parses the policy-sync-result annotation value. The value is written by
-// a VKS cluster, outside the Supervisor's trust boundary, so everything the Supervisor copies
-// into an item is checked here: a result must carry a sweepUID; Applied carries no reason;
-// Failed carries one of GuestFailureReasons. The message is cut to MaxMessageLength.
+// a VKS cluster, outside the Supervisor's trust boundary. A result must carry a sweepUID.
+// Applied carries no reason and Failed carries one of GuestFailureReasons. Guest PVC
+// namespaces and names are validated when present, and the message is cut to MaxMessageLength.
 //
 // The caller fails the item with Failed / InvalidGuestResult when a result that matches its
 // sweep cannot be parsed, instead of copying it.
@@ -171,6 +176,16 @@ func ParsePolicySyncResult(value string) (*PolicySyncResult, error) {
 		}
 	default:
 		return nil, fmt.Errorf("unknown policy sync result state %q", r.State)
+	}
+	if r.GuestPVCNamespace != "" {
+		if errs := validation.IsDNS1123Label(r.GuestPVCNamespace); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid policy sync result guestPVCNamespace: %s", strings.Join(errs, ", "))
+		}
+	}
+	if r.GuestPVCName != "" {
+		if errs := validation.IsDNS1123Subdomain(r.GuestPVCName); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid policy sync result guestPVCName: %s", strings.Join(errs, ", "))
+		}
 	}
 	r.Message = TruncateMessage(r.Message)
 	return r, nil

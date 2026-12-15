@@ -133,12 +133,14 @@ spec:
             description: CnsVolumePolicySyncItemStatus is the outcome of one item.
             properties:
               guestPVCName:
+                maxLength: 253
                 type: string
               guestPVCNamespace:
                 description: |-
                   GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
                   PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
                   them in every result and the guest-reported value wins.
+                maxLength: 63
                 type: string
               hintWrittenTime:
                 description: |-
@@ -147,6 +149,9 @@ spec:
                 format: date-time
                 type: string
               lastTransitionTime:
+                description: |-
+                  LastTransitionTime is when the item entered its current state. Writers must set it
+                  when creating the item and whenever its state changes. The CRD rejects a zero timestamp.
                 format: date-time
                 type: string
               message:

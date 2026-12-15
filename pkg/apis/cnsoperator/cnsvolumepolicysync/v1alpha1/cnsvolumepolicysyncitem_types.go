@@ -256,12 +256,16 @@ type CnsVolumePolicySyncItemStatus struct {
 	// ModifyRequestedTime is when the change was requested. It drives modifyWaitMinutes.
 	// +optional
 	ModifyRequestedTime *metav1.Time `json:"modifyRequestedTime,omitempty"`
-	LastTransitionTime  metav1.Time  `json:"lastTransitionTime"`
+	// LastTransitionTime is when the item entered its current state. Writers must set it
+	// when creating the item and whenever its state changes. The CRD rejects a zero timestamp.
+	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
 	// GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
 	// PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
 	// them in every result and the guest-reported value wins.
+	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	GuestPVCNamespace string `json:"guestPVCNamespace,omitempty"`
+	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	GuestPVCName string `json:"guestPVCName,omitempty"`
 }

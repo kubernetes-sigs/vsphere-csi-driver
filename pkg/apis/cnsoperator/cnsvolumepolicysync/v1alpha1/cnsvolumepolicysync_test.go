@@ -213,7 +213,7 @@ func TestParsePolicySyncHintKeepsSweepUIDOnError(t *testing.T) {
 		"newer version":    `{"version":2,"sweepUID":"u","targetVAC":"v"}`,
 		"no version":       `{"sweepUID":"u","targetVAC":"v"}`,
 		"no targetVAC":     `{"version":1,"sweepUID":"u"}`,
-		"wrong field type": `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
+		"wrong field type": " \n" + `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
 		"changed schema":   `{"version":2,"sweepUID":"u","targetVAC":{"name":"v"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -223,20 +223,24 @@ func TestParsePolicySyncHintKeepsSweepUIDOnError(t *testing.T) {
 			assert.Equal(t, "u", h.SweepUID)
 		})
 	}
-	// Not JSON: nothing to report to.
-	h, err := ParsePolicySyncHint(`not json`)
-	assert.Error(t, err)
-	assert.Nil(t, h)
+}
+
+func TestParsePolicySyncHintRejectsNonObjects(t *testing.T) {
+	for _, value := range []string{`not json`, `{`, `"x"`, `[1]`, `123`, `true`, " \nnull", ""} {
+		t.Run(value, func(t *testing.T) {
+			h, err := ParsePolicySyncHint(value)
+			assert.Error(t, err)
+			assert.Nil(t, h)
+		})
+	}
 }
 
 func TestParsePolicySyncHintRejectsUnusableHints(t *testing.T) {
 	tests := map[string]string{
-		"not json":         `not json`,
 		"unknown version":  `{"version":2,"sweepUID":"u","targetVAC":"v"}`,
 		"no version":       `{"sweepUID":"u","targetVAC":"v"}`,
 		"no sweepUID":      `{"version":1,"targetVAC":"v"}`,
 		"no targetVAC":     `{"version":1,"sweepUID":"u"}`,
-		"empty":            ``,
 		"wrong field type": `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
 	}
 	for name, value := range tests {
@@ -249,7 +253,7 @@ func TestParsePolicySyncHintRejectsUnusableHints(t *testing.T) {
 
 func TestPolicySyncResultRoundTrip(t *testing.T) {
 	result := PolicySyncResult{
-		SweepUID: "9b2f0c3e", State: PolicySyncResultFailed, GuestPVCNamespace: "app-ns", GuestPVCName: "data-db-0",
+		SweepUID: "9b2f0c3e", State: PolicySyncResultFailed, GuestPVCNamespace: "app-ns", GuestPVCName: "data.db-0",
 		Reason: ReasonNoVACInGuest, Message: "no guest VAC maps to vsan-gold",
 		Time: metav1.NewTime(time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)),
 	}
@@ -261,7 +265,7 @@ func TestPolicySyncResultRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, PolicySyncResultFailed, got.State)
 	assert.Equal(t, "app-ns", got.GuestPVCNamespace)
-	assert.Equal(t, "data-db-0", got.GuestPVCName)
+	assert.Equal(t, "data.db-0", got.GuestPVCName)
 	assert.Equal(t, ReasonNoVACInGuest, got.Reason)
 	// pvCSI reports only reasons the item table knows for Failed.
 	assert.True(t, IsAllowedReason(VolumeSyncStateFailed, got.Reason))
@@ -289,6 +293,12 @@ func TestParsePolicySyncResultRejectsUntrustedValues(t *testing.T) {
 		"Applied with a reason":   `{"version":1,"sweepUID":"u","state":"Applied","reason":"Attached"}`,
 		"Failed, over-long reason": `{"version":1,"sweepUID":"u","state":"Failed","reason":"` +
 			strings.Repeat("A", 65) + `"}`,
+		"invalid namespace": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCNamespace":"app.ns"}`,
+		"over-long namespace": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCNamespace":"` +
+			strings.Repeat("a", 64) + `"}`,
+		"invalid PVC name": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCName":"Bad_Name"}`,
+		"over-long PVC name": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCName":"` +
+			strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 62) + `"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParsePolicySyncResult(value)

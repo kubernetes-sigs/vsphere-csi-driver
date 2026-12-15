@@ -335,4 +335,8 @@ func TestCnsVolumePolicySyncItemSchema(t *testing.T) {
 	assert.EqualValues(t, 64, *status.Properties["reason"].MaxLength)
 	require.NotNil(t, status.Properties["message"].MaxLength)
 	assert.EqualValues(t, 1024, *status.Properties["message"].MaxLength)
+	require.NotNil(t, status.Properties["guestPVCNamespace"].MaxLength)
+	assert.EqualValues(t, 63, *status.Properties["guestPVCNamespace"].MaxLength)
+	require.NotNil(t, status.Properties["guestPVCName"].MaxLength)
+	assert.EqualValues(t, 253, *status.Properties["guestPVCName"].MaxLength)
 }
