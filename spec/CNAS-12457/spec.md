@@ -87,7 +87,6 @@ There is a related gap. When the UI can't work out a zone for a Supervisor group
 - Supporting file volumes (including FVS-backed PVs) or volumes in vanilla Kubernetes or guest clusters.
 - Assigning zone affinity to a volume whose Kubernetes PV has none.
 - Calculating zone affinity in CNS from placement or storing zones inferred by the UI as the volume's affinity.
-- Correcting a zone set CNS already holds. PV zones are immutable, so CSI fills in only what CNS lacks (§7.3).
 
 ## 5. Design
 
