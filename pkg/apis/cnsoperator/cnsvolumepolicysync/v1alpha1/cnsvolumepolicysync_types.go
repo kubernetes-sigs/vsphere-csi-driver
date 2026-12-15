@@ -89,6 +89,8 @@ const (
 
 // CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:
 // a sweep runs once, and to sweep again a new CnsVolumePolicySync is created.
+// Defaults give omitted and zero-valued selectors the same representation after a typed
+// client round trip, so metadata-only updates can pass the whole-spec equality check.
 //
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
 // +kubebuilder:validation:XValidation:rule="(has(self.allVolumes) && self.allVolumes) != (has(self.volumeIDs) && size(self.volumeIDs) > 0)",message="set exactly one of allVolumes=true or a non-empty volumeIDs"
@@ -96,11 +98,13 @@ type CnsVolumePolicySyncSpec struct {
 	// DryRun computes and reports the plan without patching or annotating any PVC. Its items
 	// stay Planned, and the sweep is Completed once the scan is done. It is always stored, also
 	// when false, so the DryRun printer column never shows <none>.
+	// +kubebuilder:default=false
 	// +optional
 	DryRun bool `json:"dryRun"`
 
-	// AllVolumes sweeps every PVC in the Supervisor. It must be set explicitly, and cannot be
-	// combined with volumeIDs, so an empty spec never changes more than the admin asked for.
+	// AllVolumes sweeps every PVC in the Supervisor. Set it to true explicitly and leave
+	// VolumeIDs empty to select all volumes.
+	// +kubebuilder:default=false
 	// +optional
 	AllVolumes bool `json:"allVolumes,omitempty"`
 
@@ -115,6 +119,7 @@ type CnsVolumePolicySyncSpec struct {
 	// five full batch relocates, and 1000 UUIDs are about 39 KB, which keeps the CR well below
 	// the kubectl last-applied-configuration annotation limit (256 KiB) and the 1.5 MiB request
 	// limit. For more volumes, create several CRs; they run one after another.
+	// +kubebuilder:default={}
 	// +kubebuilder:validation:MaxItems=1000
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=64

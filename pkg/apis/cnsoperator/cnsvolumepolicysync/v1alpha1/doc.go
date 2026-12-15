@@ -19,7 +19,11 @@ limitations under the License.
 // generated with controller-gen v0.19.0 (the version the Makefile pins). No Makefile target
 // covers them; regenerate from the repository root after changing the types:
 //
-//	controller-gen object paths=./pkg/apis/cnsoperator/cnsvolumepolicysync/...
+// For the generated Go file, pass a header file containing the Apache license above and
+// run goimports v0.1.1 on the result, as required by make fmt.
+//
+//	controller-gen object:headerFile=/path/to/header.txt paths=./pkg/apis/cnsoperator/cnsvolumepolicysync/...
+//	goimports -w pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1/zz_generated.deepcopy.go
 //	controller-gen crd paths=./pkg/apis/cnsoperator/cnsvolumepolicysync/... \
 //	    output:crd:dir=pkg/apis/cnsoperator/config
 //

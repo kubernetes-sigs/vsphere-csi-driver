@@ -18,6 +18,7 @@ package config
 
 import (
 	"embed"
+	"encoding/json"
 	"reflect"
 	"sort"
 	"strings"
@@ -221,6 +222,9 @@ func TestCnsVolumePolicySyncSpecSchema(t *testing.T) {
 		def      string
 		min, max *float64
 	}{
+		"dryRun":                     {def: "false"},
+		"allVolumes":                 {def: "false"},
+		"volumeIDs":                  {def: "[]"},
 		"maxConcurrentModifications": {def: "10", min: ptr(1), max: ptr(200)},
 		// At most a week, so time.Duration(m)*time.Minute never overflows.
 		"guestTimeoutMinutes": {def: "30", min: ptr(5), max: ptr(10080)},
@@ -232,6 +236,49 @@ func TestCnsVolumePolicySyncSpecSchema(t *testing.T) {
 		assert.Equal(t, want.def, rawDefault(p), "default of %s", field)
 		assert.Equal(t, want.min, p.Minimum, "minimum of %s", field)
 		assert.Equal(t, want.max, p.Maximum, "maximum of %s", field)
+	}
+}
+
+// The spec validation rule compares the whole object. Exercise the published schema's
+// defaulting on both sides of a full-object update through a typed client.
+func TestCnsVolumePolicySyncSpecSurvivesTypedUpdate(t *testing.T) {
+	spec := rootSchema(loadSyncCRD(t)).Properties["spec"]
+	applyDefaults := func(fields map[string]json.RawMessage) {
+		for name, property := range spec.Properties {
+			if _, present := fields[name]; !present && property.Default != nil {
+				fields[name] = property.Default.Raw
+			}
+		}
+	}
+
+	tests := []struct {
+		name string
+		spec string
+	}{
+		{"volume IDs with omitted booleans", `volumeIDs: [vol-1]`},
+		{"volume IDs with explicit false selector", "allVolumes: false\nvolumeIDs: [vol-1]"},
+		{"all volumes with an explicit empty ID list", "allVolumes: true\nvolumeIDs: []"},
+		{"all volumes with an omitted ID list", "allVolumes: true\ndryRun: true\nttlSecondsAfterFinished: 0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored map[string]json.RawMessage
+			require.NoError(t, yaml.UnmarshalStrict([]byte(tc.spec), &stored))
+			applyDefaults(stored)
+			var typed policysyncv1alpha1.CnsVolumePolicySync
+			data, err := json.Marshal(map[string]any{"spec": stored})
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(data, &typed))
+			typed.Finalizers = []string{"cns.vmware.com/test-cleanup"}
+			encoded, err := json.Marshal(&typed)
+			require.NoError(t, err)
+			var update struct {
+				Spec map[string]json.RawMessage `json:"spec"`
+			}
+			require.NoError(t, json.Unmarshal(encoded, &update))
+			applyDefaults(update.Spec)
+			require.Equal(t, stored, update.Spec, "the defaulted spec must survive a typed metadata-only update")
+		})
 	}
 }
 

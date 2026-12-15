@@ -68,13 +68,17 @@ spec:
             description: |-
               CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:
               a sweep runs once, and to sweep again a new CnsVolumePolicySync is created.
+              Defaults give omitted and zero-valued selectors the same representation after a typed
+              client round trip, so metadata-only updates can pass the whole-spec equality check.
             properties:
               allVolumes:
+                default: false
                 description: |-
-                  AllVolumes sweeps every PVC in the Supervisor. It must be set explicitly, and cannot be
-                  combined with volumeIDs, so an empty spec never changes more than the admin asked for.
+                  AllVolumes sweeps every PVC in the Supervisor. Set it to true explicitly and leave
+                  VolumeIDs empty to select all volumes.
                 type: boolean
               dryRun:
+                default: false
                 description: |-
                   DryRun computes and reports the plan without patching or annotating any PVC. Its items
                   stay Planned, and the sweep is Completed once the scan is done. It is always stored, also
@@ -120,6 +124,7 @@ spec:
                 minimum: 0
                 type: integer
               volumeIDs:
+                default: []
                 description: |-
                   VolumeIDs limits the sweep to these CNS volume IDs (FCD IDs), for example the volumes that
                   were just batch-relocated. An ID cannot be empty or contain whitespace. The controller
