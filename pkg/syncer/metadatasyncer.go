@@ -4264,6 +4264,14 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			vcHostObj.User, metadataSyncer.clusterFlavor,
 			metadataSyncer.configInfo.GetCfg().Global.ClusterDistribution)
 	}
+	// CNS records the host of a dynamically provisioned host-local volume from the
+	// placement result, so the update for such a PV sends only its zones. A PV that CSI
+	// did not provision, such as one created by CnsRegisterVolume, has no placement
+	// result, so its host comes from the PV node affinity.
+	var hostMoIDs map[string]string
+	if !isdynamicCSIPV {
+		hostMoIDs = getHostMoIDsForAffinity(ctx, metadataSyncer)
+	}
 	// Call UpdateVolumeMetadata for all other cases.
 	updateSpec := &cnstypes.CnsVolumeMetadataUpdateSpec{
 		VolumeId: cnstypes.CnsVolumeId{
@@ -4273,8 +4281,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
-			Affinity: getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor,
-				getHostMoIDsForAffinity(ctx, metadataSyncer)),
+			Affinity:              getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor, hostMoIDs),
 		},
 	}
 

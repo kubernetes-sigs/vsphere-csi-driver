@@ -136,7 +136,7 @@ Volume V starts on datastore `ds1`, which belongs only to `zone1`. CSI records `
 ### 5.3 Host-local volumes
 
 1. **Dynamic provisioning.** CNS records the host from the placement result when it creates the volume on that host's local datastore. The host is available in query results as soon as creation completes.
-2. **Post-create update.** CSI sends the zone recorded on the PV in its subsequent metadata update. When it can resolve the PV's node to a host (§7.2), the same update also carries the host. That is the host placement chose, so CNS's value does not change. A host-local volume can therefore have a host before it has a cached zone, and both afterwards. Full sync can fill in a missing zone even when the host is already present.
+2. **Zone update.** CSI sends only the zone recorded on the PV in its subsequent metadata update. It does not query CNS first and does not send the host, which CNS already holds from placement. A host-local volume can therefore have a host before it has a cached zone, and both afterwards. Full sync can fill in a missing zone even when the host is already present.
 3. **Re-registration and backfill.** Registering an existing disk produces no new placement result. CSI resolves the bound node in the PV's node affinity to its vCenter host reference and supplies it to CNS. During full sync, CSI uses the same lookup to restore a missing host through the existing metadata update, even if CNS already has the zone.
 4. **Display and migration.** The UI shows the host and the zone in the volume list and details. While the zone is missing, the Zones column uses the same all-datastore-zones fallback. Batch migrate groups host-local volumes separately by namespace and bound host. The UI offers destination datastores that belong to the volume's namespace, are mounted on and accessible from that host, and satisfy the existing storage policy checks. After relocation, CNS returns the same bound host it returned before the move.
 
@@ -197,7 +197,8 @@ The PVs that dynamic host-local provisioning and host-local `CnsRegisterVolume` 
 
 | Path | Code | Affinity carried |
 |---|---|---|
-| Metadata update on a PV event: Pending→Available/Bound (dynamic PVs, PVs created by `CnsRegisterVolume`, and static PVs CNS already knows), and every later PV label change | `csiPVUpdated` | Zones and resolvable host |
+| Metadata update on a PV event (Pending→Available/Bound, and every later PV label change) for a dynamically provisioned PV | `csiPVUpdated` | Zones only. CNS records the host of a dynamic host-local volume from placement. CSI does not query CNS before this update. |
+| Metadata update on a PV event for a PV CSI did not provision: PVs created by `CnsRegisterVolume`, and static PVs CNS already knows | `csiPVUpdated` | Zones and resolvable host. There is no placement result, so the host comes from the PV. |
 | `CreateVolume` for an admin static PV that CNS does not know yet | `createCnsVolume` | Zones and resolvable host |
 | `CreateVolume` that full sync issues for a volume CNS lost | `fullSyncGetVolumeSpecs` | Zones only. The backfill in a later cycle adds the host, because this cycle's CNS query predates the create. |
 | Full sync backfill | `fullSyncBackfillAffinity` | Only what CNS lacks (below) |

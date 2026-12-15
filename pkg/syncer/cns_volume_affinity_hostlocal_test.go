@@ -176,18 +176,24 @@ func TestGetCnsVolumeAffinityHost(t *testing.T) {
 		"a zonal PV never gets a host")
 }
 
-// TestCsiPVUpdatedSendsHost checks that a host-local PV's first metadata update names its host.
+// TestCsiPVUpdatedSendsHost checks which host-local PVs name their host in their first
+// metadata update. A dynamically provisioned PV sends only its zones, because CNS records
+// its host from the placement result. A PV created by CnsRegisterVolume, which CNS
+// already knows, sends its host too.
 func TestCsiPVUpdatedSendsHost(t *testing.T) {
 	nodes := map[string]string{"esx-1": "host-10"}
+	zonesOnly := &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}}
 	tests := []struct {
-		name string
-		host bool
-		want *cnstypes.CnsVolumeAffinity
+		name    string
+		dynamic bool
+		host    bool
+		want    *cnstypes.CnsVolumeAffinity
 	}{
-		{name: "host-local capability on", host: true,
+		{name: "dynamic, host-local capability on", dynamic: true, host: true, want: zonesOnly},
+		{name: "dynamic, host-local capability off", dynamic: true, host: false, want: zonesOnly},
+		{name: "registered, host-local capability on", dynamic: false, host: true,
 			want: &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}, Host: hostRef("host-10")}},
-		{name: "host-local capability off", host: false,
-			want: &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}}},
+		{name: "registered, host-local capability off", dynamic: false, host: false, want: zonesOnly},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,10 +201,21 @@ func TestCsiPVUpdatedSendsHost(t *testing.T) {
 			withHostLocalStorage(t, tc.host)
 			metadataSyncer, recorder := affinityTestSyncer(t)
 			metadataSyncer.coCommonInterface = &unittestcommon.FakeK8SOrchestrator{NodeNameToHostMoID: nodes}
-			oldPv := dynamicAffinityPV(v1.VolumePending, hostLocalTerm("zone-a", "esx-1"))
-			newPv := dynamicAffinityPV(v1.VolumeBound, hostLocalTerm("zone-a", "esx-1"))
+			var oldPv, newPv *v1.PersistentVolume
+			if tc.dynamic {
+				oldPv = dynamicAffinityPV(v1.VolumePending, hostLocalTerm("zone-a", "esx-1"))
+				newPv = dynamicAffinityPV(v1.VolumeBound, hostLocalTerm("zone-a", "esx-1"))
+			} else {
+				recorder.known = true
+				oldPv = affinityPV(hostLocalTerm("zone-a", "esx-1"))
+				oldPv.Status.Phase = v1.VolumePending
+				newPv = affinityPV(hostLocalTerm("zone-a", "esx-1"))
+				newPv.Status.Phase = v1.VolumeBound
+			}
 
 			csiPVUpdated(context.Background(), newPv, oldPv, metadataSyncer)
+
+			require.Empty(t, recorder.creates)
 
 			require.Len(t, recorder.updates, 1)
 			assert.Equal(t, tc.want, recorder.updates[0].Metadata.Affinity)

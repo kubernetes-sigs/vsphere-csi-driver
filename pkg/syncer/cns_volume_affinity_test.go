@@ -218,6 +218,10 @@ func TestGetCnsVolumeAffinity(t *testing.T) {
 type affinityRecordingVolumeManager struct {
 	*unittestcommon.MockVolumeManager
 
+	// known makes QueryAllVolume report the volume, as CNS does for a volume that
+	// CnsRegisterVolume has already registered.
+	known bool
+
 	mu      sync.Mutex
 	updates []*cnstypes.CnsVolumeMetadataUpdateSpec
 	creates []*cnstypes.CnsVolumeCreateSpec
@@ -240,10 +244,14 @@ func (m *affinityRecordingVolumeManager) CreateVolume(_ context.Context, spec *c
 }
 
 // QueryAllVolume reports that CNS does not know the volume yet, which sends the
-// static provisioning path to CreateVolume.
-func (m *affinityRecordingVolumeManager) QueryAllVolume(_ context.Context, _ cnstypes.CnsQueryFilter,
+// static provisioning path to CreateVolume, unless known is set, which sends it to
+// UpdateVolumeMetadata.
+func (m *affinityRecordingVolumeManager) QueryAllVolume(_ context.Context, filter cnstypes.CnsQueryFilter,
 	_ cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
-	return &cnstypes.CnsQueryResult{}, nil
+	if !m.known || len(filter.VolumeIds) == 0 {
+		return &cnstypes.CnsQueryResult{}, nil
+	}
+	return &cnstypes.CnsQueryResult{Volumes: []cnstypes.CnsVolume{{VolumeId: filter.VolumeIds[0]}}}, nil
 }
 
 // affinityTestSyncer returns a Supervisor syncer wired to a recording volume manager.
