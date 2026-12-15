@@ -562,6 +562,8 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 	defer runtimeconfig.LockReload()()
 	ctx, log := logger.GetNewContextWithLogger()
 	log.Info("Reloading Configuration")
+	// retire, set on a reconnect, drops the previous vCenter instance once everything has switched to the new one.
+	var retire func(context.Context)
 	cfg, err := cnsconfig.GetConfig(ctx)
 	if err != nil {
 		log.Errorf("failed to read config. Error: %+v", err)
@@ -606,7 +608,9 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 		// reload leaves no session open.
 		abandon := func() {
 			if reconnectToVC {
-				vcenter.DisconnectAll(ctx)
+				if err := vcenter.Disconnect(ctx); err != nil {
+					log.Warnf("failed to log out of the new vCenter connection: %v", err)
+				}
 			}
 		}
 		vcenter.Config = newVCConfig
@@ -633,7 +637,12 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 			abandon()
 			return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
 		}
-		oldHost := c.manager.VcenterConfig.Host
+		if reconnectToVC {
+			// Register the new instance before VcenterConfig names its host, so that lookups by that host
+			// (common.GetVCenter, for example) find it. The previous instance and host stay registered and
+			// connected until retire runs below.
+			retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, c.manager.VcenterConfig.Host)
+		}
 		c.manager.VcenterConfig = newVCConfig
 
 		volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
@@ -647,15 +656,15 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 			c.authMgr.ResetvCenterInstance(ctx, vcenter)
 			log.Debugf("Updated vCenter in auth manager")
 		}
-		if reconnectToVC {
-			// Everything now uses the new instance. Register it in place of the previous one, including the
-			// previous host's if the host changed, and only then log the previous instance out.
-			cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, oldHost)
-		}
 	}
 	if cfg != nil {
 		c.manager.CnsConfig = cfg
 		log.Debugf("Updated manager.CnsConfig")
+	}
+	if retire != nil {
+		// Everything, including the published configuration, now uses the new instance. Drop the previous
+		// host's entry if the host changed, and log the previous instance out.
+		retire(ctx)
 	}
 	log.Info("Successfully reloaded configuration")
 	return nil

@@ -3189,6 +3189,9 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+		// retire, set on a reconnect, drops the previous vCenter instance once everything has switched to the
+		// new one.
+		var retire func(context.Context)
 		newVCConfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, cfg)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to get VirtualCenterConfig. err=%v", err)
@@ -3230,9 +3233,17 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				if configChanged {
 					// Nothing uses the new connection yet; log it out so that a failed reload leaves no
 					// session open.
-					vcenter.DisconnectAll(ctx)
+					if err := vcenter.Disconnect(ctx); err != nil {
+						log.Warnf("failed to log out of the new vCenter connection: %v", err)
+					}
 				}
 				return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
+			}
+			if configChanged {
+				// Register the new instance before the syncer's host and configInfo name it, so that lookups
+				// by that host find it. The previous instance and host stay registered and connected until
+				// retire runs below.
+				retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, metadataSyncer.host)
 			}
 			volumeManager, err := volumes.GetManager(ctx, vcenter, nil, false, false, false,
 				metadataSyncer.clusterFlavor, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
@@ -3242,22 +3253,22 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 			metadataSyncer.volumeManager = volumeManager
 			storagepool.ResetVC(ctx, vcenter)
 
-			oldHost := metadataSyncer.host
 			// Full sync indexes its per-vCenter maps by host, so they must exist for the new host
 			// before it is used.
 			initFullSyncStateForHost(newVCConfig.Host)
 			metadataSyncer.host = newVCConfig.Host
-			if configChanged {
-				// Everything now uses the new instance. Register it in place of the previous one, including
-				// the previous host's if the host changed, and only then log the previous instance out.
-				cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, oldHost)
-			}
 		}
 		if cfg != nil {
 			// Update in place, as the controllers hold the same ConfigurationInfo pointer and look up the
 			// vCenter from it.
 			metadataSyncer.configInfo.SetCfg(cfg)
 			log.Infof("updated metadataSyncer.configInfo")
+		}
+		if retire != nil {
+			// Everything, including configInfo, which the CnsOperator controllers build their vCenter config
+			// from, now names the new instance. Drop the previous host's entry if the host changed, and log
+			// the previous instance out.
+			retire(ctx)
 		}
 	}
 	return nil

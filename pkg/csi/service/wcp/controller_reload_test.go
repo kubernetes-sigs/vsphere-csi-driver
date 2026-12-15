@@ -266,6 +266,47 @@ func TestReloadConfigurationHostChangeUnregistersPreviousHost(t *testing.T) {
 	assert.Equal(t, commontypes.NewFQDN("localhost"), e.c.manager.VcenterConfig.Host)
 }
 
+// switchObservingAuthMgr runs onReset when the reload switches the auth manager, which happens after the
+// controller's VcenterConfig names the new vCenter.
+type switchObservingAuthMgr struct {
+	common.AuthorizationService
+	onReset func()
+}
+
+func (a *switchObservingAuthMgr) ResetvCenterInstance(context.Context, *cnsvsphere.VirtualCenter) {
+	a.onReset()
+}
+
+// TestReloadConfigurationHostChangeRegistersNewHostBeforePublishingIt guards against VcenterConfig naming a host
+// that is not registered yet: an operation that looks the vCenter up by VcenterConfig.Host during the switch
+// (common.GetVCenter, for example) would get ErrVCNotFound. The previous host must also stay registered until the
+// switch is complete.
+func TestReloadConfigurationHostChangeRegistersNewHostBeforePublishingIt(t *testing.T) {
+	e := newReloadTestEnv(t)
+	oldHost := commontypes.NewFQDN("old-vc.invalid")
+	oldConfig := *e.vcconfig
+	oldConfig.Host = oldHost
+	_, err := cnsvsphere.GetVirtualCenterManager(ctx).RegisterVirtualCenter(ctx, &oldConfig)
+	require.NoError(t, err)
+	e.c.manager.VcenterConfig = &oldConfig
+	checked := false
+	e.c.authMgr = &switchObservingAuthMgr{onReset: func() {
+		checked = true
+		mgr := cnsvsphere.GetVirtualCenterManager(ctx)
+		assert.Equal(t, commontypes.NewFQDN("localhost"), e.c.manager.VcenterConfig.Host)
+		assert.True(t, mgr.IsVirtualCenterRegistered(e.c.manager.VcenterConfig.Host),
+			"the host VcenterConfig names must already be registered")
+		assert.True(t, mgr.IsVirtualCenterRegistered(oldHost),
+			"the previous host must stay registered until the switch is complete")
+	}}
+
+	require.NoError(t, e.c.ReloadConfiguration(false))
+
+	require.True(t, checked, "the auth manager must be switched")
+	assert.False(t, cnsvsphere.GetVirtualCenterManager(ctx).IsVirtualCenterRegistered(oldHost),
+		"the previous host must be unregistered once the switch is complete")
+}
+
 // TestReloadConfigurationFailedSwitchOverKeepsPreviousHostRegistered guards against unregistering the previous
 // host before the controller has switched over to the new one.
 func TestReloadConfigurationFailedSwitchOverKeepsPreviousHostRegistered(t *testing.T) {

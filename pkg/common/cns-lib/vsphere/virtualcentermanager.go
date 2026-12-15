@@ -151,7 +151,10 @@ func (m *defaultVirtualCenterManager) UnregisterVirtualCenter(ctx context.Contex
 		}
 		return err
 	}
-	vc.DisconnectAll(ctx)
+	// Disconnect logs out and clears every client, including PBM and CNS, under ClientMutex.
+	if err = vc.Disconnect(ctx); err != nil {
+		log.Warnf("failed to log out of VC %s: %v", host, err)
+	}
 	m.virtualCenters.Delete(host)
 	log.Infof("Successfully unregistered VC %s", host)
 	return nil

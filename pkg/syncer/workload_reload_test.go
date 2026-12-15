@@ -23,6 +23,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,8 +44,32 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 )
 
-// This file is named so that its tests run after TestSyncerWorkflows. ReloadConfiguration retrieves the
-// process wide volume manager instance, which TestSyncerWorkflows initializes.
+// ReloadConfiguration retrieves the process wide volume manager instance. If no test has created it yet, that
+// call creates it against the test's own vcsim, and its ListView long poll then blocks that vcsim's Close
+// forever, so the test hangs. ensureProcessVolumeManager creates it first, against a vcsim that is never stopped.
+var processVolumeManagerOnce sync.Once
+
+func ensureProcessVolumeManager(t *testing.T) {
+	t.Helper()
+	processVolumeManagerOnce.Do(func() {
+		ctx := context.Background()
+		model := simulator.VPX()
+		require.NoError(t, model.Create())
+		model.Service.TLS = new(tls.Config)
+		// Never closed: the volume manager's ListView polls this vcsim for the rest of the package run.
+		server := model.Service.NewServer()
+		port, err := strconv.Atoi(server.URL.Port())
+		require.NoError(t, err)
+		vc := &cnsvsphere.VirtualCenter{Config: &cnsvsphere.VirtualCenterConfig{
+			Host: commontypes.NewFQDN(server.URL.Hostname()), Port: port, Insecure: true,
+			Username: "user", Password: "pass", // simulator.DefaultLogin
+		}, ClientMutex: &sync.Mutex{}}
+		require.NoError(t, vc.Connect(ctx))
+		// Returns the existing instance if another test, such as TestSyncerWorkflows, already created it.
+		_, err = cnsvolumes.GetManager(ctx, vc, nil, false, false, false, "", "", "")
+		require.NoError(t, err)
+	})
+}
 
 // resetRecordingManager records the vCenter instances passed to ResetManager. onReset, if set, runs at the
 // moment of the reset, so a test can check the state the rest of the process sees while the switch happens.
@@ -111,6 +137,8 @@ func newWorkloadReloadTestEnv(t *testing.T) *workloadReloadTestEnv {
 		server: server.URL}
 	t.Setenv("VSPHERE_CSI_CONFIG", e.confPath)
 	e.writeConfig(t, "localhost")
+	// After the config is in place: connecting reads the session user agent from it.
+	ensureProcessVolumeManager(t)
 
 	fakeCO, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
 	require.NoError(t, err)
