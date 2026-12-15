@@ -98,6 +98,8 @@ var externalImports = map[string]schema.GroupVersion{
 
 	"github.com/vmware-tanzu/vm-operator/api/v1alpha5": {Group: testGroupVMOperator, Version: "v1alpha5"},
 
+	"github.com/vmware-tanzu/vm-operator/api/v1alpha6": {Group: testGroupVMOperator, Version: "v1alpha6"},
+
 	"github.com/vmware-tanzu/vm-operator/external/byok/api/v1alpha1": {Group: testGroupEncryption, Version: "v1alpha1"},
 
 	"sigs.k8s.io/cluster-api/api/core/v1beta2": {Group: testGroupClusterAPI, Version: "v1beta2"},
@@ -118,6 +120,7 @@ var notAnExternalCRD = []string{
 	"github.com/kubernetes-csi/external-snapshotter/",
 	"github.com/cert-manager/cert-manager/pkg/apis/meta/",
 	"github.com/evanphx/json-patch/",
+	"gomodules.xyz/jsonpatch/",
 	"github.com/agiledragon/gomonkey/",
 	"github.com/onsi/",
 	"github.com/prometheus/",

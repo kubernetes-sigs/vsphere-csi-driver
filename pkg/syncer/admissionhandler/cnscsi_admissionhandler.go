@@ -194,6 +194,21 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		vsphereClusterVersion:   vsphereClusterVersion,
 	}})
 
+	// This path is registered whether or not the attached-disk snapshot protection capability is on.
+	// The webhook configuration that sends requests here is part of the shipped manifest and cannot
+	// depend on the capability, so the API server calls the path either way. An unregistered path
+	// would answer 404, and the API server would fail open with an error log line and a metric
+	// increment for every pvCSI update of a VKS node VM. The handler checks the capability itself
+	// and returns Allowed with no patch.
+	log.Infof("registering VirtualMachine mutation webhook with the endpoint %v", MutateVirtualMachineWebhookPath)
+	webhookServer.Register(MutateVirtualMachineWebhookPath, &webhook.Admission{
+		Handler: &CSISupervisorVMMutationWebhook{
+			Client:                  k8sClient,
+			vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
+			vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
+			vsphereClusterVersion:   vsphereClusterVersion,
+		}})
+
 	if err = mgr.Start(stopCtx); err != nil {
 		return fmt.Errorf("unable to run the webhook manager: %w", err)
 	}
