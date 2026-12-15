@@ -1,0 +1,97 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package attachbackfill holds the attach-state backfill. It converts the existing attachment CRs
+// into PVC annotations. This file registers the field indexes that find the CRs of a PVC.
+package attachbackfill
+
+import (
+	"context"
+
+	cnstypes "github.com/vmware/govmomi/cns/types"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
+	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
+)
+
+// doneChecker reports whether the backfill has finished.
+type doneChecker interface {
+	IsDone(ctx context.Context) bool
+}
+
+// Add registers the attachment field indexes with the manager. It registers nothing unless this is
+// a Supervisor, the attached-disk snapshot protection capability is on, and the backfill has not
+// finished. Add runs before the manager starts, which is when indexes must be registered.
+func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
+	_ *config.ConfigurationInfo, _ volumes.Manager) error {
+	ctx, log := logger.GetNewContextWithLogger()
+	if clusterFlavor != cnstypes.CnsClusterFlavorWorkload {
+		log.Debug("Not registering the attach-state backfill indexes as this is a non-WCP CSI deployment")
+		return nil
+	}
+	capabilityOn := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.SupportsAttachedDiskSnapshotProtection)
+
+	// The reader is only needed when the capability is on, so the client is not built otherwise.
+	var done doneChecker
+	if capabilityOn {
+		k8sClient, err := k8s.NewClient(ctx)
+		if err != nil {
+			log.Errorf("Creating Kubernetes client failed. Err: %v", err)
+			return err
+		}
+		done = attachintent.NewBackfillDoneReader(k8sClient, config.GetCSINamespace())
+	}
+	if !shouldRegisterIndexes(ctx, clusterFlavor, capabilityOn, done) {
+		return nil
+	}
+	if err := registerIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+		log.Errorf("Failed to register the attach-state backfill indexes. Err: %v", err)
+		return err
+	}
+	log.Infof("Registered the attach-state backfill indexes %q and %q",
+		BatchAttachmentClaimNameIndex, LegacyAttachmentVolumeNameIndex)
+	return nil
+}
+
+// shouldRegisterIndexes decides whether the indexes are needed. They are needed only on a
+// Supervisor with the capability on, and only until the backfill has finished. An error while
+// reading the done marker is reported by the checker as "not done", so the indexes are registered,
+// which is the safe side. The done checker may be nil when the capability is off.
+func shouldRegisterIndexes(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavor,
+	capabilityOn bool, done doneChecker) bool {
+	log := logger.GetLogger(ctx)
+	if clusterFlavor != cnstypes.CnsClusterFlavorWorkload {
+		log.Infof("Not registering the attach-state backfill indexes: cluster flavor is %q", clusterFlavor)
+		return false
+	}
+	if !capabilityOn {
+		log.Infof("Not registering the attach-state backfill indexes: capability %s is off",
+			common.SupportsAttachedDiskSnapshotProtection)
+		return false
+	}
+	if done != nil && done.IsDone(ctx) {
+		log.Infof("Not registering the attach-state backfill indexes: the backfill has already finished")
+		return false
+	}
+	return true
+}
