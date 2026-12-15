@@ -487,15 +487,9 @@ const (
 	// CreateVolume (retries), full sync (CnsVolumeInfo.IsLinkedClone), pvCSI (the linked clone attribute of the PV) and
 	// the webhooks that refuse to expand a linked clone PVC, or to create a linked clone from a snapshot of one, do.
 	//
-	// The guest cluster webhooks read the guest PVC, so pvCSI copies the annotation from the bound supervisor PVC to it,
-	// when it provisions the PVC (CreateVolume), if the FSS LinkedCloneFullCloneFallback is on. A guest PVC that
-	// fell back before its guest cluster has a pvCSI that does is not updated afterwards: it does not have the
-	// annotation, and the guest webhooks treat the full clone as a linked clone, for as long as the PVC exists.
-	//
-	// The webhooks of the supervisor and the guest cluster reserve the annotation for CSI: they deny everyone else
-	// to set, change or remove it, as the decisions above trust it. This includes creating a PVC that has it, such as a
-	// restore of an exported PVC: the annotation must be dropped from it. The webhooks cannot tell an annotation that
-	// someone set before they reserved it, so such a PVC is trusted as well.
+	// pvCSI mirrors the supervisor record to the guest PVC at provisioning and during full sync.
+	// Guest full sync also marks historical PVs that still carry a linked-clone source attribute.
+	// The PVC webhooks reserve this annotation for CSI. Strip it from exported PVCs before restoring them.
 	AnnKeyLinkedCloneFallback = "csi.vsphere.volume/linked-clone-fallback"
 
 	// AnnKeyGuestCluster is the guest cluster annotation containing JSON with cluster info, PVC name and namespace
@@ -701,20 +695,9 @@ const (
 	LinkedCloneSupport = "supports_FCD_linked_clone"
 	// LinkedCloneSupportFSS is an FSS for LinkedClone support in pvcsi
 	LinkedCloneSupportFSS = "linked-clone-support"
-	// LinkedCloneFullCloneFallback is a supervisor (cns-csi) FSS that lets CSI create a full clone of the snapshot when
-	// CNS rejects a linked clone as not supported. It is off by default: the supervisor manifests set it to false, and
-	// a ConfigMap without the key has it off, like any other missing FSS. When it is off, the request fails as it did
-	// before the fallback existed. Switching it off again only stops new fallbacks: a PVC that already fell back keeps
-	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and the supervisor webhook still
-	// honor.
-	//
-	// The same FSS also lets pvCSI honor the record: copy it to the guest PVC and leave the linked clone attribute out
-	// of the PV (CreateVolume), and have the guest webhooks trust it. In a guest cluster it is on only when both the
-	// pvCSI FSS and the supervisor FSS are on. The pvCSI manifests set the pvCSI FSS to true, so the supervisor FSS
-	// controls both; the pvCSI FSS can still turn it off in one guest cluster. When it is off, pvCSI handles a full
-	// clone created for a linked clone request as a linked clone, as a pvCSI without it does. Unlike the supervisor,
-	// pvCSI then stops honoring records that already exist.
-	LinkedCloneFullCloneFallback = "linked-clone-full-clone-fallback"
+	// SupportsCnsLinkedCloneNotSupportedFault gates new full-clone fallbacks when CNS returns the typed fault.
+	// CSI continues to honor previously recorded fallback decisions when the capability is disabled.
+	SupportsCnsLinkedCloneNotSupportedFault = "supports_cns_linked_clone_not_supported_fault"
 	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
 	VsanFileVolumeService = "supports_vsan_fileservice"
 	// VsanFileVolumeServiceSupportFSS is the PVCSI FSS paired with VsanFileVolumeService on the supervisor.
@@ -879,6 +862,7 @@ var WCPFeatureStates = map[string]struct{}{
 	VolFromSnapshotOnTargetDs:               {},
 	SharedDiskFss:                           {},
 	LinkedCloneSupport:                      {},
+	SupportsCnsLinkedCloneNotSupportedFault: {},
 	WCPMobilityNonDisruptiveImport:          {},
 	WCPVMServiceVMSnapshots:                 {},
 	BYOKEncryption:                          {},
@@ -905,6 +889,7 @@ var WCPFeatureStates = map[string]struct{}{
 var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	WorkloadDomainIsolation:                 {},
 	LinkedCloneSupport:                      {},
+	SupportsCnsLinkedCloneNotSupportedFault: {},
 	MultipleClustersPerVsphereZone:          {},
 	WCPVMServiceVMSnapshots:                 {},
 	BYOKEncryption:                          {},

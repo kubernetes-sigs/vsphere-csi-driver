@@ -128,16 +128,13 @@ func (h *CSIGuestWebhook) Handle(ctx context.Context, req admission.Request) (re
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {
-		// Always on, like in the supervisor: pvCSI copies the record of a full clone created for a linked clone request
-		// from the supervisor PVC to the guest PVC, and the checks below trust it, so only CSI may write it. It is on
-		// even when the FSS common.LinkedCloneFullCloneFallback is off and nothing trusts the record, so that only a
-		// record CSI wrote can be trusted once the FSS is turned on.
+		// Reserve the Supervisor's recorded fallback outcome for CSI.
 		resp = validatePVCAnnotationForLinkedCloneFallback(ctx, req)
 		if !resp.Allowed {
 			return
 		}
 		if featureGateBlockVolumeSnapshotEnabled || featureIsVACPolicyMutabilityEnabled {
-			admissionResp := validatePVC(ctx, &req.AdmissionRequest)
+			admissionResp := validatePVCForCluster(ctx, &req.AdmissionRequest, true)
 			resp.AdmissionResponse = *admissionResp.DeepCopy()
 		}
 		// Do additional checks only if the previous checks were successful

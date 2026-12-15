@@ -127,6 +127,7 @@ type metadataSyncInformer struct {
 	volumeManager     volumes.Manager
 	cnsOperatorClient client.Client
 	supervisorClient  clientset.Interface
+	guestClient       clientset.Interface
 	pvLister          corelisters.PersistentVolumeLister
 	pvcLister         corelisters.PersistentVolumeClaimLister
 	vaLister          storagelistersv1.VolumeAttachmentLister

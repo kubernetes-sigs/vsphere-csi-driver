@@ -40,8 +40,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	api "k8s.io/kubernetes/pkg/apis/core"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	spv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/storagepool/cns/v1alpha1"
+	wcpcapv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
@@ -122,6 +124,20 @@ func fullCloneRequest(req *csi.CreateVolumeRequest) *csi.CreateVolumeRequest {
 		}
 	}
 	return fullClone
+}
+
+// Read the current capability only on the typed fault path so enablement and disablement
+// take effect without a controller restart.
+func (c *controller) supportsLinkedCloneFallback(ctx context.Context) (bool, error) {
+	capabilities := &wcpcapv1alpha1.Capabilities{}
+	err := c.capabilitiesClient.Get(ctx, ctrlclient.ObjectKey{Name: common.WCPCapabilitiesCRName}, capabilities)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return capabilities.Status.Supervisor[common.SupportsCnsLinkedCloneNotSupportedFault].Activated, nil
 }
 
 // recordLinkedCloneFallback records on the PVC that CSI creates a full clone for it instead of the linked clone it asks

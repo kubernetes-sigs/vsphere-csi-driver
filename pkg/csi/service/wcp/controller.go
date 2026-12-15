@@ -48,6 +48,7 @@ import (
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
+	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -160,12 +161,13 @@ type snapshotLockManager struct {
 type controller struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedSnapshotMetadataServer
-	authMgr         common.AuthorizationService
-	topologyMgr     commoncotypes.ControllerTopologyService
-	k8sClient       kubernetes.Interface
-	dynamicClient   dynamic.Interface
-	cbtClient       ctrlclient.Client
-	namespaceLister corelisters.NamespaceLister
+	authMgr            common.AuthorizationService
+	topologyMgr        commoncotypes.ControllerTopologyService
+	k8sClient          kubernetes.Interface
+	dynamicClient      dynamic.Interface
+	cbtClient          ctrlclient.Client
+	capabilitiesClient ctrlclient.Client
+	namespaceLister    corelisters.NamespaceLister
 	// podLister serves the consumer Pod lookup of host-local WaitForFirstConsumer provisioning
 	// with PodVM v2 from a shared informer cache instead of a namespace-wide LIST per request.
 	podLister        corelisters.PodLister
@@ -361,6 +363,10 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		return err
 	}
 	log.Info("Initialized Kubernetes client")
+	c.capabilitiesClient, err = k8s.NewClientForGroup(ctx, cfg, wcpcapapis.GroupName)
+	if err != nil {
+		return fmt.Errorf("failed to create Supervisor capabilities client: %w", err)
+	}
 
 	if isCSIBackupAPIEnabled {
 		cbtScheme := runtime.NewScheme()
@@ -1413,12 +1419,15 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	}
 	if err != nil {
 		if isLinkedCloneRequest && cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
-			// The fallback is behind a feature state, which is off by default. Fail the request when it is off, as it did
-			// before the fallback existed. Switching it off only stops new fallbacks: the check for a PVC that already
-			// fell back, above, does not depend on it.
-			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback) {
-				log.Warnf("linked clone is not supported for volume %q, and the %q feature state is off, so no full "+
-					"clone is created instead. Reason: %v", req.Name, common.LinkedCloneFullCloneFallback, err)
+			enabled, capabilityErr := c.supportsLinkedCloneFallback(ctx)
+			if capabilityErr != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Unavailable,
+					"cannot read Supervisor capability %q for volume %q: %v",
+					common.SupportsCnsLinkedCloneNotSupportedFault, req.Name, capabilityErr)
+			}
+			if !enabled {
+				log.Warnf("linked clone is not supported for volume %q and capability %q is inactive: %v",
+					req.Name, common.SupportsCnsLinkedCloneNotSupportedFault, err)
 				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to create volume. Error: %+v", err)
 			}
