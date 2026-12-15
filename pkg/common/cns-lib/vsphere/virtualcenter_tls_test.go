@@ -32,8 +32,8 @@ import (
 )
 
 // TestNewClientAdvertisesFullGroupList connects NewClient to a TLS vcsim and records the key exchange
-// groups in the ClientHello it actually sends. The vCenter connection must offer the complete list,
-// not only the group the client precomputes a key_share for.
+// groups in the ClientHello it actually sends. The vCenter connection must offer every group in the
+// list, not only the group the client precomputes a key_share for.
 func TestNewClientAdvertisesFullGroupList(t *testing.T) {
 	ctx := context.Background()
 
@@ -77,6 +77,8 @@ func TestNewClientAdvertisesFullGroupList(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.NotEmpty(t, offers, "vcsim saw no TLS ClientHello")
+	// crypto/tls orders the groups on the wire by its own internal preference, which differs
+	// between Go releases, so only the set of advertised groups is checked.
 	for _, got := range offers {
 		assert.ElementsMatch(t, tlsprofile.ClientCurvePreferences(), got)
 	}

@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
 )
@@ -63,13 +64,21 @@ func successfulSnapshotOperation(volumeID, snapshotID string) *cnsvolumeoperatio
 	}
 }
 
-// stubSnapshotCapacityQuery replaces the CNS aggregated snapshot capacity query for the test.
-func stubSnapshotCapacityQuery(t *testing.T, capacityInMb int64, err error) *[]string {
+// capacityQuery is one call to the stubbed aggregated snapshot capacity query.
+type capacityQuery struct {
+	vc       *cnsvsphere.VirtualCenter
+	volumeID string
+}
+
+// stubSnapshotCapacityQuery replaces the CNS aggregated snapshot capacity query for the test and
+// records each call.
+func stubSnapshotCapacityQuery(t *testing.T, capacityInMb int64, err error) *[]capacityQuery {
 	t.Helper()
-	var queried []string
+	var queried []capacityQuery
 	saved := queryAggregatedSnapshotCapacityInMb
-	queryAggregatedSnapshotCapacityInMb = func(_ context.Context, _ Manager, volumeID string) (int64, error) {
-		queried = append(queried, volumeID)
+	queryAggregatedSnapshotCapacityInMb = func(_ context.Context, _ *defaultManager,
+		vc *cnsvsphere.VirtualCenter, volumeID string) (int64, error) {
+		queried = append(queried, capacityQuery{vc: vc, volumeID: volumeID})
 		return capacityInMb, err
 	}
 	t.Cleanup(func() { queryAggregatedSnapshotCapacityInMb = saved })
@@ -77,25 +86,30 @@ func stubSnapshotCapacityQuery(t *testing.T, capacityInMb int64, err error) *[]s
 }
 
 // A replayed operation must not return the size persisted by an earlier attempt: that size may
-// predate the caller's read of CnsVolumeInfo. The size is measured again instead.
+// predate the caller's read of CnsVolumeInfo. The size is measured again instead, on the
+// operation's VirtualCenter even when the manager has been reloaded onto another one.
 func TestSnapshotReplayMeasuresAggregatedSnapshotCapacity(t *testing.T) {
 	const volumeID, snapshotID = "vol-1", "snap-1"
 	newManager := func() *defaultManager {
-		return &defaultManager{
+		m := &defaultManager{
 			idempotencyHandlingEnabled: true,
 			clusterFlavor:              cnstypes.CnsClusterFlavorWorkload,
 			operationStore: &replayOperationStore{
 				details: successfulSnapshotOperation(volumeID, snapshotID),
 			},
 		}
+		// The VirtualCenter a reload installed after the operation loaded its own.
+		m.virtualCenter.Store(&cnsvsphere.VirtualCenter{})
+		return m
 	}
-	replays := map[string]func(ctx context.Context, m *defaultManager) (*CnsSnapshotInfo, error){
-		"create": func(ctx context.Context, m *defaultManager) (*CnsSnapshotInfo, error) {
-			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, volumeID, "snapshot-"+snapshotID,
+	replays := map[string]func(ctx context.Context, m *defaultManager,
+		vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error){
+		"create": func(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error) {
+			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, "snapshot-"+snapshotID,
 				&CreateSnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 		},
-		"delete": func(ctx context.Context, m *defaultManager) (*CnsSnapshotInfo, error) {
-			return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, volumeID, snapshotID,
+		"delete": func(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error) {
+			return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotID,
 				&DeletesnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 		},
 	}
@@ -103,20 +117,25 @@ func TestSnapshotReplayMeasuresAggregatedSnapshotCapacity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := logger.NewContextWithLogger(context.Background())
 			queried := stubSnapshotCapacityQuery(t, 7, nil)
+			m := newManager()
+			operationVC := &cnsvsphere.VirtualCenter{}
 
-			info, err := replay(ctx, newManager())
+			info, err := replay(ctx, m, operationVC)
 
 			require.NoError(t, err)
 			require.NotNil(t, info)
 			assert.Equal(t, snapshotID, info.SnapshotID)
 			assert.Equal(t, int64(7), info.AggregatedSnapshotCapacityInMb, "measured now, not replayed")
-			assert.Equal(t, []string{volumeID}, *queried)
+			require.Len(t, *queried, 1)
+			assert.Equal(t, volumeID, (*queried)[0].volumeID)
+			assert.Same(t, operationVC, (*queried)[0].vc, "queried the operation's VirtualCenter")
+			assert.NotSame(t, m.vc(), (*queried)[0].vc, "did not reload the manager's VirtualCenter")
 		})
 		t.Run(name+" query failure", func(t *testing.T) {
 			ctx := logger.NewContextWithLogger(context.Background())
 			stubSnapshotCapacityQuery(t, 0, errors.New("CNS unavailable"))
 
-			_, err := replay(ctx, newManager())
+			_, err := replay(ctx, newManager(), &cnsvsphere.VirtualCenter{})
 
 			require.Error(t, err)
 		})
@@ -133,10 +152,10 @@ func TestSnapshotReplayWithoutQuotaDoesNotQuery(t *testing.T) {
 		operationStore:             &replayOperationStore{details: successfulSnapshotOperation("vol-1", "snap-1")},
 	}
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, "vol-1", "snapshot-snap-1",
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), "vol-1", "snapshot-snap-1",
 		&CreateSnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 	require.NoError(t, err)
-	_, err = m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, "vol-1", "snap-1",
+	_, err = m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), "vol-1", "snap-1",
 		&DeletesnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 	require.NoError(t, err)
 
