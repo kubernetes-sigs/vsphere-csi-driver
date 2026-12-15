@@ -38,9 +38,17 @@ type doneChecker interface {
 	IsDone(ctx context.Context) bool
 }
 
+// isFeatureOn reports whether the attached-disk snapshot protection capability is on. The feature
+// needs batch attach, so it counts as on only when the shared disk FSS is on too.
+func isFeatureOn(ctx context.Context) bool {
+	orch := commonco.ContainerOrchestratorUtility
+	return orch.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
+		orch.IsFSSEnabled(ctx, common.SharedDiskFss)
+}
+
 // Add registers the attachment field indexes with the manager. It registers nothing unless this is
-// a Supervisor, the attached-disk snapshot protection capability is on, and the backfill has not
-// finished. Add runs before the manager starts, which is when indexes must be registered.
+// a Supervisor, the attached-disk snapshot protection capability and the shared disk FSS are on,
+// and the backfill has not finished. Add runs before the manager starts, which is when indexes must be registered.
 func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	_ *config.ConfigurationInfo, _ volumes.Manager) error {
 	ctx, log := logger.GetNewContextWithLogger()
@@ -48,8 +56,7 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		log.Debug("Not registering the attach-state backfill indexes as this is a non-WCP CSI deployment")
 		return nil
 	}
-	capabilityOn := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-		common.SupportsAttachedDiskSnapshotProtection)
+	capabilityOn := isFeatureOn(ctx)
 
 	// The reader is only needed when the capability is on, so the client is not built otherwise.
 	var done doneChecker
@@ -85,8 +92,8 @@ func shouldRegisterIndexes(ctx context.Context, clusterFlavor cnstypes.CnsCluste
 		return false
 	}
 	if !capabilityOn {
-		log.Infof("Not registering the attach-state backfill indexes: capability %s is off",
-			common.SupportsAttachedDiskSnapshotProtection)
+		log.Infof("Not registering the attach-state backfill indexes: capability %s or %s is off",
+			common.SupportsAttachedDiskSnapshotProtection, common.SharedDiskFss)
 		return false
 	}
 	if done != nil && done.IsDone(ctx) {
