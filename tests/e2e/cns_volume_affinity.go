@@ -68,16 +68,19 @@ var _ = ginkgo.Describe("[csi-supervisor] CNS volume affinity", func() {
 			ginkgo.Skip("CNS volume affinity is sent only on a Supervisor cluster")
 		}
 		client = f.ClientSet
-		bootstrap()
-		namespace = getNamespaceToRunTests(f)
 
-		storagePolicyName = GetAndExpectStringEnvVar(envZonalStoragePolicyName)
+		// Check the prerequisites before bootstrap, which asserts on its own environment, so
+		// that a testbed without them skips these tests instead of failing them.
+		storagePolicyName = GetStringEnvVarOrDefault(envZonalStoragePolicyName, "")
 		if storagePolicyName == "" {
 			ginkgo.Skip(envZonalStoragePolicyName + " is not set; a zonal storage policy is needed")
 		}
 		if !isSupervisorCapabilityActivated(ctx, cnsVolumeAffinityCapability) {
 			ginkgo.Skip(fmt.Sprintf("Supervisor capability %s is not activated", cnsVolumeAffinityCapability))
 		}
+
+		bootstrap()
+		namespace = getNamespaceToRunTests(f)
 	})
 
 	ginkgo.AfterEach(func() {
