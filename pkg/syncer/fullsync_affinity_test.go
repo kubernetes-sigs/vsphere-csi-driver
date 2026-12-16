@@ -31,6 +31,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
@@ -53,8 +54,13 @@ func zonalBackfillPV(volumeID string, zones ...string) *v1.PersistentVolume {
 	}
 	pv := affinityPV(terms...)
 	pv.Name = "pv-" + volumeID
+	pv.UID = backfillPVUID(volumeID)
 	pv.Spec.CSI.VolumeHandle = volumeID
 	return pv
+}
+
+func backfillPVUID(volumeID string) k8stypes.UID {
+	return k8stypes.UID("uid-" + volumeID)
 }
 
 func cnsBackfillVolume(volumeID string, zones ...string) cnstypes.CnsVolume {
@@ -78,6 +84,7 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		spec := specs[0]
 		assert.Equal(t, "vol-1", spec.VolumeId.Id)
 		assert.Equal(t, "pv-vol-1", spec.pvName)
+		assert.Equal(t, backfillPVUID("vol-1"), spec.pvUID)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a", "zone-b"}}, spec.Metadata.Affinity)
 		assert.Equal(t, cluster, spec.Metadata.ContainerCluster)
 		assert.Equal(t, []cnstypes.CnsContainerCluster{cluster}, spec.Metadata.ContainerClusterArray)
@@ -149,6 +156,17 @@ func TestGetAffinityBackfillSpecs(t *testing.T) {
 		assert.Empty(t, specs)
 	})
 
+	t.Run("matches an imported PV whose volume handle is not in lower case", func(t *testing.T) {
+		withCnsVolumeAffinity(t, true)
+		imported := zonalBackfillPV("VOL-Mixed-1", "zone-a")
+		specs := getAffinityBackfillSpecs(
+			[]cnstypes.CnsVolume{cnsBackfillVolume("vol-mixed-1")},
+			[]*v1.PersistentVolume{imported}, cluster, nil)
+		require.Len(t, specs, 1)
+		assert.Equal(t, "vol-mixed-1", specs[0].VolumeId.Id, "the spec carries the ID CNS returns")
+		assert.Equal(t, imported.Name, specs[0].pvName)
+	})
+
 	t.Run("skips FVS-backed PVs", func(t *testing.T) {
 		withCnsVolumeAffinity(t, true)
 		withFVSEnabled(t, true)
@@ -191,6 +209,7 @@ func backfillSpecs(ids ...string) []affinityBackfillSpec {
 		specs = append(specs, affinityBackfillSpec{
 			CnsVolumeMetadataUpdateSpec: cnstypes.CnsVolumeMetadataUpdateSpec{VolumeId: cnstypes.CnsVolumeId{Id: id}},
 			pvName:                      "pv-" + id,
+			pvUID:                       backfillPVUID(id),
 		})
 	}
 	return specs
@@ -302,6 +321,31 @@ func TestFullSyncApplyAffinity(t *testing.T) {
 			assert.Empty(t, r.mgr.calls)
 			assert.Equal(t, 3, r.skipped)
 		})
+
+	t.Run("a PV recreated under the same name since the snapshot is skipped", func(t *testing.T) {
+		// pv-a was deleted and recreated with the same volume handle: its UID changed, and
+		// its affinity may differ from the one in the spec.
+		recreated := zonalBackfillPV("a", "zone-b")
+		recreated.UID = "uid-a-recreated"
+		live := livePVs("b")
+		r := applyWith(t, ok, func(name string) (*v1.PersistentVolume, error) {
+			if name == "pv-a" {
+				return recreated, nil
+			}
+			return live(name)
+		}, "a", "b")
+		assert.Equal(t, []string{"b"}, r.mgr.calls)
+		assert.Equal(t, 1, r.updated)
+		assert.Equal(t, 1, r.skipped)
+	})
+
+	t.Run("a PV whose volume handle differs from the CNS ID only in case is updated", func(t *testing.T) {
+		mixedCase := zonalBackfillPV("a", "zone-a")
+		mixedCase.Spec.CSI.VolumeHandle = "A"
+		r := applyWith(t, ok, func(name string) (*v1.PersistentVolume, error) { return mixedCase, nil }, "a")
+		assert.Equal(t, []string{"a"}, r.mgr.calls)
+		assert.Equal(t, 1, r.updated)
+	})
 
 	t.Run("a PV that cannot be read is skipped and the pass goes on", func(t *testing.T) {
 		live := livePVs("b")

@@ -23,19 +23,24 @@ import (
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
 // affinityBackfillSpec is a metadata update that sends a volume its affinity, with the
-// name of the PV it was built from so the PV can be checked again right before the call.
+// name and UID of the PV it was built from so the PV can be checked again right before the
+// call. The UID tells apart a PV deleted and recreated under the same name, whose affinity
+// may differ from the one in the spec.
 type affinityBackfillSpec struct {
 	cnstypes.CnsVolumeMetadataUpdateSpec
 	pvName string
+	pvUID  types.UID
 }
 
 // cnsAffinityHasZones reports whether CNS already returns zones for the volume.
@@ -53,7 +58,7 @@ func cnsAffinityHasHost(vol cnstypes.CnsVolume) bool {
 // left alone: its volume is about to go away, as pvUpdated also assumes.
 func isAffinityBackfillPV(pv *v1.PersistentVolume, volumeID string) bool {
 	return pv != nil && pv.DeletionTimestamp == nil && pv.Spec.CSI != nil &&
-		pv.Spec.CSI.VolumeHandle != "" && pv.Spec.CSI.VolumeHandle == volumeID &&
+		pv.Spec.CSI.VolumeHandle != "" && common.SameVolumeID(pv.Spec.CSI.VolumeHandle, volumeID) &&
 		(pv.Status.Phase != v1.VolumeReleased ||
 			pv.Spec.PersistentVolumeReclaimPolicy != v1.PersistentVolumeReclaimDelete)
 }
@@ -79,7 +84,10 @@ func getAffinityBackfillSpecs(cnsVolumeList []cnstypes.CnsVolume, k8sPVs []*v1.P
 	type wantedAffinity struct {
 		affinity *cnstypes.CnsVolumeAffinity
 		pvName   string
+		pvUID    types.UID
 	}
+	// Keyed by canonical volume ID: CNS returns IDs in lower case, while the handle of an
+	// imported PV may be in any case.
 	wanted := make(map[string]wantedAffinity, len(k8sPVs))
 	for _, pv := range k8sPVs {
 		if pv.Spec.CSI == nil || !isAffinityBackfillPV(pv, pv.Spec.CSI.VolumeHandle) ||
@@ -87,7 +95,9 @@ func getAffinityBackfillSpecs(cnsVolumeList []cnstypes.CnsVolume, k8sPVs []*v1.P
 			continue
 		}
 		if affinity := getCnsVolumeAffinity(pv, flavor, hostMoIDs); affinity != nil {
-			wanted[pv.Spec.CSI.VolumeHandle] = wantedAffinity{affinity: affinity, pvName: pv.Name}
+			wanted[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = wantedAffinity{
+				affinity: affinity, pvName: pv.Name, pvUID: pv.UID,
+			}
 		}
 	}
 	if len(wanted) == 0 {
@@ -96,7 +106,7 @@ func getAffinityBackfillSpecs(cnsVolumeList []cnstypes.CnsVolume, k8sPVs []*v1.P
 
 	var specs []affinityBackfillSpec
 	for _, vol := range cnsVolumeList {
-		want, ok := wanted[vol.VolumeId.Id]
+		want, ok := wanted[common.CanonicalVolumeID(vol.VolumeId.Id)]
 		if !ok {
 			continue
 		}
@@ -120,6 +130,7 @@ func getAffinityBackfillSpecs(cnsVolumeList []cnstypes.CnsVolume, k8sPVs []*v1.P
 				},
 			},
 			pvName: want.pvName,
+			pvUID:  want.pvUID,
 		})
 	}
 	return specs
@@ -167,8 +178,10 @@ func fullSyncApplyAffinity(ctx context.Context, specs []affinityBackfillSpec, vo
 }
 
 // applyAffinityBackfillSpec sends one affinity update under volOpsLock if the volume's PV
-// still allows it. sent is false when the update was not sent; err is then set only when
-// the PV could not be read.
+// still allows it and is still the PV the spec was built from. A PV recreated under the
+// same name has a new UID and may name a different affinity, so it is left for the next
+// cycle to build a spec from. sent is false when the update was not sent; err is then set
+// only when the PV could not be read.
 func applyAffinityBackfillSpec(ctx context.Context, spec *affinityBackfillSpec, volManager volumes.Manager,
 	volOpsLock *sync.Mutex, getPV func(name string) (*v1.PersistentVolume, error)) (sent bool, err error) {
 	volOpsLock.Lock()
@@ -180,7 +193,7 @@ func applyAffinityBackfillSpec(ctx context.Context, spec *affinityBackfillSpec, 
 	if err != nil {
 		return false, err
 	}
-	if !isAffinityBackfillPV(pv, spec.VolumeId.Id) {
+	if pv == nil || pv.UID != spec.pvUID || !isAffinityBackfillPV(pv, spec.VolumeId.Id) {
 		return false, nil
 	}
 	return true, volManager.UpdateVolumeMetadata(ctx, &spec.CnsVolumeMetadataUpdateSpec)
