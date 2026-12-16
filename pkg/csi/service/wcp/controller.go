@@ -568,6 +568,8 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 	defer runtimeconfig.LockReload()()
 	ctx, log := logger.GetNewContextWithLogger()
 	log.Info("Reloading Configuration")
+	// retire, set on a reconnect, drops the previous vCenter instance once everything has switched to the new one.
+	var retire func(context.Context)
 	cfg, err := cnsconfig.GetConfig(ctx)
 	if err != nil {
 		log.Errorf("failed to read config. Error: %+v", err)
@@ -589,22 +591,33 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 		reconnectToVC := c.manager.VcenterConfig.Host != newVCConfig.Host ||
 			c.manager.VcenterConfig.Username != newVCConfig.Username ||
 			c.manager.VcenterConfig.Password != newVCConfig.Password || reconnectToVCFromNewConfig
+		var vcenter *cnsvsphere.VirtualCenter
 		if reconnectToVC {
-			// Verify if new configuration has valid credentials by connecting to
-			// vCenter. Proceed only if the connection succeeds, else return error.
-			newVC := &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
-			if err = newVC.Connect(ctx); err != nil {
+			// Connect with the new configuration, which also checks its credentials, and keep this connection:
+			// it becomes the instance the controller uses. The current instance stays registered and connected
+			// until everything has switched over to the new one (ReplaceVirtualCenterInstance below), so an error
+			// on the way leaves the controller as it was.
+			vcenter = &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
+			if err = vcenter.Connect(ctx); err != nil {
 				return logger.LogNewErrorf(log, "failed to connect to VirtualCenter host: %q, Err: %+v",
 					newVCConfig.Host, err)
 			}
+		} else {
+			// Same host and credentials: the cached instance is reused and only its Config field is updated.
+			log.Info("Obtaining vCenterInstance")
+			vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, false)
+			if err != nil {
+				return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+			}
 		}
-
-		// If it's a VC host or VC credentials update, a new vCenter instance is created using the new config.
-		// Otherwise the cached instance is reused and only its Config field is updated.
-		log.Info("Obtaining vCenterInstance")
-		vcenter, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, reconnectToVC)
-		if err != nil {
-			return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+		// abandon logs out the new connection when the reload fails before anything uses it, so that a failed
+		// reload leaves no session open.
+		abandon := func() {
+			if reconnectToVC {
+				if err := vcenter.Disconnect(ctx); err != nil {
+					log.Warnf("failed to log out of the new vCenter connection: %v", err)
+				}
+			}
 		}
 		vcenter.Config = newVCConfig
 		idempotencyHandlingEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
@@ -620,15 +633,22 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 				}, isPodVMOnStretchSupervisorFSSEnabled,
 				isCSITransactionSupportEnabled)
 			if err != nil {
+				abandon()
 				log.Errorf("failed to initialize VolumeOperationRequestInterface with error: %v", err)
 				return err
 			}
 		}
 		err = c.manager.VolumeManager.ResetManager(ctx, vcenter)
 		if err != nil {
+			abandon()
 			return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
 		}
-		oldHost := c.manager.VcenterConfig.Host
+		if reconnectToVC {
+			// Register the new instance before VcenterConfig names its host, so that lookups by that host
+			// (common.GetVCenter, for example) find it. The previous instance and host stay registered and
+			// connected until retire runs below.
+			retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, c.manager.VcenterConfig.Host)
+		}
 		c.manager.VcenterConfig = newVCConfig
 
 		volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
@@ -642,17 +662,15 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 			c.authMgr.ResetvCenterInstance(ctx, vcenter)
 			log.Debugf("Updated vCenter in auth manager")
 		}
-		if oldHost != newVCConfig.Host {
-			// The vCenter host changed and everything is switched over to the new host, unregister the
-			// previous host so that it does not stay registered.
-			if err = cnsvsphere.UnregisterVirtualCenterForHost(ctx, oldHost); err != nil {
-				log.Warnf("failed to unregister previous vCenter %q. err=%v", oldHost, err)
-			}
-		}
 	}
 	if cfg != nil {
 		c.manager.CnsConfig = cfg
 		log.Debugf("Updated manager.CnsConfig")
+	}
+	if retire != nil {
+		// Everything, including the published configuration, now uses the new instance. Drop the previous
+		// host's entry if the host changed, and log the previous instance out.
+		retire(ctx)
 	}
 	log.Info("Successfully reloaded configuration")
 	return nil
