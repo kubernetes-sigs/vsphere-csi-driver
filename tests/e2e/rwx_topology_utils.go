@@ -47,6 +47,7 @@ import (
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
 	"k8s.io/pod-security-admission/api"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 /*
@@ -977,7 +978,7 @@ func updateVsphereConfSecretForFileVolumes(client clientset.Interface, ctx conte
 
 	result += fmt.Sprintf("[Labels]\ntopology-categories = \"%s\"\n", cfg.Labels.TopologyCategories)
 
-	framework.Logf("%q", result)
+	framework.Logf("%q", logsafe.Cmd(result))
 
 	// update config secret with newly updated vshere conf file
 	framework.Logf("Updating the secret to reflect new conf credentials")

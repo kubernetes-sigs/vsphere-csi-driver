@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/clients/cns"
 	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/constants"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // E2eTestConfig contains all test related data to be provided by user
@@ -235,6 +236,7 @@ func readConfig(config io.Reader) (TestInputData, error) {
 		return TestInputData{}, err
 	}
 	var cfg TestInputData
-	err := gcfg.ReadInto(&cfg, config)
+	// gcfg quotes a value it cannot parse, and this file holds the vCenter password.
+	err := logsafe.ParseError(gcfg.ReadInto(&cfg, config))
 	return cfg, err
 }

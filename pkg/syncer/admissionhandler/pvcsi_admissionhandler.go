@@ -128,8 +128,13 @@ func (h *CSIGuestWebhook) Handle(ctx context.Context, req admission.Request) (re
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {
+		// Reserve the Supervisor's recorded fallback outcome for CSI.
+		resp = validatePVCAnnotationForLinkedCloneFallback(ctx, req)
+		if !resp.Allowed {
+			return
+		}
 		if featureGateBlockVolumeSnapshotEnabled || featureIsVACPolicyMutabilityEnabled {
-			admissionResp := validatePVC(ctx, &req.AdmissionRequest)
+			admissionResp := validatePVCForCluster(ctx, &req.AdmissionRequest, true)
 			resp.AdmissionResponse = *admissionResp.DeepCopy()
 		}
 		// Do additional checks only if the previous checks were successful

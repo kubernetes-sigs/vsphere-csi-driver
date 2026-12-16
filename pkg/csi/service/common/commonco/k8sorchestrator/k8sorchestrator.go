@@ -138,14 +138,14 @@ type pvcToVolumeIDMap struct {
 func (m *volumeIDToPvcMap) add(volumeHandle, pvcName string) {
 	m.Lock()
 	defer m.Unlock()
-	m.items[volumeHandle] = pvcName
+	m.items[common.CanonicalVolumeID(volumeHandle)] = pvcName
 }
 
 // Removes a volume handle from volumeIDToPvcMap in a thread safe manner.
 func (m *volumeIDToPvcMap) remove(volumeHandle string) {
 	m.Lock()
 	defer m.Unlock()
-	delete(m.items, volumeHandle)
+	delete(m.items, common.CanonicalVolumeID(volumeHandle))
 }
 
 // Returns the namespaced pvc name corresponding to volumeHandle.
@@ -156,7 +156,7 @@ func (m *volumeIDToPvcMap) get(volumeHandle string) (string, bool) {
 	}
 	m.RLock()
 	defer m.RUnlock()
-	pvcname, found := m.items[volumeHandle]
+	pvcname, found := m.items[common.CanonicalVolumeID(volumeHandle)]
 	return pvcname, found
 }
 
@@ -178,11 +178,18 @@ func (m *pvcToVolumeIDMap) add(pvcName, volumeHandle string) {
 	m.items[pvcName] = volumeHandle
 }
 
-// Removes a pvcName from pvcToVolumeIDMap in a thread safe manner.
-func (m *pvcToVolumeIDMap) remove(pvcName string) {
+// removeIfMatches removes pvcName from pvcToVolumeIDMap only if it still maps
+// to volumeHandle. A PVC name can be reused by a new PVC bound to a different
+// volume; deleting the old PV must not erase the new PVC's mapping.
+// Returns true if the entry was removed.
+func (m *pvcToVolumeIDMap) removeIfMatches(pvcName, volumeHandle string) bool {
 	m.Lock()
 	defer m.Unlock()
-	delete(m.items, pvcName)
+	if current, ok := m.items[pvcName]; ok && current == volumeHandle {
+		delete(m.items, pvcName)
+		return true
+	}
+	return false
 }
 
 // Returns the volumeID corresponding to the pvc name.
@@ -273,11 +280,30 @@ type volumeIDToNameMap struct {
 	items map[string]string
 }
 
-// Adds an entry to volumeNameToIDMap in a thread safe manner.
+// The keys of volumeIDToNameMap are CSI volume handles in canonical form (see
+// common.CanonicalVolumeID) and, for migrated in-tree volumes, the VCP volume path as
+// written. A datastore path is not a CNS volume ID, so it is not lowercased.
+
+// Adds an entry to volumeNameToIDMap in a thread safe manner. The caller passes the key in
+// the form described above.
 func (m *volumeIDToNameMap) add(volumeID, volumeName string) {
 	m.Lock()
 	defer m.Unlock()
 	m.items[volumeID] = volumeName
+}
+
+// addCSIVolume adds the PV name of a CSI volume handle. Several PVs can have the same volume
+// (e.g. a Released PV with reclaim policy Retain and a new static PV of the same disk, possibly
+// with the handle spelled in another case). A PV that is not Bound does not replace the entry of
+// another PV, so that the Bound PV keeps the entry.
+func (m *volumeIDToNameMap) addCSIVolume(volumeHandle, pvName string, bound bool) {
+	key := common.CanonicalVolumeID(volumeHandle)
+	m.Lock()
+	defer m.Unlock()
+	if existing, ok := m.items[key]; ok && existing != pvName && !bound {
+		return
+	}
+	m.items[key] = pvName
 }
 
 // Removes a volume ID from volumeNameToIDMap in a thread safe manner.
@@ -287,11 +313,29 @@ func (m *volumeIDToNameMap) remove(volumeID string) {
 	delete(m.items, volumeID)
 }
 
-// Returns the volume ID corresponding to volumeName.
+// removeCSIVolume removes the entry of a CSI volume handle, but only if it belongs to PV pvName
+// (or there is none). It returns false if the entry belongs to another PV of the same volume, which
+// must keep it.
+func (m *volumeIDToNameMap) removeCSIVolume(volumeHandle, pvName string) bool {
+	key := common.CanonicalVolumeID(volumeHandle)
+	m.Lock()
+	defer m.Unlock()
+	if existing, ok := m.items[key]; ok && existing != pvName {
+		return false
+	}
+	delete(m.items, key)
+	return true
+}
+
+// Returns the volume name corresponding to volumeID. A VCP volume path is found as written, a
+// CSI volume handle in any spelling.
 func (m *volumeIDToNameMap) get(volumeID string) (string, bool) {
 	m.RLock()
 	defer m.RUnlock()
-	volumeName, found := m.items[volumeID]
+	if volumeName, found := m.items[volumeID]; found {
+		return volumeName, true
+	}
+	volumeName, found := m.items[common.CanonicalVolumeID(volumeID)]
 	return volumeName, found
 }
 
@@ -483,6 +527,15 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 		}
 	}
 
+	if controllerClusterFlavor == cnstypes.CnsClusterFlavorVanilla && serviceMode != "node" &&
+		operationMode != operationModeWebHookServer {
+		k8sOrchestratorInstance.informerManager.InitVolumeAttachmentInformer()
+		if err := k8sOrchestratorInstance.informerManager.GetVolumeAttachmentInformer().AddIndexers(
+			cache.Indexers{attachmentNodeIndex: attachmentNodeIndexFunc}); err != nil {
+			log.Errorw("Failed to index volume attachments", "error", err)
+			return nil, errors.Join(errors.New("failed to index volume attachments"), err)
+		}
+	}
 	k8sOrchestratorInstance.informerManager.Listen()
 	atomic.StoreUint32(&k8sOrchestratorInstanceInitialized, 1)
 	log.Info("k8sOrchestratorInstance initialized")
@@ -1140,7 +1193,8 @@ func pvAdded(obj interface{}) {
 			k8sOrchestratorInstance.pvcToVolumeIDMap.add(objVal, objKey)
 			log.Debugf("pvAdded: Added '%s and %s' mapping to volumeIDToPvcMap and pvcToVolumeIDMap", objKey, objVal)
 		}
-		k8sOrchestratorInstance.volumeIDToNameMap.add(pv.Spec.CSI.VolumeHandle, pv.Name)
+		k8sOrchestratorInstance.volumeIDToNameMap.addCSIVolume(pv.Spec.CSI.VolumeHandle, pv.Name,
+			pv.Status.Phase == v1.VolumeBound)
 		log.Debugf("pvAdded: Added '%s -> %s' pair to volumeIDToNameMap", pv.Spec.CSI.VolumeHandle, pv.Name)
 	}
 	// Add VCP-CSI migrated volumes to the volumeIDToNameMap map.
@@ -1186,7 +1240,7 @@ func pvUpdated(oldObj, newObj interface{}) {
 				log.Debugf("pvUpdated: Added '%s and %s' mapping to pvcToVolumeIDMap and pvcToVolumeID",
 					objKey, objVal)
 			}
-			k8sOrchestratorInstance.volumeIDToNameMap.add(newPv.Spec.CSI.VolumeHandle, newPv.Name)
+			k8sOrchestratorInstance.volumeIDToNameMap.addCSIVolume(newPv.Spec.CSI.VolumeHandle, newPv.Name, true)
 			log.Debugf("pvUpdated: Added '%s -> %s' pair to volumeIDToNameMap", newPv.Spec.CSI.VolumeHandle, newPv.Name)
 		}
 	}
@@ -1214,13 +1268,25 @@ func pvDeleted(obj interface{}) {
 	log.Debugf("PV: %s deleted. Removing entry from volumeIDToPvcMap and pvcToVolumeIDMap", pv.Name)
 
 	if pv.Spec.CSI != nil && pv.Spec.CSI.Driver == csitypes.Name {
-		k8sOrchestratorInstance.volumeIDToPvcMap.remove(pv.Spec.CSI.VolumeHandle)
-		log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToPvcMap", pv.Spec.CSI.VolumeHandle)
-		k8sOrchestratorInstance.volumeIDToNameMap.remove(pv.Spec.CSI.VolumeHandle)
-		log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToNameMap", pv.Spec.CSI.VolumeHandle)
-		k8sOrchestratorInstance.pvcToVolumeIDMap.remove(pv.Spec.ClaimRef.Namespace + "/" + pv.Spec.ClaimRef.Name)
-		log.Debugf("k8sorchestrator: Deleted key %s from pvcToVolumeID",
-			pv.Spec.ClaimRef.Namespace+"/"+pv.Spec.ClaimRef.Name)
+		// The volume ID maps are keyed by the canonical volume ID, which another PV of the same volume
+		// may share (see addCSIVolume). Remove their entries only if they belong to this PV.
+		if k8sOrchestratorInstance.volumeIDToNameMap.removeCSIVolume(pv.Spec.CSI.VolumeHandle, pv.Name) {
+			log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToNameMap", pv.Spec.CSI.VolumeHandle)
+			k8sOrchestratorInstance.volumeIDToPvcMap.remove(pv.Spec.CSI.VolumeHandle)
+			log.Debugf("k8sorchestrator: Deleted key %s from volumeIDToPvcMap", pv.Spec.CSI.VolumeHandle)
+		} else {
+			log.Debugf("k8sorchestrator: Not removing volume %s of PV %s from the volume maps, as they "+
+				"belong to another PV of the same volume", pv.Spec.CSI.VolumeHandle, pv.Name)
+		}
+		if pv.Spec.ClaimRef != nil {
+			pvcKey := pv.Spec.ClaimRef.Namespace + "/" + pv.Spec.ClaimRef.Name
+			if k8sOrchestratorInstance.pvcToVolumeIDMap.removeIfMatches(pvcKey, pv.Spec.CSI.VolumeHandle) {
+				log.Debugf("k8sorchestrator: Deleted key %s from pvcToVolumeID", pvcKey)
+			} else {
+				log.Debugf("k8sorchestrator: Skipped deleting key %s from pvcToVolumeID; "+
+					"it no longer maps to volume %s", pvcKey, pv.Spec.CSI.VolumeHandle)
+			}
+		}
 	}
 	if pv.Spec.VsphereVolume != nil {
 		k8sOrchestratorInstance.volumeIDToNameMap.remove(pv.Spec.VsphereVolume.VolumePath)
@@ -2241,6 +2307,9 @@ func (c *K8sOrchestrator) GetFakeAttachedVolumes(ctx context.Context, volumeIDs 
 // GetVolumeAttachment returns the VA object by using the given volumeId & nodeName
 func (c *K8sOrchestrator) GetVolumeAttachment(ctx context.Context, volumeId string, nodeName string) (
 	*storagev1.VolumeAttachment, error) {
+	if c.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
+		return c.getVolumeAttachmentByNodeID(ctx, volumeId, nodeName)
+	}
 	log := logger.GetLogger(ctx)
 	sha256Res := sha256.Sum256([]byte(fmt.Sprintf("%s%s%s", volumeId, common.VSphereCSIDriverName, nodeName)))
 	sha256VaName := fmt.Sprintf("csi-%x", sha256Res)

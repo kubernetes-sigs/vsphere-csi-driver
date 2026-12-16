@@ -271,10 +271,17 @@ spec:
             - name: X_CSI_SERIAL_VOL_ACCESS_TIMEOUT
               value: 3m
           # Guest NFS volumes (guest-nfs-volume feature state): CreateVolume and DeleteVolume mount the NFS
-          # export inside this container to create or remove a volume's directory. mount(2) needs
-          # CAP_SYS_ADMIN, and a capability only takes effect for a process running as root, so all three
-          # settings below are required together. Nothing else in this container needs them.
+          # export inside this container to create or remove a volume's directory. That needs root, CAP_SYS_ADMIN
+          # and an unconfined AppArmor profile. Root with SYS_ADMIN under the runtime's default AppArmor profile
+          # fails every mount with "mount.nfs: access denied by server", although the export allows the client
+          # (observed on a guest cluster: with the default profile the mount failed, with Unconfined and
+          # privileged false it succeeded). The container is not privileged. A Deployment's securityContext is
+          # fixed when it is applied, so it cannot follow the feature state: every guest controller gets this,
+          # NFS user or not, and AppArmor is off for the whole container, including its supervisor credentials.
+          # Nothing else in this container needs it, and no other container in this Deployment may get it.
           securityContext:
+            appArmorProfile:
+              type: Unconfined
             runAsNonRoot: false
             runAsUser: 0
             runAsGroup: 0

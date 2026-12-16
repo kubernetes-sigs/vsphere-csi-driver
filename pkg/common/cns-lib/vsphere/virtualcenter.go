@@ -27,6 +27,7 @@ import (
 	neturl "net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1175,6 +1176,32 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	return nil
 }
 
+// ClientVersion returns the vCenter API version reported by the current client. ok is false while
+// there is no client: before the first Connect, or after Disconnect. The version of a connected
+// client can itself be empty, so callers must test ok, not the string, to tell "unknown" from "empty".
+//
+// Callers must use this instead of reading vc.Client.Version. Disconnect sets vc.Client to nil,
+// and a request that finished its vCenter call after that (for example a ListVolumes whose
+// QueryAllVolume spanned a SIGTERM or a configuration reload) would dereference nil and take the
+// whole process down. See UBMCNS-2877.
+//
+// When ok is false the version is unknown. Do not treat that as a modern vCenter: return an
+// error, or skip the work, so that nothing acts on a guess.
+//
+// It takes ClientMutex, as Connect and Disconnect do, so it never observes vc.Client half-updated.
+// Do not call it with ClientMutex already held.
+func (vc *VirtualCenter) ClientVersion() (version string, ok bool) {
+	if vc.ClientMutex != nil {
+		vc.ClientMutex.Lock()
+		defer vc.ClientMutex.Unlock()
+	}
+	// Version is promoted from the soap client embedded two levels down, so each level can be nil.
+	if vc.Client == nil || vc.Client.Client == nil || vc.Client.Client.Client == nil {
+		return "", false
+	}
+	return vc.Client.Version, true
+}
+
 // GetHostsByCluster return hosts inside the cluster using cluster moref.
 func (vc *VirtualCenter) GetHostsByCluster(ctx context.Context,
 	clusterMorefValue string) ([]*HostSystem, error) {
@@ -1371,6 +1398,58 @@ func UnregisterVirtualCenterForHost(ctx context.Context, host commontypes.FQDN) 
 	}
 	delete(vCenterInstances, host)
 	return nil
+}
+
+// ReplaceVirtualCenterInstance registers vc, which the caller has already connected, as the instance for
+// vc.Config.Host in both the virtual center manager and the instance cache. It is used on config reload, before
+// the caller publishes the new configuration, so that whatever looks the vCenter up by the new host finds it.
+// Entries for other hosts are left alone, and the instance vc replaces stays connected.
+//
+// It returns retire, which the caller must call once everything that uses the vCenter (volume manager, auth
+// manager, the published configuration) has switched to vc. retire removes previousHost's entry if previousHost
+// names a different host, then logs out the instances vc replaced, outside vCenterInstancesLock. Logging them out
+// only then means nothing that still reads the previous instance or host during the switch finds it logged out
+// or missing, and reusing the caller's connected vc means the reload opens no session it does not keep.
+func ReplaceVirtualCenterInstance(ctx context.Context, vc *VirtualCenter,
+	previousHost commontypes.FQDN) (retire func(context.Context)) {
+	log := logger.GetLogger(ctx)
+	host := vc.Config.Host
+	GetVirtualCenterManager(ctx) // initializes vcManagerInst, the registry written below
+	mgr := vcManagerInst
+
+	var replaced []*VirtualCenter
+	keep := func(old *VirtualCenter) {
+		if old != nil && old != vc && !slices.Contains(replaced, old) {
+			replaced = append(replaced, old)
+		}
+	}
+	vCenterInstancesLock.Lock()
+	keep(vCenterInstances[host])
+	if old, loaded := mgr.virtualCenters.Swap(host, vc); loaded {
+		keep(old.(*VirtualCenter))
+	}
+	vCenterInstances[host] = vc
+	vCenterInstancesLock.Unlock()
+	log.Infof("vCenterInstance for vCenter %q replaced", host)
+
+	return func(ctx context.Context) {
+		log := logger.GetLogger(ctx)
+		if !previousHost.IsEmpty() && previousHost != host {
+			vCenterInstancesLock.Lock()
+			keep(vCenterInstances[previousHost])
+			delete(vCenterInstances, previousHost)
+			if old, loaded := mgr.virtualCenters.LoadAndDelete(previousHost); loaded {
+				keep(old.(*VirtualCenter))
+			}
+			vCenterInstancesLock.Unlock()
+		}
+		log.Infof("Logging out %d vCenter instance(s) replaced by the instance for %q", len(replaced), host)
+		for _, old := range replaced {
+			if err := old.Disconnect(ctx); err != nil {
+				log.Warnf("failed to log out of a replaced vCenter instance: %v", err)
+			}
+		}
+	}
 }
 
 // UnregisterAllVirtualCenters helps unregister and logout all registered vCenter instances

@@ -27,6 +27,9 @@ const (
 	VirtualNodeProviderLabel = "virtual-kubelet.io/provider"
 	// VirtualNodeProviderValue is the VirtualNodeProviderLabel value of a VirtualNode.
 	VirtualNodeProviderValue = "wcp-virtual-node"
+	// VirtualNodeClusterMoIDLabel is the Node label the virtual node controller sets on every
+	// VirtualNode to the MoID of the vCenter cluster it fronts.
+	VirtualNodeClusterMoIDLabel = "virtualnode.vmware.com/cluster-moid"
 )
 
 // IsVirtualNode uses explicit identity, never a Node name or masqueraded host ID.

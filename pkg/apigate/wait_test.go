@@ -280,6 +280,42 @@ func TestDiscoveryFailsWhenTheVersionIsServedWithoutTheResource(t *testing.T) {
 	}
 }
 
+func TestServed(t *testing.T) {
+	gv := discGVR.GroupVersion().String()
+	tests := []struct {
+		name      string
+		resources []*metav1.APIResourceList
+		discErr   error
+		want      bool
+		wantErr   bool
+	}{
+		{name: "group version not served", want: false},
+		{name: "served without the resource", want: false, resources: []*metav1.APIResourceList{{
+			GroupVersion: gv, APIResources: []metav1.APIResource{{Name: "somethingelse"}}}}},
+		{name: "resource served", want: true, resources: []*metav1.APIResourceList{{
+			GroupVersion: gv, APIResources: []metav1.APIResource{{Name: discGVR.Resource}}}}},
+		{name: "discovery fails", discErr: errors.New("connection refused"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disc := &discoveryfake.FakeDiscovery{Fake: &clienttesting.Fake{}}
+			disc.Resources = tt.resources
+			if tt.discErr != nil {
+				disc.PrependReactor("*", "*", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.discErr
+				})
+			}
+			got, err := Served(context.Background(), disc, discGVR)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("Served = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // A discovery request must end when its context does, even if the API server never answers.
 func TestDiscoveryHonorsContextDeadline(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

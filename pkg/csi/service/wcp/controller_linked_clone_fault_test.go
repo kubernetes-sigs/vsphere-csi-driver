@@ -37,6 +37,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
+	wcpcapv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -208,7 +213,24 @@ func newLinkedCloneRequestBuilder(t *testing.T, ct *controllerTest,
 		IsMultipleClustersPerVsphereZoneFSSEnabled = originalMultiCluster
 	})
 	IsMultipleClustersPerVsphereZoneFSSEnabled = true
-	fss := map[string]bool{common.LinkedCloneSupport: true, common.LinkedCloneFullCloneFallback: true}
+	capabilityEnabled, overridden := fssOverrides[common.SupportsCnsLinkedCloneNotSupportedFault]
+	supervisorCapabilities := &wcpcapv1alpha1.Capabilities{
+		ObjectMeta: metav1.ObjectMeta{Name: common.WCPCapabilitiesCRName},
+		Status: wcpcapv1alpha1.CapabilitiesStatus{
+			Supervisor: map[wcpcapv1alpha1.CapabilityName]wcpcapv1alpha1.CapabilityStatus{
+				common.SupportsCnsLinkedCloneNotSupportedFault: {Activated: !overridden || capabilityEnabled},
+			},
+		},
+	}
+	scheme := runtime.NewScheme()
+	if err := wcpcapapis.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	originalCapabilitiesClient := ct.controller.capabilitiesClient
+	t.Cleanup(func() { ct.controller.capabilitiesClient = originalCapabilitiesClient })
+	ct.controller.capabilitiesClient = ctrlfake.NewClientBuilder().
+		WithScheme(scheme).WithObjects(supervisorCapabilities).Build()
+	fss := map[string]bool{common.LinkedCloneSupport: true}
 	for name, enabled := range fssOverrides {
 		fss[name] = enabled
 	}
@@ -515,8 +537,8 @@ func TestCreateBlockVolumeLinkedCloneFallbackRetry(t *testing.T) {
 func TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff(t *testing.T) {
 	ct := getControllerTest(t)
 	newRequest := newLinkedCloneRequestBuilder(t, ct, map[string]bool{
-		common.FCDTransactionSupport:        true,
-		common.LinkedCloneFullCloneFallback: false,
+		common.FCDTransactionSupport:                   true,
+		common.SupportsCnsLinkedCloneNotSupportedFault: false,
 	})
 	typedErr := errors.New("linked clone is not supported (" + csifault.VimFaultCnsLinkedCloneNotSupported + "): " +
 		lcCryptoReason)
@@ -553,6 +575,28 @@ func TestCreateBlockVolumeLinkedCloneFallbackSwitchedOff(t *testing.T) {
 		}
 		if len(infos.linkedClone) != 0 {
 			t.Errorf("no CnsVolumeInfo should be created, got %v", infos.linkedClone)
+		}
+	})
+
+	t.Run("capability read timeout returns Unavailable without recording a decision", func(t *testing.T) {
+		client := useLinkedClonePVC(t, ct, nil)
+		scripted, infos := scriptCreateVolume(t, ct, client, typed)
+		original := ct.controller.capabilitiesClient
+		t.Cleanup(func() { ct.controller.capabilitiesClient = original })
+		ct.controller.capabilitiesClient = ctrlfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, ctrlclient.WithWatch, ctrlclient.ObjectKey,
+				ctrlclient.Object, ...ctrlclient.GetOption) error {
+				return apierrors.NewTimeoutError("capability lookup", 0)
+			},
+		}).Build()
+		_, faultType, err := ct.controller.createBlockVolume(ctx, newRequest("pvc-"+uuid.New().String()), true,
+			clusterComputeResourceMoIds)
+		if status.Code(err) != codes.Unavailable || faultType != csifault.CSIInternalFault {
+			t.Fatalf("unexpected failure: %s, %v", faultType, err)
+		}
+		if len(scripted.calls) != 1 || !scripted.calls[0].linkedClone || fallbackRecordedOn(t, client) ||
+			len(infos.linkedClone) != 0 {
+			t.Fatalf("unexpected fallback on timeout: %+v", scripted.calls)
 		}
 	})
 
@@ -712,4 +756,52 @@ func TestFullCloneRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLinkedCloneFallbackCapabilityTransitions(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := wcpcapapis.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	var timeoutNextRead bool
+	client := ctrlfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&wcpcapv1alpha1.Capabilities{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, client ctrlclient.WithWatch, key ctrlclient.ObjectKey,
+				obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
+				if timeoutNextRead {
+					timeoutNextRead = false
+					return apierrors.NewTimeoutError("injected capabilities read timeout", 0)
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	c := &controller{capabilitiesClient: client}
+	checkCapability := func(want bool) {
+		t.Helper()
+		if got, err := c.supportsLinkedCloneFallback(ctx); err != nil || got != want {
+			t.Fatalf("fallback capability = %t, %v, want %t, nil", got, err, want)
+		}
+	}
+	checkCapability(false) // Missing Capabilities object.
+	capabilities := &wcpcapv1alpha1.Capabilities{
+		ObjectMeta: metav1.ObjectMeta{Name: common.WCPCapabilitiesCRName},
+	}
+	if err := client.Create(ctx, capabilities); err != nil {
+		t.Fatal(err)
+	}
+	checkCapability(false) // Missing capability key.
+	for _, enabled := range []bool{true, false, true} {
+		capabilities.Status.Supervisor = map[wcpcapv1alpha1.CapabilityName]wcpcapv1alpha1.CapabilityStatus{
+			common.SupportsCnsLinkedCloneNotSupportedFault: {Activated: enabled},
+		}
+		if err := client.Status().Update(ctx, capabilities); err != nil {
+			t.Fatal(err)
+		}
+		checkCapability(enabled)
+	}
+	timeoutNextRead = true
+	if enabled, err := c.supportsLinkedCloneFallback(ctx); enabled || !apierrors.IsTimeout(err) {
+		t.Fatalf("expected a disabled result with the read timeout, got %t, %v", enabled, err)
+	}
+	checkCapability(true)
 }

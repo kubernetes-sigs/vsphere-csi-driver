@@ -110,7 +110,10 @@ func newPlacementFixture(selectedNode string, virtual bool, host string) *placem
 	}
 	f.pvc.Spec.StorageClassName = &f.sc.Name
 	if virtual {
-		f.node.Labels = map[string]string{podvmv2.VirtualNodeProviderLabel: podvmv2.VirtualNodeProviderValue}
+		f.node.Labels = map[string]string{
+			podvmv2.VirtualNodeProviderLabel:    podvmv2.VirtualNodeProviderValue,
+			podvmv2.VirtualNodeClusterMoIDLabel: "domain-c8",
+		}
 	}
 	controller := true
 	f.placement = &podvmv2.PodVMPlacement{
@@ -252,9 +255,6 @@ func TestPodPlacementOnVirtualNode(t *testing.T) {
 		{name: "vCenter UUID compared case-insensitively", want: "host-14", mutate: func(f *placementFixture) {
 			f.placement.Spec.Target.VCenterInstanceUUID = "42305B1E-8F1A-4A3B-9C2D-1234567890AB"
 		}},
-		{name: "clusterMoID is not compared", want: "host-14", mutate: func(f *placementFixture) {
-			f.placement.Spec.Target.ClusterMoID = "domain-c99"
-		}},
 		{name: "feature for another consumer does not block CSI", want: "host-14", mutate: func(f *placementFixture) {
 			f.placement.Spec.RequiredFeatures = []podvmv2.PodVMPlacementFeature{
 				{Name: "MultipleNetworkInterfaces", Consumers: []string{"VirtualNode"}}}
@@ -343,6 +343,18 @@ func TestPodPlacementOnVirtualNode(t *testing.T) {
 			f.placement.Spec.Target.VCenterInstanceUUID = ""
 		}},
 		{name: "configured vCenter unknown", mutate: func(f *placementFixture) { f.vcUUID = "" }},
+		{name: "placement for another cluster", mutate: func(f *placementFixture) {
+			f.placement.Spec.Target.ClusterMoID = "domain-c9"
+		}},
+		{name: "placement without a cluster", mutate: func(f *placementFixture) {
+			f.placement.Spec.Target.ClusterMoID = ""
+		}},
+		{name: "cluster MoIDs are compared exactly", mutate: func(f *placementFixture) {
+			f.placement.Spec.Target.ClusterMoID = "DOMAIN-C8"
+		}},
+		{name: "VirtualNode without a cluster label", noRead: true, mutate: func(f *placementFixture) {
+			delete(f.node.Labels, podvmv2.VirtualNodeClusterMoIDLabel)
+		}},
 		{name: "placement without a host", mutate: func(f *placementFixture) { f.placement.Spec.Target.HostMoID = "" }},
 		{name: "host still held by a dedicated Node", mutate: func(f *placementFixture) {
 			f.placement.Spec.Target.HostMoID = "host-11"

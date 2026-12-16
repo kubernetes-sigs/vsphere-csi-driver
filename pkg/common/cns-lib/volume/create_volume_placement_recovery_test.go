@@ -83,7 +83,7 @@ func newLookupClient(transport *datastoreLookupTransport) *vim25.Client {
 func newPlacementTestManager(store *fakeOperationStore, listView ListViewIf,
 	client *vim25.Client) *defaultManager {
 	m := newDeleteVolumeTestManagerWithListView(store, listView)
-	m.virtualCenter = newTestVirtualCenter(client)
+	m.virtualCenter.Store(newTestVirtualCenter(client))
 	return m
 }
 
@@ -119,7 +119,7 @@ func runCreate(t *testing.T, ctx context.Context, m *defaultManager, view *taskU
 	t.Helper()
 	done := make(chan createOutcome, 1)
 	go func() {
-		info, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+		info, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc(), spec, nil)
 		done <- createOutcome{info, err}
 	}()
 	select {
@@ -304,10 +304,10 @@ func TestPendingTaskOnAnotherVCenterIsNotMonitored(t *testing.T) {
 
 	view := newTaskUpdateView()
 	m := newPlacementTestManager(store, view, newLookupClient(&datastoreLookupTransport{calls: make(chan struct{}, 1)}))
-	m.virtualCenter.Config.Host = commontypes.NewFQDN("vc-b.example.com")
+	m.vc().Config.Host = commontypes.NewFQDN("vc-b.example.com")
 	m.multivCenterTopologyDeployment = true
 
-	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, spec, nil)
+	_, _, err := m.createVolumeWithImprovedIdempotency(ctx, m.vc(), spec, nil)
 	require.ErrorIs(t, err, ErrTaskMonitoring)
 	require.Contains(t, err.Error(), "vc-a.example.com")
 	require.Empty(t, view.registered, "the task must not be registered against the wrong vCenter")
@@ -335,7 +335,7 @@ func TestPendingTaskOnSameVCenterIsMonitored(t *testing.T) {
 
 	view := newTaskUpdateView()
 	m := newPlacementTestManager(store, view, newLookupClient(&datastoreLookupTransport{calls: make(chan struct{}, 1)}))
-	m.virtualCenter.Config.Host = commontypes.NewFQDN("vc-a.example.com")
+	m.vc().Config.Host = commontypes.NewFQDN("vc-a.example.com")
 	m.multivCenterTopologyDeployment = true
 
 	done := runCreate(t, ctx, m, view, spec, ref)

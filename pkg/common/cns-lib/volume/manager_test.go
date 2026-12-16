@@ -734,14 +734,14 @@ func TestConnectVirtualCenter(t *testing.T) {
 	ctx := context.Background()
 	ctx = logger.NewContextWithLogger(ctx)
 
-	mNil := &defaultManager{virtualCenter: nil}
+	mNil := &defaultManager{}
 	_, err := mNil.connectVirtualCenter(ctx)
 	assert.Error(t, err)
 
-	mOK := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{}}
+	mOK := withVC(&defaultManager{}, &cnsvsphere.VirtualCenter{})
 	vc, err := mOK.connectVirtualCenter(ctx)
 	assert.NoError(t, err)
-	assert.Same(t, mOK.virtualCenter, vc)
+	assert.Same(t, mOK.vc(), vc)
 }
 
 func TestQueryFCDAllocatedBlocks(t *testing.T) {
@@ -751,7 +751,7 @@ func TestQueryFCDAllocatedBlocks(t *testing.T) {
 	orig := QueryChangedDiskAreasHook
 	defer func() { QueryChangedDiskAreasHook = orig }()
 
-	m := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{}}
+	m := withVC(&defaultManager{}, &cnsvsphere.VirtualCenter{})
 
 	QueryChangedDiskAreasHook = func(
 		ctx context.Context,
@@ -830,7 +830,7 @@ func TestQueryFCDAllocatedBlocks(t *testing.T) {
 	_, _, err = m.QueryFCDAllocatedBlocks(ctx, "v", "s", 0)
 	assert.Error(t, err)
 
-	mNil := &defaultManager{virtualCenter: nil}
+	mNil := &defaultManager{}
 	_, _, err = mNil.QueryFCDAllocatedBlocks(ctx, "v", "s", 0)
 	assert.Error(t, err)
 }
@@ -842,7 +842,7 @@ func TestQueryFCDChangedBlocks(t *testing.T) {
 	orig := QueryChangedDiskAreasHook
 	defer func() { QueryChangedDiskAreasHook = orig }()
 
-	m := &defaultManager{virtualCenter: &cnsvsphere.VirtualCenter{}}
+	m := withVC(&defaultManager{}, &cnsvsphere.VirtualCenter{})
 
 	QueryChangedDiskAreasHook = func(
 		ctx context.Context,
@@ -896,7 +896,7 @@ func TestQueryFCDChangedBlocks(t *testing.T) {
 	_, _, err = m.QueryFCDChangedBlocks(ctx, "vol", "tgt", "cid", 0)
 	assert.Error(t, err)
 
-	mNil := &defaultManager{virtualCenter: nil}
+	mNil := &defaultManager{}
 	_, _, err = mNil.QueryFCDChangedBlocks(ctx, "v", "t", "c", 0)
 	assert.Error(t, err)
 

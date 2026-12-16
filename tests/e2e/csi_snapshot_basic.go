@@ -4148,7 +4148,7 @@ var _ = ginkgo.Describe("Volume Snapshot Basic Test", func() {
 		username := vsphereCfg.Global.User
 		originalPassword := vsphereCfg.Global.Password
 		newPassword := e2eTestPassword
-		ginkgo.By(fmt.Sprintf("Original password %s, new password %s", originalPassword, newPassword))
+		ginkgo.By("Changing the vCenter password from its original value to a new one")
 		err = invokeVCenterChangePassword(ctx, username, nimbusGeneratedVcPwd, newPassword, vcAddress, clientIndex)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		originalVCPasswordChanged := true

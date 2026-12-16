@@ -296,7 +296,17 @@ func (im *InformerManager) InitVolumeAttachmentInformer() {
 		return
 	}
 	im.volumeAttachmentInformer = im.informerFactory.Storage().V1().VolumeAttachments().Informer()
+	if err := im.volumeAttachmentInformer.SetTransform(TransformStripManagedFields); err != nil {
+		logger.GetLoggerWithNoContext().Warnf(
+			"failed to set managedFields-stripping transform on VolumeAttachment informer: %v", err)
+	}
 	im.volumeAttachmentSynced = im.volumeAttachmentInformer.HasSynced
+}
+
+// GetVolumeAttachmentInformer returns the registered VolumeAttachment informer, or nil if
+// InitVolumeAttachmentInformer was not called before Listen.
+func (im *InformerManager) GetVolumeAttachmentInformer() cache.SharedIndexInformer {
+	return im.volumeAttachmentInformer
 }
 
 // AddVolumeAttachmentListener hooks up add, update, delete callbacks.
@@ -401,6 +411,20 @@ func (im *InformerManager) GetNamespaceLister() corelisters.NamespaceLister {
 // NamespaceInformerSynced returns the namespace informer's HasSynced func, or nil if not registered.
 func (im *InformerManager) NamespaceInformerSynced() cache.InformerSynced {
 	return im.namespaceSynced
+}
+
+// PVCInformerSynced returns the HasSynced func of the shared PVC informer. The informer is taken
+// from the factory, which has its own lock, so this is safe to call while another goroutine
+// registers PVC listeners. The func reports false until the factory is started by Listen.
+func (im *InformerManager) PVCInformerSynced() cache.InformerSynced {
+	return im.informerFactory.Core().V1().PersistentVolumeClaims().Informer().HasSynced
+}
+
+// PVInformerSynced returns the HasSynced func of the shared PV informer. The informer is taken from
+// the factory, which has its own lock, so this is safe to call while another goroutine registers PV
+// listeners. The func reports false until the factory is started by Listen.
+func (im *InformerManager) PVInformerSynced() cache.InformerSynced {
+	return im.informerFactory.Core().V1().PersistentVolumes().Informer().HasSynced
 }
 
 // Listen starts the Informers and waits for every registered informer's cache to sync.

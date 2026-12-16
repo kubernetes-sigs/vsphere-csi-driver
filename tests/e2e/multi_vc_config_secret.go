@@ -244,7 +244,7 @@ var _ = ginkgo.Describe("[multivc-configsecret] MultiVc-ConfigSecret", func() {
 		username := strings.Split(vsphereCfg.Global.User, ",")[0]
 		originalPassword := strings.Split(vsphereCfg.Global.Password, ",")[0]
 		newPassword := e2eTestPassword
-		ginkgo.By(fmt.Sprintf("Original password %s, new password %s", originalPassword, newPassword))
+		ginkgo.By("Changing the vCenter password from its original value to a new one")
 
 		ginkgo.By("Changing password on the vCenter VC1 host")
 		err = invokeVCenterChangePassword(ctx, username, originalPassword, newPassword, vcAddress, clientIndex)
@@ -915,7 +915,7 @@ var _ = ginkgo.Describe("[multivc-configsecret] MultiVc-ConfigSecret", func() {
 		username := strings.Split(vsphereCfg.Global.User, ",")[0]
 		originalPassword := strings.Split(vsphereCfg.Global.Password, ",")[0]
 		newPassword := e2eTestPassword
-		ginkgo.By(fmt.Sprintf("Original password %s, new password %s", originalPassword, newPassword))
+		ginkgo.By("Changing the vCenter password from its original value to a new one")
 		err = invokeVCenterChangePassword(ctx, username, originalPassword, newPassword, vcAddress, clientIndex)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		originalVC1PasswordChanged = true

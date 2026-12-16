@@ -19,6 +19,7 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -58,6 +59,12 @@ func (m *volumeHandleToPVs) add(volumeHandle, pvName string) {
 	m.Lock()
 	defer m.Unlock()
 	pvList := m.items[volumeHandle]
+	// The same PV can be added twice: NewVolumeHealthReconciler adds the PVs it lists while the
+	// TKG informer may already be delivering them. Keep each PV once.
+	if slices.Contains(pvList, pvName) {
+		log.Debugf("PV %s is already in list %+v for volume %s", pvName, pvList, volumeHandle)
+		return
+	}
 	log.Debugf("Add PV %s to list %+v for volume %s", pvName, pvList, volumeHandle)
 	pvList = append(pvList, pvName)
 	m.items[volumeHandle] = pvList
@@ -69,12 +76,18 @@ func (m *volumeHandleToPVs) remove(volumeHandle, pvToRemove string) {
 	_, log := logger.GetNewContextWithLogger()
 	m.Lock()
 	defer m.Unlock()
-	if pvList, ok := m.items[volumeHandle]; ok {
-		for index, pvName := range pvList {
-			if pvName == pvToRemove {
-				log.Debugf("Remove PV %s from list %+v for volume %s", pvToRemove, pvList, volumeHandle)
-				pvList = append(pvList[:index], pvList[index+1:]...)
+	if oldList, ok := m.items[volumeHandle]; ok {
+		// Build a new list instead of changing oldList while ranging over it, which went past the
+		// end of the shortened slice (and panicked) when the PV was listed twice. A new slice also
+		// leaves a list returned earlier by get unchanged.
+		pvList := make([]string, 0, len(oldList))
+		for _, pvName := range oldList {
+			if pvName != pvToRemove {
+				pvList = append(pvList, pvName)
 			}
+		}
+		if len(pvList) != len(oldList) {
+			log.Debugf("Remove PV %s from list %+v for volume %s", pvToRemove, oldList, volumeHandle)
 		}
 		if len(pvList) == 0 {
 			log.Debugf("Delete volume %s from volumeHandleToPVs mapping", volumeHandle)

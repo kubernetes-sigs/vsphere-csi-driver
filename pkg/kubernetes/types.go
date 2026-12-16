@@ -86,7 +86,7 @@ type InformerManager struct {
 	podSynced cache.InformerSynced
 
 	// volume attachment informer
-	volumeAttachmentInformer cache.SharedInformer
+	volumeAttachmentInformer cache.SharedIndexInformer
 	// Function to determine if volumeAttachmentInformer has been synced
 	volumeAttachmentSynced cache.InformerSynced
 

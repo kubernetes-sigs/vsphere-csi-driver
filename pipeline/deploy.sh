@@ -16,6 +16,14 @@
 
 set +x
 
+# These scripts write credentials (testbed passwords, kubeconfig) to files that the CI system passes
+# between stages. secure_file makes a file owner-only before anything is written to it. The umask
+# applies only to creating it, and chmod covers a file an earlier job left behind with a looser
+# mode, which writing to it would not change. Existing content is kept.
+secure_file() {
+	( umask 077 && touch "$1" ) && chmod 600 "$1"
+}
+
 if [[ -z "${VSPHERE_CSI_CONTROLLER_IMAGE}" ]]
 then
 	echo "Env variable unset: VSPHERE_CSI_CONTROLLER_IMAGE."
@@ -89,14 +97,17 @@ echo "VSPHERE_CSI_CONTROLLER_IMAGE = $VSPHERE_CSI_CONTROLLER_IMAGE"
 echo "VSPHERE_SYNCER_IMAGE = $VSPHERE_SYNCER_IMAGE"
 
 # Store all the values into Artifacts.
+secure_file ./env.json
 { echo "TESTBED_ID=$testbedId"; echo "vcIp=$vcIp"; echo "vcRootPassword=$vcRootPassword"; echo "vimPassword=$vimPassword"; echo "vimUsername=$vimUsername"; echo "externalVMGatewayIp=$externalVMGatewayIp";} >> ./env.json
 
 SV_KUBECONFIG=/tmp/$$
 
+secure_file "$SV_KUBECONFIG"
 echo "$testbed" | jq '.kubeConfig'|tr -d '"'|base64 -d > $SV_KUBECONFIG
 
 export KUBECONFIG=$SV_KUBECONFIG
 
+secure_file ./sv_kubeconfig_content.yaml
 echo "sv_kubeconfig_content=$(cat $SV_KUBECONFIG)" > ./sv_kubeconfig_content.yaml
 
 # Pod status on testbed before patching the CSI Images

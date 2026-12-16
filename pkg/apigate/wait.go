@@ -181,6 +181,18 @@ func checkDiscovery(ctx context.Context, disc discovery.DiscoveryInterface, gvr 
 	return apierrors.NewNotFound(gvr.GroupResource(), "resource is not listed in "+gvr.GroupVersion().String())
 }
 
+// Served reports whether gvr is listed in API discovery. A group version that is not served at all, or that
+// is served without the resource, returns false and no error. Code that uses a resource the gate does not
+// require calls it to tell "not served yet" apart from "object not found", since a request to a version
+// that is not served also returns 404.
+func Served(ctx context.Context, disc discovery.DiscoveryInterface, gvr schema.GroupVersionResource) (bool, error) {
+	err := checkDiscovery(ctx, disc, gvr)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // classify turns an API error into the short reason shown to the operator.
 func classify(err error) string {
 	switch {

@@ -194,6 +194,21 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		vsphereClusterVersion:   vsphereClusterVersion,
 	}})
 
+	// This path is registered whether or not the attached-disk snapshot protection capability is on.
+	// The webhook configuration that sends requests here is part of the shipped manifest and cannot
+	// depend on the capability, so the API server calls the path either way. An unregistered path
+	// would answer 404, and the API server would fail open with an error log line and a metric
+	// increment for every pvCSI update of a VKS node VM. The handler checks the capability itself
+	// and returns Allowed with no patch.
+	log.Infof("registering VirtualMachine mutation webhook with the endpoint %v", MutateVirtualMachineWebhookPath)
+	webhookServer.Register(MutateVirtualMachineWebhookPath, &webhook.Admission{
+		Handler: &CSISupervisorVMMutationWebhook{
+			Client:                  k8sClient,
+			vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
+			vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
+			vsphereClusterVersion:   vsphereClusterVersion,
+		}})
+
 	if err = mgr.Start(stopCtx); err != nil {
 		return fmt.Errorf("unable to run the webhook manager: %w", err)
 	}
@@ -593,6 +608,14 @@ func (h *CSISupervisorMutationWebhook) mutateNewPVC(ctx context.Context, req adm
 				return admission.Denied(errMsg)
 			}
 			// Best-effort for a plain restore: no accessibility info available to propagate.
+		} else if sourceHost := h.sourceBackingHost(ctx, sourcePVC); sourceHost != "" {
+			// HostLocalStorage + PodVM v2 with a host-local source
+			mutated, resp := h.mutateHostLocalRestoreTopology(ctx, newPVC, sourcePVC, sourcePVCAccessibility,
+				sourceHost, isLinkedCloneReq)
+			if resp != nil {
+				return *resp
+			}
+			wasMutated = wasMutated || mutated
 		} else {
 			// Case-1: If the PVC has "csi.vsphere.volume-requested-topology" annotation:
 			// - Validate that it overlaps with the source PVC's accessible zones, fail the

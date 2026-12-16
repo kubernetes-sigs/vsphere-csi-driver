@@ -34,6 +34,7 @@ import (
 	"github.com/vmware/govmomi/object"
 
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,6 +47,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -53,6 +55,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsopapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsopv1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/conditions"
@@ -60,6 +63,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
+	csitypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/types"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
@@ -174,8 +178,6 @@ func setTestEnvironment(testCnsNodeVMBatchAttachment *v1alpha1.CnsNodeVMBatchAtt
 		WithScheme(s).
 		WithObjects(vm1).
 		Build()
-
-	VolumeLock = &sync.Map{}
 
 	fakeClient := fake.NewClientBuilder().
 		WithStatusSubresource(cnsNodeVmBatchAttachment).
@@ -952,7 +954,7 @@ func TestUpdatePvcStatusEntryName_NoDuplicateWhenDetachingEntryComesLater(t *tes
 		},
 	}
 
-	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": ""}))
+	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": "vol-1"}))
 
 	if got := instance.Status.VolumeStatus[0].Name; got != "vol1" {
 		t.Fatalf("expected first entry to remain %q, got %q", "vol1", got)
@@ -979,7 +981,7 @@ func TestUpdatePvcStatusEntryName_SkipsNonTargetPVC(t *testing.T) {
 	}
 
 	pvcsToDetach := map[string]string{
-		"some-other-pvc": "",
+		"some-other-pvc": "vol-other",
 	}
 
 	updatePvcStatusEntryName(ctx, instance, pendingOf(pvcsToDetach))
@@ -1010,7 +1012,7 @@ func TestUpdatePvcStatusEntryName_NoDuplicateWhenDetachingEntryExists(t *testing
 		},
 	}
 
-	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": ""}))
+	updatePvcStatusEntryName(ctx, instance, pendingOf(map[string]string{"pvc-1": "vol-1"}))
 
 	if got := instance.Status.VolumeStatus[0].Name; got != "vol1"+detachSuffix {
 		t.Fatalf("expected first entry %q, got %q", "vol1"+detachSuffix, got)
@@ -1146,7 +1148,6 @@ func TestRemovePvcFinalizer_WhenPVCIsAlreadyDeleted(t *testing.T) {
 	cnsOperatorClient := fake.NewClientBuilder().WithScheme(scheme).Build()
 
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
-	VolumeLock = &sync.Map{}
 	// ---------------------------------------
 	// Run function
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient,
@@ -1228,7 +1229,6 @@ func TestRemovePvcFinalizer_WhenPVCIsPresent(t *testing.T) {
 		},
 	)
 
-	VolumeLock = &sync.Map{}
 	// ---------------------------------------
 	// Run function
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
@@ -1739,45 +1739,239 @@ func TestGetVolumesToAttach(t *testing.T) {
 }
 
 func TestIsPvcEncrypted(t *testing.T) {
+	const (
+		encryptedSC  = "encrypted-sc"
+		plainSC      = "plain-sc"
+		encryptedVAC = "encrypted-vac"
+		plainVAC     = "plain-vac"
+	)
+	ctx := context.Background()
+
+	newSC := func(name, profileID string) *storagev1.StorageClass {
+		return &storagev1.StorageClass{
+			ObjectMeta:  metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			Provisioner: csitypes.Name,
+			Parameters:  map[string]string{"storagePolicyID": profileID},
+		}
+	}
+	newVAC := func(name, profileID string) *storagev1.VolumeAttributesClass {
+		return &storagev1.VolumeAttributesClass{
+			ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
+			DriverName: csitypes.Name,
+			Parameters: map[string]string{"storagePolicyID": profileID},
+		}
+	}
+	encSC, encVAC := newSC(encryptedSC, "encrypted-sc-profile"), newVAC(encryptedVAC, "encrypted-vac-profile")
+
+	newPVC := func(annotated bool, scName string, vac, currentVAC *string) *v1.PersistentVolumeClaim {
+		pvc := &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc", Namespace: "ns"},
+			Spec: v1.PersistentVolumeClaimSpec{
+				StorageClassName:          &scName,
+				VolumeAttributesClassName: vac,
+			},
+			Status: v1.PersistentVolumeClaimStatus{CurrentVolumeAttributesClassName: currentVAC},
+		}
+		if annotated {
+			pvc.Annotations = map[string]string{PVCEncryptionClassAnnotationName: "enc-class"}
+		}
+		return pvc
+	}
+
 	tests := []struct {
-		name        string
-		annotations map[string]string
-		want        bool
+		name string
+		pvc  *v1.PersistentVolumeClaim
+		// vacMutability is the state of the VMPVCStoragePolicyMutability capability.
+		vacMutability bool
+		getErr        error
+		want          bool
+		wantErr       bool
 	}{
 		{
-			name:        "nil annotations",
-			annotations: nil,
-			want:        false,
+			name: "no annotation on an encryption StorageClass",
+			pvc:  newPVC(false, encryptedSC, nil, nil),
+			want: false,
 		},
 		{
-			name:        "empty map",
-			annotations: map[string]string{},
-			want:        false,
-		},
-		{
-			name: "annotation present",
-			annotations: map[string]string{
-				PVCEncryptionClassAnnotationName: "true",
-			},
+			name: "annotation on an encryption StorageClass",
+			pvc:  newPVC(true, encryptedSC, nil, nil),
 			want: true,
 		},
 		{
-			name: "other annotations present but not encryption",
-			annotations: map[string]string{
-				"other": "value",
-			},
+			name: "annotation on a StorageClass that does not encrypt",
+			pvc:  newPVC(true, plainSC, nil, nil),
 			want: false,
+		},
+		{
+			name: "annotation on a StorageClass that does not exist",
+			pvc:  newPVC(true, "missing-sc", nil, nil),
+			want: false,
+		},
+		{
+			name:          "annotation, current VolumeAttributesClass encrypts",
+			pvc:           newPVC(true, plainSC, new(encryptedVAC), new(encryptedVAC)),
+			vacMutability: true,
+			want:          true,
+		},
+		{
+			name:          "annotation, current VolumeAttributesClass does not encrypt",
+			pvc:           newPVC(true, encryptedSC, new(plainVAC), new(plainVAC)),
+			vacMutability: true,
+			want:          false,
+		},
+		{
+			name:          "annotation, requested encryption VolumeAttributesClass has not taken effect",
+			pvc:           newPVC(true, plainSC, new(encryptedVAC), nil),
+			vacMutability: true,
+			want:          false,
+		},
+		{
+			name:          "annotation, current VolumeAttributesClass does not exist",
+			pvc:           newPVC(true, encryptedSC, new("missing-vac"), new("missing-vac")),
+			vacMutability: true,
+			want:          false,
+		},
+		{
+			name: "annotation, VolumeAttributesClass ignored when the capability is disabled",
+			pvc:  newPVC(true, plainSC, new(encryptedVAC), new(encryptedVAC)),
+			want: false,
+		},
+		{
+			name:    "annotation, policy lookup fails",
+			pvc:     newPVC(true, encryptedSC, nil, nil),
+			getErr:  errors.New("apiserver unavailable"),
+			wantErr: true,
+		},
+		{
+			name:   "no annotation, policy is not looked up",
+			pvc:    newPVC(false, encryptedSC, nil, nil),
+			getErr: errors.New("apiserver unavailable"),
+			want:   false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := isPvcEncrypted(tt.annotations)
-			if got != tt.want {
-				t.Errorf("isPvcEncrypted() = %v, want %v", got, tt.want)
+			orchestrator, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+			require.NoError(t, err)
+			if tt.vacMutability {
+				require.NoError(t, orchestrator.EnableFSS(ctx, common.VMPVCStoragePolicyMutability))
 			}
+			prevOrchestrator := commonco.ContainerOrchestratorUtility
+			commonco.ContainerOrchestratorUtility = orchestrator
+			t.Cleanup(func() { commonco.ContainerOrchestratorUtility = prevOrchestrator })
+
+			k8sClient := fake.NewClientBuilder().
+				WithScheme(scheme.Scheme).
+				WithObjects(encSC, newSC(plainSC, "plain-sc-profile"), encVAC, newVAC(plainVAC, "plain-vac-profile")).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey,
+						obj crclient.Object, opts ...crclient.GetOption) error {
+						if tt.getErr != nil {
+							return tt.getErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			// Mark the encryption classes through a client without the injected error.
+			cryptoClient := crypto.NewClient(ctx, k8sClient)
+			getErr := tt.getErr
+			tt.getErr = nil
+			require.NoError(t, cryptoClient.MarkEncryptedStorageClass(ctx, encSC, true))
+			require.NoError(t, cryptoClient.MarkEncryptedVAC(ctx, encVAC, true))
+			tt.getErr = getErr
+
+			got, err := isPvcEncrypted(ctx, cryptoClient, tt.pvc)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestConstructBatchAttachRequestEncryption verifies that VolumeEncrypted follows the storage
+// policy backing the volume and not the encryption-class annotation alone, and that a PVC whose
+// encryption state cannot be determined is left out of the request.
+func TestConstructBatchAttachRequestEncryption(t *testing.T) {
+	const ns = "test-ns"
+	ctx := context.Background()
+
+	encSC := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "encrypted-sc", UID: "encrypted-sc-uid"},
+		Provisioner: csitypes.Name,
+		Parameters:  map[string]string{"storagePolicyID": "encrypted-sc-profile"},
+	}
+	newPVC := func(name, scName string) *v1.PersistentVolumeClaim {
+		return &v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   ns,
+				Annotations: map[string]string{PVCEncryptionClassAnnotationName: "enc-class"},
+			},
+			Spec: v1.PersistentVolumeClaimSpec{StorageClassName: &scName},
+		}
+	}
+	newInstance := func(pvcNames ...string) *v1alpha1.CnsNodeVMBatchAttachment {
+		instance := &v1alpha1.CnsNodeVMBatchAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-instance", Namespace: ns},
+		}
+		for _, pvcName := range pvcNames {
+			instance.Spec.Volumes = append(instance.Spec.Volumes, v1alpha1.VolumeSpec{
+				Name:                  "vol-" + pvcName,
+				PersistentVolumeClaim: v1alpha1.PersistentVolumeClaimSpec{ClaimName: pvcName},
+			})
+		}
+		return instance
+	}
+
+	orchestrator := &unittestcommon.FakeK8SOrchestrator{}
+	orchestrator.SetPVCs([]*v1.PersistentVolumeClaim{
+		newPVC("annotated-encrypted", "encrypted-sc"),
+		newPVC("annotated-plain", "plain-sc"),
+	})
+	commonco.ContainerOrchestratorUtility = orchestrator
+
+	t.Run("VolumeEncrypted follows the storage policy", func(t *testing.T) {
+		cryptoClient := crypto.NewClient(ctx,
+			fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(encSC).Build())
+		require.NoError(t, cryptoClient.MarkEncryptedStorageClass(ctx, encSC, true))
+
+		batch := constructBatchAttachRequest(ctx, cryptoClient,
+			map[string]string{"annotated-encrypted": "vol-id-1", "annotated-plain": "vol-id-2"},
+			newInstance("annotated-encrypted", "annotated-plain"))
+
+		assert.Empty(t, batch.unresolvedPVCs)
+		got := map[string]bool{}
+		for _, req := range batch.batchAttachRequest {
+			require.NotNil(t, req.VolumeEncrypted)
+			got[req.VolumeID] = *req.VolumeEncrypted
+		}
+		assert.Equal(t, map[string]bool{"vol-id-1": true, "vol-id-2": false}, got)
+	})
+
+	t.Run("PVC is left out when its policy lookup fails", func(t *testing.T) {
+		lookupErr := errors.New("apiserver unavailable")
+		cryptoClient := crypto.NewClient(ctx, fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey,
+					obj crclient.Object, opts ...crclient.GetOption) error {
+					return lookupErr
+				},
+			}).Build())
+
+		batch := constructBatchAttachRequest(ctx, cryptoClient,
+			map[string]string{"annotated-plain": "vol-id-2"}, newInstance("annotated-plain"))
+
+		require.Contains(t, batch.unresolvedPVCs, "annotated-plain")
+		assert.ErrorIs(t, batch.unresolvedPVCs["annotated-plain"], lookupErr)
+		assert.Empty(t, batch.batchAttachRequest)
+		assert.Empty(t, batch.pvcsInSpec)
+		assert.Empty(t, batch.volumeIdsInSpec)
+	})
 }
 
 func TestGetPvcsFromSpecAndStatus(t *testing.T) {
@@ -2003,8 +2197,6 @@ func TestRemovePvcFinalizer_WhenCnsNodeVmAttachmentExists(t *testing.T) {
 	patches.ApplyFunc(pvcHasUsedByAnnotaion, func(ctx context.Context, pvc *v1.PersistentVolumeClaim) bool {
 		return false // last VM
 	})
-
-	VolumeLock = &sync.Map{}
 
 	// Call removePvcFinalizer
 	err := removePvcFinalizer(ctx, crClient, clientset, cnsOperatorClient, pvcName, namespace, vmInstanceUUID)
@@ -2430,7 +2622,7 @@ func TestConstructBatchAttachRequest(t *testing.T) {
 
 			commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
-			batch := constructBatchAttachRequest(ctx, tt.volumesToAttach, tt.instance)
+			batch := constructBatchAttachRequest(ctx, nil, tt.volumesToAttach, tt.instance)
 			pvcs, volumeIDs, requests, unresolved := batch.pvcsInSpec, batch.volumeIdsInSpec,
 				batch.batchAttachRequest, batch.unresolvedPVCs
 
@@ -5570,4 +5762,47 @@ func TestPVCReadErrorOfDisksWithSamePVCNameKeepsErrorPerDisk(t *testing.T) {
 		assert.Contains(t, detached.Message, "to detach volume "+own, entry)
 		assert.NotContains(t, detached.Message, other, "%s must not get the error of %s", entry, other)
 	}
+}
+
+// TestPvcAnnotationPatchDoesNotRestoreRemovedKeys verifies that a key removed on the
+// server after the cached PVC was read is not brought back by add or remove.
+func TestPvcAnnotationPatchDoesNotRestoreRemovedKeys(t *testing.T) {
+	ctx := context.TODO()
+	vmUUID := "test-vm-uuid"
+	usedByKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
+	staleKey := "cns.vmware.com/snapshotting-snapcontent-1"
+
+	cached := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-pvc", Namespace: "default",
+			Annotations: map[string]string{staleKey: "", "keep": "yes"},
+		},
+	}
+	// The server copy no longer has the marker.
+	server := cached.DeepCopy()
+	server.Annotations = map[string]string{"keep": "yes"}
+
+	t.Run("add", func(t *testing.T) {
+		client := k8sFake.NewClientset(server.DeepCopy())
+		assert.NoError(t, addPvcAnnotation(ctx, client, vmUUID, cached))
+		got, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotContains(t, got.Annotations, staleKey)
+		assert.Contains(t, got.Annotations, usedByKey)
+		assert.Equal(t, "yes", got.Annotations["keep"])
+	})
+
+	t.Run("remove with stale cached copy that has no annotations", func(t *testing.T) {
+		withKey := server.DeepCopy()
+		withKey.Annotations[usedByKey] = ""
+		client := k8sFake.NewClientset(withKey)
+		staleCached := cached.DeepCopy()
+		staleCached.Annotations = nil
+		assert.NoError(t, removePvcAnnotation(ctx, client, vmUUID, staleCached))
+		got, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
+		assert.NoError(t, err)
+		assert.NotContains(t, got.Annotations, usedByKey)
+		assert.NotContains(t, got.Annotations, staleKey)
+		assert.Equal(t, "yes", got.Annotations["keep"])
+	})
 }

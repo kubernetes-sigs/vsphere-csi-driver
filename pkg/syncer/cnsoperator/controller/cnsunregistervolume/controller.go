@@ -220,10 +220,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		err := removeFinalizer(ctx, r.client, instance)
 		if err != nil {
 			log.Error("failed to remove finalizer from the instance with error ", err)
-			setInstanceError(ctx, r, instance,
-				fmt.Sprintf("Failed to remove finalizer from CnsUnregisterVolume %s/%s: %v. "+
-					"The operation will be retried.",
-					instance.Namespace, instance.Name, err))
+			setInstanceError(ctx, r, instance, "failed to remove finalizer from the instance")
 			return reconcile.Result{RequeueAfter: backoff}, nil
 		}
 
@@ -249,9 +246,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	err = setInstanceSuccess(ctx, r, instance, msg)
 	if err != nil {
 		log.Warn("failed to update status to success with error ", err)
-		setInstanceError(ctx, r, instance,
-			fmt.Sprintf("The volume was unregistered, but updating the CnsUnregisterVolume status failed: %v. "+
-				"The status will be refreshed on the next reconcile.", err))
+		setInstanceError(ctx, r, instance, "failed to update status to success")
 		return reconcile.Result{RequeueAfter: backoff}, nil
 	}
 
@@ -351,8 +346,7 @@ func (r *Reconciler) reconcileDelete(ctx context.Context,
 	// reconciliation.
 	faultType, err := unregisterVolume(ctx, r.volumeManager, request, params)
 	if err != nil {
-		if faultType == fault.VimFaultNotFound ||
-			faultType == fault.VimFaultNotSupported {
+		if isTerminalFault(faultType) {
 			// Since the state of the system won't change by retrying,
 			// the instance can be deleted.
 			log.With("fault", faultType).With("error", err).
@@ -398,13 +392,13 @@ var unregisterVolume = _unregisterVolume
 //	| false      | false     | false       | Mark success (no-op)                          |
 //	+------------+-----------+-------------+-----------------------------------------------+
 func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reconcile.Request,
-	params params) (string, error) {
+	params params) (faultType string, err error) {
 	log := logger.GetLogger(ctx).With("name", request.NamespacedName)
 
 	k8sClient, err := newK8sClient(ctx)
 	if err != nil {
 		log.Error("failed to init K8s client for volume unregistration with error ", err)
-		return "", fmt.Errorf("failed to create a Kubernetes client for volume unregistration: %v", err)
+		return "", errors.New("failed to init K8s client for volume unregistration")
 	}
 
 	if params.pvcName != "" {
@@ -413,9 +407,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to protect associated PVC with error ", err)
-				return "", fmt.Errorf("failed to add the unregister protection finalizer to PVC %s/%s: %v. "+
-					"The operation will be retried",
-					params.namespace, params.pvcName, err)
+				return "", fmt.Errorf("failed to protect associated PVC %s/%s", params.namespace, params.pvcName)
 			}
 
 			log.Info("associated PVC not found. Continuing with volume unregistration")
@@ -427,9 +419,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to set reclaim policy to Retain on associated PV with error ", err)
-				return "", fmt.Errorf("failed to set reclaim policy to Retain on PV %s: %v. "+
-					"The operation will be retried",
-					params.pvName, err)
+				return "", fmt.Errorf("failed to set reclaim policy to Retain on associated PV %s", params.pvName)
 			}
 
 			log.Info("associated PV not found. Continuing with volume unregistration")
@@ -441,8 +431,7 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to delete associated PVC with error ", err)
-				return "", fmt.Errorf("failed to delete PVC %s/%s: %v. The operation will be retried",
-					params.namespace, params.pvcName, err)
+				return "", fmt.Errorf("failed to delete associated PVC %s/%s", params.namespace, params.pvcName)
 			}
 
 			log.Info("associated PVC not found. Continuing with volume unregistration")
@@ -454,41 +443,54 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 		if err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Error("failed to delete associated PV with error ", err)
-				return "", fmt.Errorf("failed to delete PV %s: %v. The operation will be retried",
-					params.pvName, err)
+				return "", fmt.Errorf("failed to delete associated PV %s", params.pvName)
 			}
 
 			log.Info("associated PV not found. Continuing with volume unregistration")
 		}
 	}
 
-	if params.volumeID != "" {
-		unregDisk := !params.retainFCD // If retainFCD is false, unregister the FCD too.
-		faultType, err := volMgr.UnregisterVolume(ctx, params.volumeID, unregDisk)
-		if err != nil {
-			log.Error("failed to unregister CNS volume with error ", err)
-			return faultType, fmt.Errorf("CNS unregister request for volume %q failed: %v",
-				params.volumeID, err)
-		}
-	}
-
 	if params.pvcName != "" {
-		err = removeFinalizerFromPVC(ctx, k8sClient, params.pvcName, params.namespace,
-			cnsoptypes.CNSUnregisterProtectionFinalizer)
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Error("failed to remove finalizer from associated PVC with error ", err)
-				return "", fmt.Errorf("failed to remove the unregister protection finalizer from PVC %s/%s: %v. "+
-					"The operation will be retried",
-					params.namespace, params.pvcName, err)
+		// Remove the PVC finalizer on success or a terminal fault, so it isn't
+		// orphaned when reconcileDelete gives up on the instance (UBMCNS-2659).
+		defer func() {
+			if err != nil && !isTerminalFault(faultType) {
+				return
 			}
 
-			log.Info("associated PVC not found. Continuing with volume unregistration")
+			rmErr := removeFinalizerFromPVC(ctx, k8sClient, params.pvcName, params.namespace,
+				cnsoptypes.CNSUnregisterProtectionFinalizer)
+			if rmErr != nil {
+				if !apierrors.IsNotFound(rmErr) {
+					log.Error("failed to remove finalizer from associated PVC with error ", rmErr)
+					faultType = ""
+					err = fmt.Errorf("failed to remove finalizer from associated PVC %s/%s",
+						params.namespace, params.pvcName)
+					return
+				}
+
+				log.Info("associated PVC not found. Continuing with volume unregistration")
+			}
+		}()
+	}
+
+	if params.volumeID != "" {
+		unregDisk := !params.retainFCD // If retainFCD is false, unregister the FCD too.
+		faultType, err = volMgr.UnregisterVolume(ctx, params.volumeID, unregDisk)
+		if err != nil {
+			log.Error("failed to unregister CNS volume with error ", err)
+			return faultType, fmt.Errorf("failed to unregister associated volume %s", params.volumeID)
 		}
 	}
 
 	log.Info("successfully unregistered CNS volume ", params.volumeID)
 	return "", nil
+}
+
+// isTerminalFault reports whether reconcileDelete gives up on an instance after
+// this unregistration fault, so nothing retries it.
+func isTerminalFault(faultType string) bool {
+	return faultType == fault.VimFaultNotFound || faultType == fault.VimFaultNotSupported
 }
 
 // setInstanceError sets error and records an event on the CnsUnregisterVolume

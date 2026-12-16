@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	"github.com/davecgh/go-spew/spew"
 	"github.com/fsnotify/fsnotify"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/units"
@@ -37,12 +36,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	v1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -51,6 +48,7 @@ import (
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
+	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -123,6 +121,10 @@ var (
 	// enabled on the supervisor. When false, CreateVolume requests carrying the hostLocalPolicy
 	// parameter are rejected with Unimplemented.
 	isHostLocalStorageSupportEnabled bool
+	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
+	// capability value read once at controller startup. The controller restarts through late
+	// enablement when the capability turns on, so no RPC sees the value change mid-operation.
+	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
 var getCandidateDatastores = cnsvsphere.GetCandidateDatastoresInCluster
@@ -159,12 +161,13 @@ type snapshotLockManager struct {
 type controller struct {
 	csi.UnimplementedControllerServer
 	csi.UnimplementedSnapshotMetadataServer
-	authMgr         common.AuthorizationService
-	topologyMgr     commoncotypes.ControllerTopologyService
-	k8sClient       kubernetes.Interface
-	dynamicClient   dynamic.Interface
-	cbtClient       ctrlclient.Client
-	namespaceLister corelisters.NamespaceLister
+	authMgr            common.AuthorizationService
+	topologyMgr        commoncotypes.ControllerTopologyService
+	k8sClient          kubernetes.Interface
+	dynamicClient      dynamic.Interface
+	cbtClient          ctrlclient.Client
+	capabilitiesClient ctrlclient.Client
+	namespaceLister    corelisters.NamespaceLister
 	// podLister serves the consumer Pod lookup of host-local WaitForFirstConsumer provisioning
 	// with PodVM v2 from a shared informer cache instead of a namespace-wide LIST per request.
 	podLister        corelisters.PodLister
@@ -289,6 +292,12 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.HostLocalStorageSupport, "", "")
 	}
+	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.SupportsAttachedDiskSnapshotProtection)
+	if !isAttachedDiskSnapshotProtectionEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
+			common.SupportsAttachedDiskSnapshotProtection, "", "")
+	}
 	// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory used by
 	// ListVolumes. Restart the controller when it flips to enabled. The watcher is keyed on the
 	// latched startup value, not on a fresh capability read: a fresh read can already see the
@@ -354,6 +363,10 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		return err
 	}
 	log.Info("Initialized Kubernetes client")
+	c.capabilitiesClient, err = k8s.NewClientForGroup(ctx, cfg, wcpcapapis.GroupName)
+	if err != nil {
+		return fmt.Errorf("failed to create Supervisor capabilities client: %w", err)
+	}
 
 	if isCSIBackupAPIEnabled {
 		cbtScheme := runtime.NewScheme()
@@ -555,6 +568,8 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 	defer runtimeconfig.LockReload()()
 	ctx, log := logger.GetNewContextWithLogger()
 	log.Info("Reloading Configuration")
+	// retire, set on a reconnect, drops the previous vCenter instance once everything has switched to the new one.
+	var retire func(context.Context)
 	cfg, err := cnsconfig.GetConfig(ctx)
 	if err != nil {
 		log.Errorf("failed to read config. Error: %+v", err)
@@ -576,22 +591,33 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 		reconnectToVC := c.manager.VcenterConfig.Host != newVCConfig.Host ||
 			c.manager.VcenterConfig.Username != newVCConfig.Username ||
 			c.manager.VcenterConfig.Password != newVCConfig.Password || reconnectToVCFromNewConfig
+		var vcenter *cnsvsphere.VirtualCenter
 		if reconnectToVC {
-			// Verify if new configuration has valid credentials by connecting to
-			// vCenter. Proceed only if the connection succeeds, else return error.
-			newVC := &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
-			if err = newVC.Connect(ctx); err != nil {
+			// Connect with the new configuration, which also checks its credentials, and keep this connection:
+			// it becomes the instance the controller uses. The current instance stays registered and connected
+			// until everything has switched over to the new one (ReplaceVirtualCenterInstance below), so an error
+			// on the way leaves the controller as it was.
+			vcenter = &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
+			if err = vcenter.Connect(ctx); err != nil {
 				return logger.LogNewErrorf(log, "failed to connect to VirtualCenter host: %q, Err: %+v",
 					newVCConfig.Host, err)
 			}
+		} else {
+			// Same host and credentials: the cached instance is reused and only its Config field is updated.
+			log.Info("Obtaining vCenterInstance")
+			vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, false)
+			if err != nil {
+				return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+			}
 		}
-
-		// If it's a VC host or VC credentials update, a new vCenter instance is created using the new config.
-		// Otherwise the cached instance is reused and only its Config field is updated.
-		log.Info("Obtaining vCenterInstance")
-		vcenter, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, reconnectToVC)
-		if err != nil {
-			return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+		// abandon logs out the new connection when the reload fails before anything uses it, so that a failed
+		// reload leaves no session open.
+		abandon := func() {
+			if reconnectToVC {
+				if err := vcenter.Disconnect(ctx); err != nil {
+					log.Warnf("failed to log out of the new vCenter connection: %v", err)
+				}
+			}
 		}
 		vcenter.Config = newVCConfig
 		idempotencyHandlingEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
@@ -607,15 +633,22 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 				}, isPodVMOnStretchSupervisorFSSEnabled,
 				isCSITransactionSupportEnabled)
 			if err != nil {
+				abandon()
 				log.Errorf("failed to initialize VolumeOperationRequestInterface with error: %v", err)
 				return err
 			}
 		}
 		err = c.manager.VolumeManager.ResetManager(ctx, vcenter)
 		if err != nil {
+			abandon()
 			return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
 		}
-		oldHost := c.manager.VcenterConfig.Host
+		if reconnectToVC {
+			// Register the new instance before VcenterConfig names its host, so that lookups by that host
+			// (common.GetVCenter, for example) find it. The previous instance and host stay registered and
+			// connected until retire runs below.
+			retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, c.manager.VcenterConfig.Host)
+		}
 		c.manager.VcenterConfig = newVCConfig
 
 		volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
@@ -629,17 +662,15 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 			c.authMgr.ResetvCenterInstance(ctx, vcenter)
 			log.Debugf("Updated vCenter in auth manager")
 		}
-		if oldHost != newVCConfig.Host {
-			// The vCenter host changed and everything is switched over to the new host, unregister the
-			// previous host so that it does not stay registered.
-			if err = cnsvsphere.UnregisterVirtualCenterForHost(ctx, oldHost); err != nil {
-				log.Warnf("failed to unregister previous vCenter %q. err=%v", oldHost, err)
-			}
-		}
 	}
 	if cfg != nil {
 		c.manager.CnsConfig = cfg
 		log.Debugf("Updated manager.CnsConfig")
+	}
+	if retire != nil {
+		// Everything, including the published configuration, now uses the new instance. Drop the previous
+		// host's entry if the host changed, and log the previous instance out.
+		retire(ctx)
 	}
 	log.Info("Successfully reloaded configuration")
 	return nil
@@ -1412,12 +1443,15 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 	}
 	if err != nil {
 		if isLinkedCloneRequest && cnsvolume.IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
-			// The fallback is behind a feature state, which is off by default. Fail the request when it is off, as it did
-			// before the fallback existed. Switching it off only stops new fallbacks: the check for a PVC that already
-			// fell back, above, does not depend on it.
-			if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LinkedCloneFullCloneFallback) {
-				log.Warnf("linked clone is not supported for volume %q, and the %q feature state is off, so no full "+
-					"clone is created instead. Reason: %v", req.Name, common.LinkedCloneFullCloneFallback, err)
+			enabled, capabilityErr := c.supportsLinkedCloneFallback(ctx)
+			if capabilityErr != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Unavailable,
+					"cannot read Supervisor capability %q for volume %q: %v",
+					common.SupportsCnsLinkedCloneNotSupportedFault, req.Name, capabilityErr)
+			}
+			if !enabled {
+				log.Warnf("linked clone is not supported for volume %q and capability %q is inactive: %v",
+					req.Name, common.SupportsCnsLinkedCloneNotSupportedFault, err)
 				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to create volume. Error: %+v", err)
 			}
@@ -2692,9 +2726,8 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 		}
 		vc, err := c.manager.VcenterManager.GetVirtualCenter(ctx, commontypes.NewFQDN(vCenterHost))
 		if err != nil {
-			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"cannot get virtual center %s from virtualcentermanager while attaching disk with error %+v",
-				vCenterHost, err)
+			log.Errorw("Cannot get vCenter while attaching disk", "vCenter", vCenterHost, "error", err)
+			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, "cannot get vCenter while attaching disk")
 		}
 
 		// Connect to VC.
@@ -2753,10 +2786,15 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 				"failed to attach volume with volumeID: %s. Error: %+v", req.VolumeId, err)
 		}
 
-		publishInfo := make(map[string]string)
+		// Persist the PodVM reference with its instance UUID. UUID search can
+		// stop finding the VM when its configuration becomes inaccessible.
+		publishInfo, err := common.AttachmentVMIdentity(vc, podVM)
+		if err != nil {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+				"failed to build attachment identity for volume %s. Error: %v", req.VolumeId, err)
+		}
 		publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
 		publishInfo[common.AttributeFirstClassDiskUUID] = common.FormatDiskUUID(diskUUID)
-		publishInfo[common.AttributeVmUUID] = vmuuid
 		resp := &csi.ControllerPublishVolumeResponse{
 			PublishContext: publishInfo,
 		}
@@ -2812,223 +2850,11 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		csiDetachEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 			common.CSIDetachOnSupervisor)
 
-		if csiDetachEnabled {
-			var isVADeleted bool
-			var vmuuid string
-			volumeAttachment, err := commonco.ContainerOrchestratorUtility.GetVolumeAttachment(ctx, req.VolumeId, req.NodeId)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					log.Infof("VolumeAttachments object not found for volume %q & node %q. "+
-						"Thus, assuming the volume is detached.", req.VolumeId, req.NodeId)
-					isVADeleted = true
-				} else {
-					log.Errorf("failed to retrieve volumeAttachment from API server Err: %v", err)
-					return nil, csifault.CSIInternalFault, err
-				}
-			}
-			if !isVADeleted {
-				log.Debugf("controllerUnpublishVolumeInternal: VA : %v", spew.Sdump(volumeAttachment))
-				for k, v := range volumeAttachment.Status.AttachmentMetadata {
-					if k == common.AttributeVmUUID {
-						log.Debugf("controllerUnpublishVolumeInternal: vmuuid value: %q", v)
-						vmuuid = v
-						break
-					}
-				}
-				vcdcMap, err := getDatacenterFromConfig(c.manager.CnsConfig)
-				if err != nil {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to get datacenter from config with error: %+v", err)
-				}
-				var vCenterHost, dcMorefValue string
-				for key, value := range vcdcMap {
-					vCenterHost = key
-					dcMorefValue = value
-				}
-				vc, err := c.manager.VcenterManager.GetVirtualCenter(ctx, commontypes.NewFQDN(vCenterHost))
-				if err != nil {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"cannot get virtual center %s from virtualcentermanager while detaching disk with error %+v",
-						vCenterHost, err)
-				}
-				// Connect to VC.
-				err = vc.Connect(ctx)
-				if err != nil {
-					return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-						"failed to connect to vCenter %s while detaching disk: %v", vCenterHost, err)
-				}
-				podVM, err := getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, vmuuid)
-				if err != nil {
-					if err != cnsvsphere.ErrVMNotFound {
-						return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-							"failed to get the PodVM Moref from the PodVM UUID: %s in datacenter: %s with err: %+v",
-							vmuuid, dcMorefValue, err)
-					}
-					log.Infof("virtual machine not found for vmUUID %q. "+
-						"Thus, assuming the volume is detached.", vmuuid)
-				}
-
-				if podVM != nil {
-					faultType, err := common.DetachVolumeUtil(ctx, c.manager.VolumeManager, podVM, req.VolumeId)
-					if err != nil {
-						return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-							"failed to detach disk: %+q from node: %q err %+v", req.VolumeId, req.NodeId, err)
-					}
-				}
-			}
-
-			// Check if the volume was fake attached and unmark it as not fake
-			// attached.
-			if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
-				msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
-				log.Error(msg)
-				return nil, csifault.CSIInternalFault, err
-			}
-			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
-		} else {
-			var isVADeleted bool
-			volumeAttachment, err := commonco.ContainerOrchestratorUtility.GetVolumeAttachment(ctx, req.VolumeId, req.NodeId)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					log.Infof("VolumeAttachments object not found for volume %q & node %q. "+
-						"Thus, assuming the volume is detached.", req.VolumeId, req.NodeId)
-					isVADeleted = true
-				} else {
-					log.Errorf("failed to retrieve volumeAttachment from API server Err: %v", err)
-					return nil, csifault.CSIInternalFault, err
-				}
-			}
-			if !isVADeleted {
-				log.Debugf("controllerUnpublishVolumeInternal: VA : %v", spew.Sdump(volumeAttachment))
-				for k, v := range volumeAttachment.Status.AttachmentMetadata {
-					if k == common.AttributeVmUUID {
-						log.Debugf("controllerUnpublishVolumeInternal: vmuuid value: %q", v)
-						vcdcMap, err := getDatacenterFromConfig(c.manager.CnsConfig)
-						if err != nil {
-							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"failed to get datacenter from config with error: %+v", err)
-						}
-						var vCenterHost, dcMorefValue string
-						for key, value := range vcdcMap {
-							vCenterHost = key
-							dcMorefValue = value
-						}
-						vc, err := c.manager.VcenterManager.GetVirtualCenter(ctx, commontypes.NewFQDN(vCenterHost))
-						if err != nil {
-							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"cannot get virtual center %s from virtualcentermanager while detaching disk with error %+v",
-								vCenterHost, err)
-						}
-						// Connect to VC.
-						err = vc.Connect(ctx)
-						if err != nil {
-							return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-								"failed to connect to vCenter %s while detaching disk: %v", vCenterHost, err)
-						}
-						isStillAttached := false
-						timeout := 4 * time.Minute
-						pollTime := time.Duration(5) * time.Second
-						var podVM *cnsvsphere.VirtualMachine
-						err = wait.PollUntilContextTimeout(ctx, pollTime, timeout, true,
-							func(ctx context.Context) (bool, error) {
-								podVM, err = getVMByInstanceUUIDInDatacenter(ctx, vc, dcMorefValue, v)
-								if err != nil {
-									if err == cnsvsphere.ErrVMNotFound {
-										log.Infof("virtual machine not found for vmUUID %q. "+
-											"Thus, assuming the volume is detached.", v)
-										return true, err
-									}
-									if err == cnsvsphere.ErrInvalidVC {
-										log.Errorf("failed to get the PodVM Moref from the PodVM UUID: %s in datacenter: "+
-											"%s with err: %+v", v, dcMorefValue, err)
-										return false, err
-									}
-									log.Errorf("failed to get the PodVM Moref from the PodVM UUID: %s in datacenter: "+
-										"%s with err: %+v. Will Retry after 5 seconds", v, dcMorefValue, err)
-									return false, nil
-								}
-								diskUUID, err := cnsvolume.IsDiskAttached(ctx, podVM, req.VolumeId, true)
-								if err != nil {
-									log.Infof("retrying the IsDiskAttached check again for volumeId %q. Err: %+v", req.VolumeId, err)
-									return false, nil
-								}
-								if diskUUID != "" {
-									log.Infof("diskUUID: %q is still attached to podVM %q with moId %q. Retrying in 5 seconds.",
-										diskUUID, podVM.Reference().String(), podVM.Reference().Value)
-									isStillAttached = true
-									return false, nil
-								}
-								return true, nil
-							})
-						if err != nil {
-							if err == cnsvsphere.ErrVMNotFound {
-								// If VirtualMachine is not found, return success assuming volume is already detached
-								break
-							}
-							if err == cnsvsphere.ErrInvalidVC {
-								return nil, csifault.CSIInternalFault, fmt.Errorf(
-									"failed to get the PodVM Moref from the PodVM UUID: %s in datacenter: "+
-										"%s with err: %+v", v, dcMorefValue, err)
-							}
-							if isStillAttached {
-								// Since the disk is still attached, we need to check if the volumeId in contention is attached
-								// to the Pod on a different node. We can get the node name information for the volumeID
-								// from GetNodesForVolumes method. If the nodeName is same, it signifies that the Pod is in the
-								// process of getting deleted. If the nodeName is different, it signifies that the Pod got
-								// rescheduled onto another node and hence we can break out of the isDiskAttached loop
-								volumeId := []string{req.VolumeId}
-								nodesForVolume := commonco.ContainerOrchestratorUtility.GetNodesForVolumes(ctx, volumeId)
-								if len(nodesForVolume) == 0 {
-									log.Errorf("error while fetching the node names for volumeId %q", req.VolumeId)
-									return nil, csifault.CSIInternalFault, err
-								}
-								nodeNames := nodesForVolume[req.VolumeId]
-								if len(nodeNames) == 1 && nodeNames[0] == req.NodeId {
-									log.Errorf("volume %q is still attached to node %q and podVM %q", req.VolumeId,
-										req.NodeId, podVM.Reference().String())
-									podvmpowerstate, powerstateErr := podVM.PowerState(ctx)
-									if powerstateErr != nil {
-										log.Errorf("failed to check the power state of pod vm: %q, error: %v",
-											podVM.Reference(), powerstateErr)
-										return nil, csifault.CSIInternalFault, fmt.Errorf("volume %q is still attached to "+
-											"node %q and podVM %q; the detach cannot proceed because the power state of the "+
-											"Pod VM could not be checked: %v",
-											req.VolumeId, req.NodeId, podVM.Reference().String(), powerstateErr)
-									}
-									log.Infof("power state of pod vm: %q is %q", podVM.Reference(), podvmpowerstate)
-									if podvmpowerstate == types.VirtualMachinePowerStatePoweredOff {
-										log.Debugf("attempting to detach volume %q from "+
-											"powered off Pod VM %q", req.VolumeId, podVM.Reference().String())
-										detachFault, detachErr := c.manager.VolumeManager.DetachVolume(ctx, podVM, req.VolumeId)
-										if detachErr == nil {
-											log.Infof("successfully detached volume %q from Pod VM %q", req.VolumeId, podVM.Reference().String())
-											return &csi.ControllerUnpublishVolumeResponse{}, "", nil
-										} else {
-											log.Errorf("failed to detach volume %q from Pod VM %q", req.VolumeId, podVM.Reference().String())
-											return nil, detachFault, detachErr
-										}
-									}
-									return nil, csifault.CSIDiskNotDetachedFault, err
-								}
-								log.Infof("Found another VolumeAttachment for volumeId %q. Assuming that the pod using the "+
-									"volume is scheduled on different node. Returning success for ControllerUnPublishVolume for "+
-									"volumeId: %q and VA: %q", req.VolumeId, req.VolumeId, volumeAttachment.Name)
-								break
-							}
-							return nil, csifault.CSIInternalFault, err
-						}
-					}
-				}
-			}
-			// Check if the volume was fake attached and unmark it as not fake
-			// attached.
-			if err := commonco.ContainerOrchestratorUtility.ClearFakeAttached(ctx, req.VolumeId); err != nil {
-				msg := fmt.Sprintf("Failed to unmark volume as not fake attached. Error: %v", err)
-				log.Error(msg)
-				return nil, csifault.CSIInternalFault, err
-			}
-			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
+		faultType, err := c.unpublishPodVolume(ctx, req, csiDetachEnabled)
+		if err != nil {
+			return nil, faultType, err
 		}
+		return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 	}
 	resp, faultType, err := controllerUnpublishVolumeInternal()
 	log.Debugf("controllerUnpublishVolumeInternal: returns fault %q for volume %q", faultType, req.VolumeId)

@@ -35,7 +35,7 @@ import (
 	"github.com/vmware/govmomi/object"
 	vimtypes "github.com/vmware/govmomi/vim25/types"
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
-	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 var _ = ginkgo.Describe("[csi-multi-master-block-e2e]", func() {
@@ -293,9 +293,9 @@ var _ = ginkgo.Describe("[csi-multi-master-block-e2e]", func() {
 		ip, portNum, err := getPortNumAndIP(nodeNameOfvSphereCSIControllerPod)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		host := nodeNameIPMap[ip] + ":" + portNum
-		ginkgo.By(fmt.Sprintf("Invoking command %+v on host %+v", sshCmd, host))
-		result, err := fssh.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
-		ginkgo.By(fmt.Sprintf("%s returned result %s", sshCmd, result.Stdout))
+		ginkgo.By(fmt.Sprintf("Invoking command %+v on host %+v", logsafe.Cmd(sshCmd), host))
+		result, err := logsafe.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
+		ginkgo.By(fmt.Sprintf("%s returned result %s", logsafe.Cmd(sshCmd), result.Stdout))
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(result.Code == 0).To(gomega.BeTrue())
 
@@ -309,9 +309,9 @@ var _ = ginkgo.Describe("[csi-multi-master-block-e2e]", func() {
 
 		// start the kubelet
 		sshCmd = "systemctl start kubelet"
-		ginkgo.By(fmt.Sprintf("Invoking command %+v on host %+v", sshCmd, host))
-		result, err = fssh.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
-		ginkgo.By(fmt.Sprintf("%s returned result %s", sshCmd, result.Stdout))
+		ginkgo.By(fmt.Sprintf("Invoking command %+v on host %+v", logsafe.Cmd(sshCmd), host))
+		result, err = logsafe.SSH(ctx, sshCmd, host, framework.TestContext.Provider)
+		ginkgo.By(fmt.Sprintf("%s returned result %s", logsafe.Cmd(sshCmd), result.Stdout))
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(result.Code == 0).To(gomega.BeTrue())
 

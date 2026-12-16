@@ -50,6 +50,8 @@ const (
 //	supervisor-type: exists only with some Supervisor network providers; the using code handles a missing CRD.
 //	capability:      registered only when a capability is on; the using code checks the capability first.
 //	webhook-only:    used only by the webhook pod, which is not gated.
+//	after-csi:       served by a package that is installed after CSI or needs CSI's CRDs to start, so
+//	                 gating on it would deadlock; the using code waits for the version itself.
 //	to-confirm:      not decided yet; see the review notes before promoting it to a requirement.
 var exceptions = map[schema.GroupVersionResource]string{
 	VirtualNetworksGVR:          "supervisor-type: NCP networking",
@@ -62,6 +64,19 @@ var exceptions = map[schema.GroupVersionResource]string{
 	NodeMappingsGVR:             "capability:PodVMV2Support",
 	PodVMPlacementsGVR:          "capability:PodVMV2Support",
 	ConfigExportsGVR:            "capability:core_addon_management",
+	// mobility-operator crash-loops until the syncer has created CnsRegisterVolume, and is installed after CSI.
+	VirtualMachineInfraMigrationsGVR: "after-csi: mobility-operator; the migration watcher waits for the version",
+	VolumeMigrationsGVR:              "after-csi: mobility-operator; the migration watcher waits for the version",
+	// VKS (tkg) is installed after CSI on greenfield.
+	ClustersV1beta2GVR: "after-csi: VKS; the namespace controller adds its Cluster watch once the kind is served",
+}
+
+// afterCSIGroups lists the API groups of packages that are installed after CSI or that need CSI's CRDs to
+// start. Nothing from these groups may be required: CSI's controller would never become ready, so the
+// package would never be installed or would never start.
+var afterCSIGroups = map[string]string{
+	groupMobility:       "mobility-operator watches CnsRegisterVolume, which the syncer creates after the gate",
+	testGroupClusterAPI: "VKS is installed after CSI",
 }
 
 // externalImports maps the import path of every Go package that mirrors or imports an external CRD to the
@@ -83,6 +98,8 @@ var externalImports = map[string]schema.GroupVersion{
 
 	"github.com/vmware-tanzu/vm-operator/api/v1alpha5": {Group: testGroupVMOperator, Version: "v1alpha5"},
 
+	"github.com/vmware-tanzu/vm-operator/api/v1alpha6": {Group: testGroupVMOperator, Version: "v1alpha6"},
+
 	"github.com/vmware-tanzu/vm-operator/external/byok/api/v1alpha1": {Group: testGroupEncryption, Version: "v1alpha1"},
 
 	"sigs.k8s.io/cluster-api/api/core/v1beta2": {Group: testGroupClusterAPI, Version: "v1beta2"},
@@ -103,6 +120,7 @@ var notAnExternalCRD = []string{
 	"github.com/kubernetes-csi/external-snapshotter/",
 	"github.com/cert-manager/cert-manager/pkg/apis/meta/",
 	"github.com/evanphx/json-patch/",
+	"gomodules.xyz/jsonpatch/",
 	"github.com/agiledragon/gomonkey/",
 	"github.com/onsi/",
 	"github.com/prometheus/",
@@ -319,7 +337,8 @@ func TestEveryGVRVariableIsAccountedFor(t *testing.T) {
 // TestExceptionsHaveAKnownCategory keeps the exception reasons in the documented format.
 func TestExceptionsHaveAKnownCategory(t *testing.T) {
 	for gvr, reason := range exceptions {
-		if !hasPrefixIn(reason, []string{"supervisor-type:", "capability:", "webhook-only:", "to-confirm:"}) {
+		if !hasPrefixIn(reason, []string{"supervisor-type:", "capability:", "webhook-only:", "after-csi:",
+			"to-confirm:"}) {
 			t.Errorf("%v: reason %q does not start with a known category", gvr, reason)
 		}
 	}
@@ -336,5 +355,20 @@ func TestRequirementsHaveReasons(t *testing.T) {
 			t.Errorf("%v is listed twice", r.GVR)
 		}
 		seen[r.GVR] = true
+	}
+}
+
+// TestNoRequirementOnAPackageInstalledAfterCSI keeps the gate free of wait cycles: a requirement on a package
+// that can only become ready after CSI blocks the CSI package forever (spec section 3.3).
+func TestNoRequirementOnAPackageInstalledAfterCSI(t *testing.T) {
+	for _, r := range Requirements {
+		if why, ok := afterCSIGroups[r.GVR.Group]; ok {
+			t.Errorf("%v is required, but %s", r.GVR, why)
+		}
+	}
+	for gvr, reason := range exceptions {
+		if _, ok := afterCSIGroups[gvr.Group]; ok && !strings.HasPrefix(reason, "after-csi:") {
+			t.Errorf("%v: reason %q should use the after-csi category", gvr, reason)
+		}
 	}
 }

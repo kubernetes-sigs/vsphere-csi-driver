@@ -1870,6 +1870,11 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 					"failed to find VirtualMachine for node:%q. Error: %v", req.NodeId, err)
 			}
 			log.Debugf("Found VirtualMachine for node:%q.", req.NodeId)
+			vc, err := getVCenterManagerForVCenter(ctx, c).GetVirtualCenter(ctx, nodevm.VirtualCenterHost)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to get vCenter %q for node %q. Error: %v", nodevm.VirtualCenterHost, req.NodeId, err)
+			}
 			// faultType is returned from manager.AttachVolume.
 			diskUUID, faultType, err := common.AttachVolumeUtil(ctx, volumeManager, nodevm, req.VolumeId,
 				false)
@@ -1877,8 +1882,19 @@ func (c *controller) ControllerPublishVolume(ctx context.Context, req *csi.Contr
 				return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 					"failed to attach disk: %+q with node: %q err %+v", req.VolumeId, req.NodeId, err)
 			}
+			// AttachVolume has established the vCenter connection. Persist its
+			// identity with the VM reference using the existing publish response,
+			// without another vCenter lookup or a separate Kubernetes write.
+			identity, err := common.AttachmentVMIdentity(vc, nodevm)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to build attachment identity for volume %q on node %q. Error: %v", req.VolumeId, req.NodeId, err)
+			}
 			publishInfo[common.AttributeDiskType] = common.DiskTypeBlockVolume
 			publishInfo[common.AttributeFirstClassDiskUUID] = common.FormatDiskUUID(diskUUID)
+			for key, value := range identity {
+				publishInfo[key] = value
+			}
 		}
 		log.Infof("ControllerPublishVolume successful with publish context: %v", publishInfo)
 		return &csi.ControllerPublishVolumeResponse{
@@ -1930,7 +1946,8 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 				logger.RedactCSIRequest(req), err)
 		}
 
-		_, volumeManager, err := getVCenterAndVolumeManagerForVolumeID(ctx, c, req.VolumeId, volumeInfoService)
+		originalVolumeID := req.VolumeId
+		vcHost, volumeManager, err := getVCenterAndVolumeManagerForVolumeID(ctx, c, req.VolumeId, volumeInfoService)
 		if err != nil {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to get volume manager for volume Id: %q. Error: %v", req.VolumeId, err)
@@ -1972,23 +1989,14 @@ func (c *controller) ControllerUnpublishVolume(ctx context.Context, req *csi.Con
 		}
 		// Block Volume.
 		volumeType = prometheus.PrometheusBlockVolumeType
-		var nodevm *cnsvsphere.VirtualMachine
-		// if node is not yet updated to run the release of the driver publishing Node VM UUID as Node ID
-		// look up Node by name
-		nodevm, err = c.nodeMgr.GetNodeVMByNameOrUUID(ctx, req.NodeId)
-		if err == node.ErrNodeNotFound {
-			log.Infof("Performing node VM lookup using node VM UUID: %q", req.NodeId)
-			nodevm, err = c.nodeMgr.GetNodeVMByUuid(ctx, req.NodeId)
-		}
+		nodevm, err := c.getVMForUnpublish(ctx, originalVolumeID, req.NodeId, vcHost)
 		if err != nil {
-			if err == cnsvsphere.ErrVMNotFound {
-				log.Infof("Virtual Machine for Node ID: %v is not present in the VC Inventory. "+
-					"Marking ControllerUnpublishVolume for Volume: %q as successful.", req.NodeId, req.VolumeId)
-				return &csi.ControllerUnpublishVolumeResponse{}, "", nil
-			} else {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-					"failed to find VirtualMachine for node:%q. Error: %v", req.NodeId, err)
-			}
+			return nil, csifault.CSIInternalFault, err
+		}
+		if nodevm == nil {
+			log.Infow("Saved VM reference no longer exists in its vCenter; completing unpublish",
+				"nodeID", req.NodeId, "volumeID", req.VolumeId)
+			return &csi.ControllerUnpublishVolumeResponse{}, "", nil
 		}
 		faultType, err = common.DetachVolumeUtil(ctx, volumeManager, nodevm, req.VolumeId)
 		if err != nil {
@@ -2056,6 +2064,14 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			}
 		}
 
+		// The volume type of a file volume follows from the volume id, so set it before anything can
+		// fail. Otherwise the failures below are reported in the expand volume metric with an unknown
+		// volume type.
+		isFileVolume := isVanillaFileVolume(ctx, req.VolumeId)
+		if isFileVolume {
+			volumeType = prometheus.PrometheusFileVolumeType
+		}
+
 		// Fetch vCenterHost, vCenterManager & volumeManager for given volume, based on VC configuration
 		vCenterManager = getVCenterManagerForVCenter(ctx, c)
 		vCenterHost, volumeManager, err = getVCenterAndVolumeManagerForVolumeID(ctx, c, req.VolumeId, volumeInfoService)
@@ -2064,26 +2080,62 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 				"failed to get vCenter/volume manager for volume Id: %q. Error: %v", req.VolumeId, err)
 		}
 
-		isOnlineExpansionSupported, err := vCenterManager.IsOnlineExtendVolumeSupported(ctx, vCenterHost)
-		if err != nil {
-			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to check if online expansion is supported due to error: %v", err)
+		// File volumes are NFS shares, not disks attached to a node, so they are validated separately
+		// (FSS gate, no online expansion check) and expanded through the same CNS ExpandVolume API.
+		if isFileVolume {
+			err = validateVanillaControllerExpandFileVolumeRequest(ctx, req,
+				commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.LegacyVsanFileShareExpansion))
+		} else {
+			var isOnlineExpansionSupported bool
+			isOnlineExpansionSupported, err = vCenterManager.IsOnlineExtendVolumeSupported(ctx, vCenterHost)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to check if online expansion is supported due to error: %v", err)
+			}
+			isOnlineExpansionEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+				common.OnlineVolumeExtend)
+			err = validateVanillaControllerExpandVolumeRequest(ctx, req, isOnlineExpansionEnabled,
+				isOnlineExpansionSupported)
 		}
-		isOnlineExpansionEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.OnlineVolumeExtend)
-		err = validateVanillaControllerExpandVolumeRequest(ctx, req, isOnlineExpansionEnabled, isOnlineExpansionSupported)
 		if err != nil {
 			msg := fmt.Sprintf("validation for ExpandVolume Request: %+v has failed. Error: %v",
 				logger.RedactCSIRequest(req), err)
 			log.Error(msg)
+			if isFileVolume {
+				// A rejected file volume expansion (flag off, FVS volume) is an expected
+				// Unimplemented response, and a malformed request is an invalid argument.
+				// Neither is an internal fault.
+				switch status.Code(err) {
+				case codes.Unimplemented:
+					return nil, csifault.CSIUnimplementedFault, err
+				case codes.InvalidArgument:
+					return nil, csifault.CSIInvalidArgumentFault, err
+				}
+			}
 			return nil, csifault.CSIInternalFault, err
 		}
-		volumeType = prometheus.PrometheusBlockVolumeType
+		if isFileVolume {
+			// CNS extend of a vSAN file share is confirmed to work from vCenter 9.0 only.
+			isFileShareExtendSupported, err := vCenterManager.IsvSANFileShareExtendSupported(ctx, vCenterHost)
+			if err != nil {
+				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+					"failed to check if expanding a vSAN file share volume is supported on vCenter due to error: %v",
+					err)
+			}
+			if !isFileShareExtendSupported {
+				return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+					"failed to expand volume: %q. Expanding a vSAN file share (RWX) volume requires vCenter 9.0 or later",
+					req.VolumeId)
+			}
+		} else {
+			volumeType = prometheus.PrometheusBlockVolumeType
+		}
 
 		volumeID := req.GetVolumeId()
 		volSizeBytes := int64(req.GetCapacityRange().GetRequiredBytes())
 		volSizeMB := int64(common.RoundUpSize(volSizeBytes, common.MbInBytes))
-		// Check if the volume contains CNS snapshots.
-		if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot) {
+		// Check if the volume contains CNS snapshots. CNS snapshots exist only for block volumes.
+		if !isFileVolume && commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.BlockVolumeSnapshot) {
 			isCnsSnapshotSupported, err := vCenterManager.IsCnsSnapshotSupported(ctx, vCenterHost)
 			if err != nil {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
@@ -2107,28 +2159,27 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			}
 		}
 
-		faultType, err = common.ExpandVolumeUtil(ctx, vCenterManager,
+		var expandedSizeMB int64
+		faultType, expandedSizeMB, err = common.ExpandVolumeUtilWithCapacity(ctx, vCenterManager,
 			vCenterHost, volumeManager, volumeID, volSizeMB, nil)
 		if err != nil {
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to expand volume %q to %d MB: %v", volumeID, volSizeMB, err)
 		}
 
-		// Always set nodeExpansionRequired to true, even if requested size is equal
-		// to current size. Volume expansion may succeed on CNS but external-resizer
-		// may fail to update API server. Requests are requeued in this case. Setting
-		// nodeExpandsionRequired to false marks PVC resize as finished which
-		// prevents kubelet from expanding the filesystem.
+		// For filesystem block volumes always set nodeExpansionRequired to true, even if requested size is
+		// equal to current size. Volume expansion may succeed on CNS but external-resizer may fail to
+		// update API server. Requests are requeued in this case. Setting nodeExpandsionRequired to false
+		// marks PVC resize as finished which prevents kubelet from expanding the filesystem.
 		// Ref: https://github.com/kubernetes-csi/external-resizer/blob/master/pkg/controller/controller.go#L335
-		nodeExpansionRequired := true
-		// Node expansion is not required for raw block volumes.
-		if _, ok := req.GetVolumeCapability().GetAccessType().(*csi.VolumeCapability_Block); ok {
-			nodeExpansionRequired = false
-		}
+		// It is false for raw block volumes, which have no filesystem to grow, and for file volumes: NFS
+		// shares grow on the vSAN file service side, and node expansion looks up a block device from the
+		// mount, so it would fail on NFS.
+		nodeExpansionRequired := isNodeExpansionRequired(isFileVolume, req.GetVolumeCapability())
 		log.Debugf("ControllerExpandVolumeInternal: returns %v as capacity and %v as NodeExpansionRequired",
-			int64(units.FileSize(volSizeMB*common.MbInBytes)), nodeExpansionRequired)
+			int64(units.FileSize(expandedSizeMB*common.MbInBytes)), nodeExpansionRequired)
 		resp := &csi.ControllerExpandVolumeResponse{
-			CapacityBytes:         int64(units.FileSize(volSizeMB * common.MbInBytes)),
+			CapacityBytes:         int64(units.FileSize(expandedSizeMB * common.MbInBytes)),
 			NodeExpansionRequired: nodeExpansionRequired,
 		}
 		return resp, "", nil

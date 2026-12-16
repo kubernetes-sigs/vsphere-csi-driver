@@ -46,6 +46,7 @@ import (
 // MockCOCommonInterface is a mock implementation of COCommonInterface
 type MockCOCommonInterface struct {
 	mock.Mock
+	podVMV2EnabledAtStartup bool
 }
 
 func (m *MockCOCommonInterface) ListPVCs(ctx context.Context, namespace string) []*corev1.PersistentVolumeClaim {
@@ -137,7 +138,7 @@ func (m *MockCOCommonInterface) GetNodeIDtoNameMap(ctx context.Context) (map[str
 }
 
 func (m *MockCOCommonInterface) IsPodVMV2EnabledAtStartup(ctx context.Context) bool {
-	return false
+	return m.podVMV2EnabledAtStartup
 }
 
 func (m *MockCOCommonInterface) GetNodeNameToHostMoIDMap(ctx context.Context) map[string]string {

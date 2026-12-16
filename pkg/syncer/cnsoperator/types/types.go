@@ -16,7 +16,11 @@ limitations under the License.
 
 package types
 
-import "time"
+import (
+	"time"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
+)
 
 const (
 	// CNSFinalizer is the finalizer on CNSNodeVmAttachment and CnsVolumeMetadata controllers
@@ -29,7 +33,7 @@ const (
 	// UsedByVMAnnotationPrefix is the prefix of the annotation written on a PVC when it is
 	// attached to a VM Service VM (full key: "cns.vmware.com/usedby-vm-<vm-instance-uuid>").
 	// Written by CnsNodeVMBatchAttachment on attach and removed on detach.
-	UsedByVMAnnotationPrefix = "cns.vmware.com/usedby-vm-"
+	UsedByVMAnnotationPrefix = attachintent.UsedByVMPrefix
 
 	// CNSVolumeFinalizer is the finalizer on Supervisor PVC created from Guest cluster
 	// and associated with Guest cluster PVC,

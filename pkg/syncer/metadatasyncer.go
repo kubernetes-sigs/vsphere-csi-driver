@@ -111,6 +111,11 @@ var (
 	// isSharedDiskEnabled is true if shared disks are supported on the supervisor cluster
 	isSharedDiskEnabled bool
 
+	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
+	// capability value read once at syncer startup. The syncer restarts through late enablement
+	// when the capability turns on, so no code path sees the value change mid-operation.
+	isAttachedDiskSnapshotProtectionEnabled bool
+
 	// cnsvolumeoperationrequestInitialSyncComplete tracks whether the initial cache sync
 	// for CnsVolumeOperationRequest informer is complete. This prevents quota double-counting
 	// during syncer restarts when existing CRs trigger AddFunc events. int32 is used to avoid
@@ -445,6 +450,12 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SupportsSnapServiceLocalProtection, "", "")
 		}
+		isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.SupportsAttachedDiskSnapshotProtection)
+		if !isAttachedDiskSnapshotProtectionEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+				clusterFlavor, common.SupportsAttachedDiskSnapshotProtection, "", "")
+		}
 		IsVsanFileVolumeServiceEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 			common.VsanFileVolumeService)
 		if !IsVsanFileVolumeServiceEnabled {
@@ -576,7 +587,8 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			return err
 		}
 
-		// Initialize supervisor cluser client.
+		// Keep the guest client for PV events and full-sync reconciliation.
+		metadataSyncer.guestClient = k8sClient
 		metadataSyncer.supervisorClient, err = k8s.NewSupervisorClient(ctx, restClientConfig)
 		if err != nil {
 			log.Errorf("Failed to create supervisorClient. Error: %+v", err)
@@ -826,12 +838,10 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	metadataSyncer.pvcLister = metadataSyncer.k8sInformerManager.GetPVCLister()
 	metadataSyncer.podLister = metadataSyncer.k8sInformerManager.GetPodLister()
 
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload &&
-		(metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSI_Backup_API) ||
-			metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.ImprovedVolumeVisibility)) {
-		// Initialize the VolumeAttachment informer and get the lister. This is needed
-		// for cbtsync (CSI_Backup_API) and for annotateSupervisorPVCsWithWorkloadType
-		// (ImprovedVolumeVisibility) to watch on VolumeAttachment resources.
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload ||
+		metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
+		// Full sync backfills attachment VM identity after upgrades. Supervisor
+		// CBT and workload-type reconciliation also reuse this informer.
 		metadataSyncer.k8sInformerManager.InitVolumeAttachmentInformer()
 		metadataSyncer.vaLister = metadataSyncer.k8sInformerManager.GetVolumeAttachmentLister()
 	}
@@ -3180,6 +3190,9 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+		// retire, set on a reconnect, drops the previous vCenter instance once everything has switched to the
+		// new one.
+		var retire func(context.Context)
 		newVCConfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, cfg)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to get VirtualCenterConfig. err=%v", err)
@@ -3196,28 +3209,42 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				log.Warnf("previous vCenter config for host %q not found during reload; forcing reconnect", metadataSyncer.host)
 			}
 			if configChanged {
-				// Verify if new configuration has valid credentials by connecting
-				// to vCenter. Proceed only if the connection succeeds, else return
-				// error.
-				newVC := &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
-				if err = newVC.Connect(ctx); err != nil {
+				// Connect with the new configuration, which also checks its credentials, and keep this
+				// connection: it becomes the instance the syncer uses. The current instance stays registered
+				// and connected until everything has switched over to the new one
+				// (ReplaceVirtualCenterInstance below), so an error on the way leaves the syncer as it was.
+				vcenter = &cnsvsphere.VirtualCenter{Config: newVCConfig, ClientMutex: &sync.Mutex{}}
+				if err = vcenter.Connect(ctx); err != nil {
 					return logger.LogNewErrorf(log,
 						"failed to connect to VirtualCenter host: %s using new credentials, Err: %+v",
 						newVCConfig.Host, err)
 				}
-			}
-
-			// If it's a VC host or VC credentials update, a new vCenter instance is created using the new
-			// config. Otherwise the cached instance is reused and only its Config field is updated.
-			log.Info("Obtaining vCenterInstance")
-			vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, configChanged)
-			if err != nil {
-				return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+			} else {
+				// Same host and credentials: the cached instance is reused and only its Config field is
+				// updated.
+				log.Info("Obtaining vCenterInstance")
+				vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, newVCConfig, false)
+				if err != nil {
+					return logger.LogNewErrorf(log, "failed to get VirtualCenter. err=%v", err)
+				}
 			}
 			vcenter.Config = newVCConfig
 			err := metadataSyncer.volumeManager.ResetManager(ctx, vcenter)
 			if err != nil {
+				if configChanged {
+					// Nothing uses the new connection yet; log it out so that a failed reload leaves no
+					// session open.
+					if err := vcenter.Disconnect(ctx); err != nil {
+						log.Warnf("failed to log out of the new vCenter connection: %v", err)
+					}
+				}
 				return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
+			}
+			if configChanged {
+				// Register the new instance before the syncer's host and configInfo name it, so that lookups
+				// by that host find it. The previous instance and host stay registered and connected until
+				// retire runs below.
+				retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, metadataSyncer.host)
 			}
 			volumeManager, err := volumes.GetManager(ctx, vcenter, nil, false, false, false,
 				metadataSyncer.clusterFlavor, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
@@ -3227,24 +3254,22 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 			metadataSyncer.volumeManager = volumeManager
 			storagepool.ResetVC(ctx, vcenter)
 
-			oldHost := metadataSyncer.host
 			// Full sync indexes its per-vCenter maps by host, so they must exist for the new host
 			// before it is used.
 			initFullSyncStateForHost(newVCConfig.Host)
 			metadataSyncer.host = newVCConfig.Host
-			if oldHost != newVCConfig.Host {
-				// The vCenter host changed and everything is switched over to the new host, unregister the
-				// previous host so that it does not stay registered.
-				if err = cnsvsphere.UnregisterVirtualCenterForHost(ctx, oldHost); err != nil {
-					log.Warnf("failed to unregister previous vCenter %q. err=%v", oldHost, err)
-				}
-			}
 		}
 		if cfg != nil {
 			// Update in place, as the controllers hold the same ConfigurationInfo pointer and look up the
 			// vCenter from it.
 			metadataSyncer.configInfo.SetCfg(cfg)
 			log.Infof("updated metadataSyncer.configInfo")
+		}
+		if retire != nil {
+			// Everything, including configInfo, which the CnsOperator controllers build their vCenter config
+			// from, now names the new instance. Drop the previous host's entry if the host changed, and log
+			// the previous instance out.
+			retire(ctx)
 		}
 	}
 	return nil
@@ -3578,17 +3603,16 @@ func pvAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		return
 	}
 
-	vsUID, ok := pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID]
-	if !ok {
-		// Not a linked clone volume, nothing to do
+	if pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID] == "" {
 		return
 	}
-	err := metadataSyncer.coCommonInterface.UpdatePersistentVolumeLabel(ctx, pv.Name,
-		common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID, vsUID)
+	namespace, err := cnsconfig.GetSupervisorNamespace(ctx)
 	if err != nil {
-		log.Errorf("PVAdded: Error updating PV label with key: %s, value: %s error: %v",
-			common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID, vsUID, err)
-		return
+		log.Warnf("PVAdded: cannot verify fallback for PV %s: %v", pv.Name, err)
+	}
+	if err := protectGuestLinkedCloneSnapshot(ctx, metadataSyncer.guestClient, metadataSyncer.supervisorClient,
+		namespace, pv); err != nil {
+		log.Warnf("PVAdded: %v", err)
 	}
 }
 

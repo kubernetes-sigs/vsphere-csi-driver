@@ -56,6 +56,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -71,12 +72,7 @@ import (
 var (
 	backOffDuration         map[types.NamespacedName]time.Duration
 	backOffDurationMapMutex = sync.Mutex{}
-	// Per volume lock for concurrent access to PVCs.
-	// Keys are strings representing namespace + PVC name.
-	// Values are individual sync.Mutex locks that need to be held
-	// to make updates to the PVC on the API server.
-	VolumeLock            *sync.Map
-	isCSIBackupAPIEnabled bool
+	isCSIBackupAPIEnabled   bool
 )
 
 const (
@@ -169,15 +165,24 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		}
 	}
 
+	// cryptoClient reads from the apiserver directly, so that it does not depend on the
+	// manager's cache having informers for the objects it looks up.
+	cryptoClient, err := crypto.NewClientWithConfig(ctx, restClientConfig)
+	if err != nil {
+		log.Errorf("Creating crypto client failed. Err: %v", err)
+		return err
+	}
+
 	recorder := eventBroadcaster.NewRecorder(mgr.GetScheme(), v1.EventSource{Component: cnsoperatorapis.GroupName})
 	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, cnsOperatorClient,
-		recorder, cbtClient))
+		recorder, cbtClient, cryptoClient))
 }
 
 func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 	volumeManager volumes.Manager, vmOperatorClient client.Client,
 	cnsOperatorClient client.Client,
-	recorder record.EventRecorder, cbtClient client.Client) reconcile.Reconciler {
+	recorder record.EventRecorder, cbtClient client.Client,
+	cryptoClient crypto.Client) reconcile.Reconciler {
 	return &Reconciler{client: mgr.GetClient(),
 		scheme:     mgr.GetScheme(),
 		configInfo: configInfo, volumeManager: volumeManager,
@@ -185,6 +190,7 @@ func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 		cnsOperatorClient: cnsOperatorClient,
 		recorder:          recorder,
 		cbtClient:         cbtClient,
+		cryptoClient:      cryptoClient,
 		instanceLock:      sync.Map{}}
 }
 
@@ -208,7 +214,6 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 		return err
 	}
 
-	VolumeLock = &sync.Map{}
 	backOffDuration = make(map[types.NamespacedName]time.Duration)
 	return nil
 }
@@ -227,6 +232,8 @@ type Reconciler struct {
 	// cbtClient is set when isCSIBackupAPIEnabled (CSI_Backup_API FSS on); used for
 	// namespace-scoped CBTConfig lookups before batch attach.
 	cbtClient client.Client
+	// cryptoClient is used to tell whether the storage policy backing a PVC's volume encrypts.
+	cryptoClient crypto.Client
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
 	instanceLock sync.Map
@@ -303,7 +310,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	}
 
 	// Get the VM object for the given UUID.
-	vm, err := getVmObject(batchAttachCtx, r.client, r.configInfo, instance)
+	vm, err := getVmObject(batchAttachCtx, r.vmOperatorClient, r.configInfo, instance)
 	if err != nil {
 		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 	}
@@ -501,15 +508,17 @@ func (r *Reconciler) skipAttachesBlockedByFailedDetaches(ctx context.Context,
 		return
 	}
 
+	// failedDetaches is keyed by the VM's IDs; volumesToAttach has the IDs as the PV handles spell
+	// them. Both are compared in canonical form.
 	failedIDs := make(map[string]bool, len(failedDetaches))
 	for volumeID := range failedDetaches {
-		failedIDs[volumeID] = true
+		failedIDs[common.CanonicalVolumeID(volumeID)] = true
 	}
 	for _, pvc := range slices.Sorted(maps.Keys(volumesToAttach)) {
 		volumeID := volumesToAttach[pvc]
 		blocking := ""
-		if failedIDs[volumeID] {
-			blocking = volumeID
+		if canonicalID := common.CanonicalVolumeID(volumeID); failedIDs[canonicalID] {
+			blocking = canonicalID
 		} else if target, ok := specBackingOfPVC(instance, pvc); ok {
 			blocking = failedDiskInSlot(target, failedIDs, attachedFCDs)
 		}
@@ -755,7 +764,7 @@ func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 
 	found := false
 	for _, entry := range instance.Status.VolumeStatus {
-		if entry.PersistentVolumeClaim.CnsVolumeID != volumeID {
+		if !common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID) {
 			continue
 		}
 		found = true
@@ -850,7 +859,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 
 	// Build the batch attach request. A PVC that cannot be found is left out, with its error recorded
 	// in its status, so the other volumes are still attached.
-	batch := constructBatchAttachRequest(ctx, volumesToAttach, instance)
+	batch := constructBatchAttachRequest(ctx, r.cryptoClient, volumesToAttach, instance)
 	pvcsInAttachList, volumeIdsInAttachList, batchAttachRequest, unresolvedPVCs := batch.pvcsInSpec,
 		batch.volumeIdsInSpec, batch.batchAttachRequest, batch.unresolvedPVCs
 	var unresolvedErr error
@@ -891,7 +900,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	// per PVC (see addPvcFinalizer), so PVCs are processed concurrently (up to
 	// maxConcurrentPVCFinalizers at a time) to keep this from scaling linearly
 	// with the number of disks attached to a VM. Each PVC holds its own
-	// VolumeLock and the API calls are independent, so this is safe.
+	// PVC lock and the API calls are independent, so this is safe.
 	type attachStatusResult struct {
 		volumeName   string
 		pvcName      string
@@ -905,7 +914,8 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	var wg sync.WaitGroup
 
 	for _, result := range batchAttachResult {
-		pvcName, ok := volumeIdsInAttachList[result.VolumeID]
+		// volumeIdsInAttachList is keyed canonically; CNS may return the ID in the spelling it was sent.
+		pvcName, ok := volumeIdsInAttachList[common.CanonicalVolumeID(result.VolumeID)]
 		if !ok {
 			log.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 			return fmt.Errorf("CNS returned a result for volume %s that does not map to a PVC in spec.volumes",

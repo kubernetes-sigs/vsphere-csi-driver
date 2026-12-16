@@ -364,7 +364,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.7
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.8
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -436,7 +436,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
         - name: csi-resizer
-          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v2.2.0_vmware.1
+          image: localhost:5000/vmware/kubernetes-csi_external-resizer/kubernetes-csi_external-resizer:v2.3.1_vmware.1
           imagePullPolicy: IfNotPresent
           args:
             - --v=4
@@ -449,7 +449,6 @@ spec:
             - "--leader-election-lease-duration=120s"
             - "--leader-election-renew-deadline=60s"
             - "--leader-election-retry-period=30s"
-            - "--feature-gates=RecoverVolumeExpansionFailure=false"
           env:
             - name: ADDRESS
               value: /csi/csi.sock
@@ -681,7 +680,6 @@ data:
   "workload-domain-isolation": "false"
   "sv-pvc-snapshot-protection-finalizer": "true"
   "sv-pvc-snapshot-finalizer-cluster-deletion-cleanup": "true" # Supervisor removes CNS finalizers on VKS cluster deletion; pvCSI adds them only when this is enabled
-  "linked-clone-full-clone-fallback": "false" # When true, create a full clone if CNS rejects a linked clone as not supported; otherwise the request fails
   "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "improved-volume-visibility": "true"
   "vks-register-volume": "false"
@@ -889,6 +887,33 @@ webhooks:
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail
+  - name: mutation-virtualmachine.csi.vsphere.vmware.com
+    clientConfig:
+      service:
+        name: vmware-system-csi-webhook-service
+        namespace: vmware-system-csi
+        path: "/mutate-virtualmachine"
+    rules:
+      - apiGroups:   ["vmoperator.vmware.com"]
+        apiVersions: ["v1alpha6"]
+        operations:  ["UPDATE"]
+        resources:   ["virtualmachines"]
+        scope:       "Namespaced"
+    # pvCSI writes v1alpha2. Equivalent converts the request to v1alpha6 for this webhook.
+    matchPolicy: Equivalent
+    # Only pvCSI updates of VKS node VMs reach the webhook. VM Service VM updates never do.
+    matchConditions:
+      - name: pvcsi-caller
+        expression: "request.userInfo.username.startsWith('system:serviceaccount:') && request.userInfo.username.endsWith('-pvcsi')"
+      - name: vks-node-vm
+        expression: "has(object.metadata.labels) && ('capw.vmware.com/cluster.role' in object.metadata.labels || 'capv.vmware.com/cluster.role' in object.metadata.labels)"
+    # Called again after vm-operator's webhook fills in the default disk mode.
+    reinvocationPolicy: IfNeeded
+    sideEffects: None
+    admissionReviewVersions: ["v1"]
+    # Any failure leaves the volume in its default mode, which still allows snapshots.
+    failurePolicy: Ignore
+    timeoutSeconds: 5
 ---
 kind: ClusterRole
 apiVersion: rbac.authorization.k8s.io/v1
@@ -906,6 +931,9 @@ rules:
     verbs: ["get", "list"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattributesclasses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["encryption.vmware.com"]
     resources: ["encryptionclasses"]

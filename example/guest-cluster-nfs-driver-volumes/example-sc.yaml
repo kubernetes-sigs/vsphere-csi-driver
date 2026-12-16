@@ -11,8 +11,10 @@
 #   and detaching existing volumes keeps working. Cloning also needs it enabled when the
 #   vsphere-csi-controller pods start (see example-pvc-clone.yaml).
 # - The vsphere-csi-controller container creates and deletes each volume's directory by mounting
-#   the export itself, so it runs as root with the SYS_ADMIN capability. The pvcsi manifests under
-#   manifests/guestcluster/ grant that to the controller container (and to no other container).
+#   the export itself, so it runs as root with the SYS_ADMIN capability and an unconfined AppArmor
+#   profile (it is not privileged). The pvcsi manifests under manifests/guestcluster/ grant that to
+#   the controller container (and to no other container). Without the unconfined profile, volume
+#   creation fails with "mount.nfs: access denied by server" even if the export allows the client.
 # - The NFS server must export the share to the guest cluster nodes and to the controller pod.
 # - Use ReadWriteMany or ReadOnlyMany PVCs only.
 apiVersion: storage.k8s.io/v1

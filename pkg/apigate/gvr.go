@@ -26,6 +26,7 @@ import (
 	snapshotmetadatav1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	vmoperatorv1alpha2 "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	vmoperatorv1alpha5 "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
+	vmoperatorv1alpha6 "github.com/vmware-tanzu/vm-operator/api/v1alpha6"
 	byokv1 "github.com/vmware-tanzu/vm-operator/external/byok/api/v1alpha1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ccV1beta2 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -81,6 +82,8 @@ var (
 	VirtualMachinesV1alpha2GVR = vmoperatorv1alpha2.GroupVersion.WithResource("virtualmachines")
 	// VirtualMachinesV1alpha5GVR is the v1alpha5 VirtualMachine resource.
 	VirtualMachinesV1alpha5GVR = vmoperatorv1alpha5.GroupVersion.WithResource("virtualmachines")
+	// VirtualMachinesV1alpha6GVR is the v1alpha6 VirtualMachine resource.
+	VirtualMachinesV1alpha6GVR = vmoperatorv1alpha6.GroupVersion.WithResource("virtualmachines")
 	// VirtualMachineSnapshotsV1alpha5GVR is the v1alpha5 VirtualMachineSnapshot resource.
 	VirtualMachineSnapshotsV1alpha5GVR = vmoperatorv1alpha5.GroupVersion.WithResource("virtualmachinesnapshots")
 	// EncryptionClassesV1alpha1GVR is the v1alpha1 EncryptionClass resource.

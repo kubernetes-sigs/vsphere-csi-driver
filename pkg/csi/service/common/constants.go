@@ -158,6 +158,11 @@ const (
 	// AttributeVmUUID is the vmUUID to which volume is attached to.
 	AttributeVmUUID = "vmUUID"
 
+	// AttributeVmMoRef and AttributeVCenterInstanceUUID identify the VM used at
+	// attach time even when vCenter can no longer find it by UUID.
+	AttributeVmMoRef             = "vmMoRef"
+	AttributeVCenterInstanceUUID = "vCenterInstanceUUID"
+
 	// AttributeFakeAttached is the flag that indicates if a volume is fake
 	// attached.
 	AttributeFakeAttached = "fake-attach"
@@ -480,9 +485,11 @@ const (
 	//
 	// Whoever decides from the linked clone annotation whether a volume is a linked clone must also check this one:
 	// CreateVolume (retries), full sync (CnsVolumeInfo.IsLinkedClone), pvCSI (the linked clone attribute of the PV) and
-	// the supervisor webhook that refuses to expand a linked clone PVC do. The guest cluster webhooks, which refuse to
-	// expand a linked clone PVC or to create a linked clone from a snapshot of one, read the guest PVC: it does not have
-	// this annotation, so they still treat these full clones as linked clones: a known limitation.
+	// the webhooks that refuse to expand a linked clone PVC, or to create a linked clone from a snapshot of one, do.
+	//
+	// pvCSI mirrors the supervisor record to the guest PVC at provisioning and during full sync.
+	// Guest full sync also marks historical PVs that still carry a linked-clone source attribute.
+	// The PVC webhooks reserve this annotation for CSI. Strip it from exported PVCs before restoring them.
 	AnnKeyLinkedCloneFallback = "csi.vsphere.volume/linked-clone-fallback"
 
 	// AnnKeyGuestCluster is the guest cluster annotation containing JSON with cluster info, PVC name and namespace
@@ -688,12 +695,9 @@ const (
 	LinkedCloneSupport = "supports_FCD_linked_clone"
 	// LinkedCloneSupportFSS is an FSS for LinkedClone support in pvcsi
 	LinkedCloneSupportFSS = "linked-clone-support"
-	// LinkedCloneFullCloneFallback is a supervisor (cns-csi) FSS that lets CSI create a full clone of the snapshot when
-	// CNS rejects a linked clone as not supported. It is off by default: the supervisor manifests set it to false, and
-	// a ConfigMap without the key has it off, like any other missing FSS. When it is off, the request fails as it did
-	// before the fallback existed. Switching it off again only stops new fallbacks: a PVC that already fell back keeps
-	// its record (AnnKeyLinkedCloneFallback), which CreateVolume retries, full sync and pvCSI still honor.
-	LinkedCloneFullCloneFallback = "linked-clone-full-clone-fallback"
+	// SupportsCnsLinkedCloneNotSupportedFault gates new full-clone fallbacks when CNS returns the typed fault.
+	// CSI continues to honor previously recorded fallback decisions when the capability is disabled.
+	SupportsCnsLinkedCloneNotSupportedFault = "supports_cns_linked_clone_not_supported_fault"
 	// VsanFileVolumeService is the WCP capability for provisioning file volumes using the vSAN file service architecture.
 	VsanFileVolumeService = "supports_vsan_fileservice"
 	// VsanFileVolumeServiceSupportFSS is the PVCSI FSS paired with VsanFileVolumeService on the supervisor.
@@ -833,11 +837,21 @@ const (
 	// Snap Service local protection is supported by the Supervisor.
 	SupportsSnapServiceLocalProtection = "supports_snap_service_local_protection"
 
+	// SupportsAttachedDiskSnapshotProtection is the WCP capability that indicates whether
+	// the Supervisor supports attached-disk snapshot protection. Each CSI process reads it
+	// once at startup and restarts through late enablement when it turns on.
+	SupportsAttachedDiskSnapshotProtection = "supports_attached_disk_snapshot_protection"
+
 	// VKSRegisterVolume is the guest-cluster FSS that gates the VKSRegisterVolume
 	// operator. Requires the flag to be true in both the guest PVCSI ConfigMap and the
 	// Supervisor csi-feature-states ConfigMap (two-ConfigMap gating, not associated with
 	// any WCP capability — deliberately absent from WCPFeatureStateAssociatedWithPVCSI).
 	VKSRegisterVolume = "vks-register-volume"
+
+	// LegacyVsanFileShareExpansion is a CSI-only FSS that gates volume expansion of legacy vSAN file
+	// share (CNS file volume, "file:<uuid>") RWX volumes in the vanilla driver. It does not apply to
+	// the new File Volume Service (FVS) volumes. Not associated with any WCP capability.
+	LegacyVsanFileShareExpansion = "legacy-vsan-file-share-expansion"
 )
 
 var WCPFeatureStates = map[string]struct{}{
@@ -848,6 +862,7 @@ var WCPFeatureStates = map[string]struct{}{
 	VolFromSnapshotOnTargetDs:               {},
 	SharedDiskFss:                           {},
 	LinkedCloneSupport:                      {},
+	SupportsCnsLinkedCloneNotSupportedFault: {},
 	WCPMobilityNonDisruptiveImport:          {},
 	WCPVMServiceVMSnapshots:                 {},
 	BYOKEncryption:                          {},
@@ -863,6 +878,7 @@ var WCPFeatureStates = map[string]struct{}{
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
 }
 
@@ -873,6 +889,7 @@ var WCPFeatureStates = map[string]struct{}{
 var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	WorkloadDomainIsolation:                 {},
 	LinkedCloneSupport:                      {},
+	SupportsCnsLinkedCloneNotSupportedFault: {},
 	MultipleClustersPerVsphereZone:          {},
 	WCPVMServiceVMSnapshots:                 {},
 	BYOKEncryption:                          {},
@@ -887,6 +904,7 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
+	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
 }
 

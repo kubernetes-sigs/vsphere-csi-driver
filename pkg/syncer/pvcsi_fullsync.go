@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -594,6 +594,12 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 		return err
 	}
 
+	var verifiedLinkedClones, failedLinkedClones int
+	defer func() {
+		log.Infof("FullSync: verified or reconciled %d guest linked clone volumes, %d failed",
+			verifiedLinkedClones, failedLinkedClones)
+	}()
+
 	for _, pv := range pvList {
 		if pv.Spec.ClaimRef != nil && pv.Status.Phase == v1.VolumeBound {
 			svPVC, err := metadataSyncer.supervisorClient.CoreV1().PersistentVolumeClaims(supervisorNamespace).
@@ -604,6 +610,22 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				log.Error(msg)
 				continue
 			}
+			if pv.Spec.CSI.VolumeAttributes[common.AttributeDiskType] == common.DiskTypeBlockVolume {
+				pvc, err := metadataSyncer.pvcLister.PersistentVolumeClaims(pv.Spec.ClaimRef.Namespace).
+					Get(pv.Spec.ClaimRef.Name)
+				if err == nil {
+					var verified bool
+					verified, err = reconcileGuestLinkedCloneFallback(ctx, metadataSyncer.guestClient, pvc, pv, svPVC)
+					if verified {
+						verifiedLinkedClones++
+					}
+				}
+				if err != nil && !apierrors.IsNotFound(err) {
+					failedLinkedClones++
+					log.Warnf("FullSync: could not reconcile linked clone metadata for guest PV %q: %v", pv.Name, err)
+				}
+			}
+
 			// Add label to Supervisor PVC that contains guest cluster details, if not present already.
 			key := fmt.Sprintf("%s/%s", metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
 				metadataSyncer.configInfo.GetCfg().GC.ClusterDistribution)
@@ -675,8 +697,11 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 // and returns false if their labels are not deeply equal.
 func compareCnsVolumeMetadatas(guestObject *cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec,
 	supervisorObject *cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec) bool {
-	return reflect.DeepEqual(guestObject.Labels, supervisorObject.Labels) &&
-		reflect.DeepEqual(guestObject.ClusterDistribution, supervisorObject.ClusterDistribution)
+	// maps.Equal treats a nil map and an empty map as equal. reflect.DeepEqual does not, and a
+	// nil/empty mismatch would be reported as stale on every full sync even though the patch
+	// is a no-op (Labels is omitempty, so both serialize to the same JSON).
+	return maps.Equal(guestObject.Labels, supervisorObject.Labels) &&
+		guestObject.ClusterDistribution == supervisorObject.ClusterDistribution
 }
 
 // isReadyVolumeSnapshotContent checks if a VolumeSnapshotContent is ready to be processed.

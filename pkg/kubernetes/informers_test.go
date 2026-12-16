@@ -271,3 +271,24 @@ func TestInitPodInformerStripsManagedFields(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Nil(t, pod.ManagedFields, "managedFields are stripped from the cached Pod")
 }
+
+func TestInformerSyncedAccessorsReportTheSharedInformers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := testclient.NewClientset()
+	im := NewInformerFromFactory(ctx, client, k8sinformers.NewSharedInformerFactory(client, 0))
+
+	// Before the factory is started, the informers report that they have not synced.
+	assert.False(t, im.PVCInformerSynced()())
+	assert.False(t, im.PVInformerSynced()())
+
+	noop := func(interface{}) {}
+	noopUpdate := func(interface{}, interface{}) {}
+	assert.NoError(t, im.AddPVCListener(ctx, noop, noopUpdate, noop))
+	assert.NoError(t, im.AddPVListener(ctx, noop, noopUpdate, noop))
+	if !assert.NotNil(t, im.Listen()) {
+		return
+	}
+	assert.True(t, im.PVCInformerSynced()())
+	assert.True(t, im.PVInformerSynced()())
+}

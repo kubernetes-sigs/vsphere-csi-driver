@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	triggercsifullsyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsoperator/triggercsifullsync/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 const (
@@ -659,7 +660,7 @@ func checkVmStorageCompliance(storagePolicy string) bool {
 	defer cancel()
 	cmd := govcLoginCmd()
 	cmd += fmt.Sprintf("govc storage.policy.info -c -s %s;", storagePolicy)
-	framework.Logf("Running command: %s", cmd)
+	framework.Logf("Running command: %s", logsafe.Cmd(cmd))
 	result, err := exec.Command("/bin/bash", "-c", cmd).Output()
 	framework.Logf("res is: %v", result)
 	return strings.Contains(err.Error(), "object references is empty")

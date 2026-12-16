@@ -19,6 +19,7 @@ package vsphere
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/vmware/govmomi/cns"
@@ -65,6 +66,9 @@ type VirtualCenterManager interface {
 	// IsCnsTransactionSupported checks if cns transaction is supported
 	// or not on the vCenter Host.
 	IsCnsTransactionSupported(ctx context.Context, host commontypes.FQDN) (bool, error)
+	// IsvSANFileShareExtendSupported checks if CNS extend of a vSAN file share (file:<uuid>) volume
+	// is supported or not on the vCenter Host.
+	IsvSANFileShareExtendSupported(ctx context.Context, host commontypes.FQDN) (bool, error)
 }
 
 var (
@@ -147,13 +151,10 @@ func (m *defaultVirtualCenterManager) UnregisterVirtualCenter(ctx context.Contex
 		}
 		return err
 	}
-	if err = vc.DisconnectPbm(ctx); err != nil {
-		log.Warnf("failed to disconnect VC pbm %s, couldn't unregister", host)
-	}
+	// Disconnect logs out and clears every client, including PBM and CNS, under ClientMutex.
 	if err = vc.Disconnect(ctx); err != nil {
-		log.Warnf("failed to disconnect VC %s, couldn't unregister", host)
+		log.Warnf("failed to log out of VC %s: %v", host, err)
 	}
-	vc.DisconnectCns(ctx)
 	m.virtualCenters.Delete(host)
 	log.Infof("Successfully unregistered VC %s", host)
 	return nil
@@ -194,7 +195,10 @@ func (m *defaultVirtualCenterManager) IsOnlineExtendVolumeSupported(ctx context.
 		log.Errorf("Failed to get vCenter. Err: %v", err)
 		return false, err
 	}
-	vCenterVersion := vcenter.Client.Version
+	vCenterVersion, ok := vcenter.ClientVersion()
+	if !ok {
+		return false, fmt.Errorf("vCenter %q has no active client, cannot determine its version", host)
+	}
 	if vCenterVersion != cns.ReleaseVSAN67u3 && vCenterVersion != cns.ReleaseVSAN70 &&
 		vCenterVersion != cns.ReleaseVSAN70u1 {
 		return true, nil
@@ -248,5 +252,30 @@ func (m *defaultVirtualCenterManager) IsCnsTransactionSupported(ctx context.Cont
 		return true, nil
 	}
 	log.Infof("CNS Transaction feature is not supported on vCenter version %q", vcVersion)
+	return false, nil
+}
+
+// IsvSANFileShareExtendSupported checks if CNS extend of a vSAN file share volume is supported or not.
+// It is confirmed to work from vCenter 9.0; earlier versions are not verified, so they are treated as unsupported.
+func (m *defaultVirtualCenterManager) IsvSANFileShareExtendSupported(ctx context.Context,
+	host commontypes.FQDN) (bool, error) {
+	log := logger.GetLogger(ctx)
+
+	// Get VC instance.
+	vcenter, err := m.GetVirtualCenter(ctx, host)
+	if err != nil {
+		log.Errorf("Failed to get vCenter. Err: %v", err)
+		return false, err
+	}
+	vcVersion := vcenter.Client.ServiceContent.About.Version
+	isvSphere90orAbove, err := IsvSphereVersion90orAbove(ctx, vcenter.Client.ServiceContent.About)
+	if err != nil {
+		return false, logger.LogNewErrorf(log, "Error while checking the vSphere Version %q , Err= %+v",
+			vcVersion, err)
+	}
+	if isvSphere90orAbove {
+		return true, nil
+	}
+	log.Infof("Expanding a vSAN file share volume is not supported on vCenter version %q", vcVersion)
 	return false, nil
 }

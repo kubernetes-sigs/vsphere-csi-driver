@@ -454,6 +454,25 @@ func GetVMFromVcenter(ctx context.Context, nodeUUID string,
 	return nil, cnsvsphere.ErrVMNotFound
 }
 
+func GetConnectedVirtualCenter(ctx context.Context,
+	configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualCenter, error) {
+	log := logger.GetLogger(ctx)
+	vcconfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
+	var vcenter *cnsvsphere.VirtualCenter
+	if err == nil {
+		vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	}
+	if err != nil {
+		log.Errorf("failed to get virtual center instance with error: %v", err)
+		return nil, err
+	}
+	if err = vcenter.Connect(ctx); err != nil {
+		log.Errorf("failed to connect to VC with error: %v", err)
+		return nil, err
+	}
+	return vcenter, nil
+}
+
 // GetDatacenterObjectList returns the list datacenters on the vCenter.
 func GetDatacenterObjectList(ctx context.Context,
 	configInfo *config.ConfigurationInfo) ([]cnsvsphere.Datacenter, error) {
@@ -465,18 +484,8 @@ func GetDatacenterObjectList(ctx context.Context,
 		return nil, err
 	}
 
-	vcconfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
-	var vcenter *cnsvsphere.VirtualCenter
-	if err == nil {
-		vcenter, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
-	}
+	vcenter, err := GetConnectedVirtualCenter(ctx, configInfo)
 	if err != nil {
-		log.Errorf("failed to get virtual center instance with error: %v", err)
-		return nil, err
-	}
-	err = vcenter.Connect(ctx)
-	if err != nil {
-		log.Errorf("failed to connect to VC with error: %v", err)
 		return nil, err
 	}
 	datacenterList := make([]cnsvsphere.Datacenter, 0)

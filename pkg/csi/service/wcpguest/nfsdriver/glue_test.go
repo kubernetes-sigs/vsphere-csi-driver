@@ -350,9 +350,10 @@ func TestNodePublishGuestVolumeDerivesLocationFromHandle(t *testing.T) {
 	require.Equal(t, "10.0.0.2:/other", m.MountPoints[2].Device)
 }
 
-// A dynamically provisioned volume is mounted exactly as before: from the context CreateVolume
-// returned, which the PersistentVolume carries along with the provisioner's own attribute. Its
-// handle names the same location.
+// A dynamically provisioned volume is mounted from the context CreateVolume returned, which the
+// PersistentVolume carries along with the provisioner's own attribute, and both node paths mount
+// the location its handle names. A subDir template without ${pv.metadata.name} gets the PV name
+// appended (UBMCNS-2869), so the directory is <namespace>/<pvc name>/<pv name>.
 func TestNodePublishGuestVolumeDynamicVolumeIsUnchanged(t *testing.T) {
 	cs, _ := newTestControllerServer(t)
 	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
@@ -381,7 +382,7 @@ func TestNodePublishGuestVolumeDynamicVolumeIsUnchanged(t *testing.T) {
 		_, err = newTestNodeServer(t, m).NodePublishGuestVolume(context.Background(),
 			staticPublishRequest(filepath.Join(t.TempDir(), "target"), resp.Volume.VolumeId, attrs))
 		require.NoError(t, err)
-		require.Equal(t, "10.0.0.1:/exports/ns/claim", m.MountPoints[0].Device)
+		require.Equal(t, "10.0.0.1:/exports/ns/claim/pvc-1", m.MountPoints[0].Device)
 		require.Equal(t, viaVendored.MountPoints[0].Device, m.MountPoints[0].Device)
 		require.Equal(t, viaVendored.MountPoints[0].Opts, m.MountPoints[0].Opts)
 	}

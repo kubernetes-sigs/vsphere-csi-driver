@@ -53,6 +53,7 @@ import (
 	admissionapi "k8s.io/pod-security-admission/api"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/migration/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 var _ = ginkgo.Describe("[csi-vcp-mig] VCP to CSI migration syncer tests", ginkgo.Label(p1,
@@ -1897,12 +1898,12 @@ func createDir(ctx context.Context, path string, host string) error {
 	addr := ip + ":" + portNum
 
 	sshCmd := fmt.Sprintf("mkdir -p %s", path)
-	framework.Logf("Invoking command '%v' on ESX host %v", sshCmd, host)
+	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
 
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", sshCmd, err)
+		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)
 	}
 	return nil
 }
@@ -1930,11 +1931,11 @@ func createVmdk(ctx context.Context, host string, size string, objType string, d
 
 	vmdkPath := fmt.Sprintf("%s/test-%v-%v.vmdk", dir, time.Now().UnixNano(), rand.Intn(1000))
 	sshCmd := fmt.Sprintf("vmkfstools -c %s -d %s -W %s %s", size, diskFormat, objType, vmdkPath)
-	framework.Logf("Invoking command '%v' on ESX host %v", sshCmd, host)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		return vmdkPath, fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", sshCmd, err)
+		return vmdkPath, fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)
 	}
 	return vmdkPath, nil
 }
@@ -1946,11 +1947,11 @@ func deleteVmdk(ctx context.Context, host string, vmdkPath string) error {
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	addr := ip + ":" + portNum
 	sshCmd := fmt.Sprintf("rm -f %s", vmdkPath)
-	framework.Logf("Invoking command '%v' on ESX host %v", sshCmd, host)
-	result, err := fssh.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
+	framework.Logf("Invoking command '%v' on ESX host %v", logsafe.Cmd(sshCmd), host)
+	result, err := logsafe.SSH(ctx, sshCmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", sshCmd, err)
+		return fmt.Errorf("couldn't execute command: '%s' on ESX host: %v", logsafe.Cmd(sshCmd), err)
 	}
 	return nil
 }

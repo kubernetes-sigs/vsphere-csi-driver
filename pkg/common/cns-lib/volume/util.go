@@ -68,9 +68,10 @@ type BatchAttachResult struct {
 	FaultType string
 }
 
-func validateManager(ctx context.Context, m *defaultManager) error {
+// validateManager checks the VirtualCenter an operation loaded from its manager with vc().
+func validateManager(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	log := logger.GetLogger(ctx)
-	if m.virtualCenter == nil {
+	if vc == nil {
 		return logger.LogNewError(log, "virtual Center connection not established")
 	}
 	return nil
@@ -189,8 +190,21 @@ func IsDiskAttachedToVMs(ctx context.Context, volumeID string, vms []*cnsvsphere
 // volume.Metadata.EntityMetadata.ClusterID with value from
 // volume.Metadata.ContainerCluster.ClusterId. This is required to make
 // driver code compatible to vSphere 67 release.
-func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.CnsQueryResult) *cnstypes.CnsQueryResult {
-	if m.virtualCenter.Client.Version == cns.ReleaseVSAN67u3 {
+//
+// The vCenter version is read through ClientVersion because the client can be gone by the time a
+// long query returns (Disconnect on SIGTERM or a configuration reload). The version is then
+// unknown, and on 6.7u3 returning the result unchanged would hand callers entities with an empty
+// ClusterID that look valid, so it returns an error and the caller retries on the new connection.
+//
+// vc is the VirtualCenter the query ran against, as the caller loaded it with defaultManager.vc().
+func updateQueryResult(ctx context.Context, vc *cnsvsphere.VirtualCenter, res *cnstypes.CnsQueryResult) (
+	*cnstypes.CnsQueryResult, error) {
+	version, hasClient := vc.ClientVersion()
+	if !hasClient {
+		return nil, fmt.Errorf("vCenter %q has no active client after the query returned, "+
+			"cannot tell whether the result needs its cluster ID populated", vc.Config.Host)
+	}
+	if version == cns.ReleaseVSAN67u3 {
 		log := logger.GetLogger(ctx)
 		for volumeIndex, volume := range res.Volumes {
 			for metadataIndex, metadata := range volume.Metadata.EntityMetadata {
@@ -204,7 +218,7 @@ func updateQueryResult(ctx context.Context, m *defaultManager, res *cnstypes.Cns
 			res.Volumes[volumeIndex] = volume
 		}
 	}
-	return res
+	return res, nil
 }
 
 // setupConnection connects to CNS and updates VSphereUser to session user.
@@ -564,7 +578,8 @@ func getPendingCreateSnapshotTaskFromMap(ctx context.Context, snapshotName strin
 // validateVolumeCapacity queries the CNS volume and validates the returned size with
 // input size.
 // Returns true if the volume capacity is greater than or equal to the input size.
-func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID string, size int64) bool {
+func validateVolumeCapacity(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter,
+	volumeID string, size int64) bool {
 	log := logger.GetLogger(ctx)
 	queryFilter := cnstypes.CnsQueryFilter{
 		VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeID}},
@@ -574,7 +589,7 @@ func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID str
 			string(cnstypes.QuerySelectionNameTypeBackingObjectDetails),
 		},
 	}
-	queryResult, queryAllVolumeErr := m.QueryAllVolume(ctx, queryFilter, querySelection)
+	queryResult, queryAllVolumeErr := m.queryAllVolume(ctx, vc, queryFilter, querySelection)
 	if queryAllVolumeErr != nil {
 		log.Debugf("failed to query CNS for volume %s with error: %v. Cannot "+
 			"determine volume capacity.", volumeID, queryAllVolumeErr)
@@ -586,7 +601,8 @@ func validateVolumeCapacity(ctx context.Context, m *defaultManager, volumeID str
 
 // validateSnapshotDeleted queries the CNS snapshot and validates whether the specific snapshot is deleted
 // returns true if the specific snapshot is deleted
-func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID string, snapshotID string) bool {
+func validateSnapshotDeleted(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter,
+	volumeID string, snapshotID string) bool {
 	log := logger.GetLogger(ctx)
 
 	snapshotQueryFilter := cnstypes.CnsSnapshotQueryFilter{
@@ -596,7 +612,7 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID st
 		Cursor: &cnstypes.CnsCursor{Offset: 0, Limit: 1},
 	}
 
-	querySnapshotResult, querySnapshotErr := m.QuerySnapshots(ctx, snapshotQueryFilter)
+	querySnapshotResult, querySnapshotErr := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if querySnapshotErr != nil {
 		log.Errorf("failed to validate for snapshot %s on volume %s with error: %v. "+
 			"Cannot determine whether the snapshot is deleted or not", snapshotID, volumeID, querySnapshotErr)
@@ -622,7 +638,7 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, volumeID st
 	return cnsvsphere.IsCnsSnapshotNotFoundError(soap.WrapVimFault(faultInQuerySnapshotResult))
 }
 
-func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, volumeID string,
+func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter, volumeID string,
 	snapshotName string) (*cnstypes.CnsSnapshot, bool) {
 	log := logger.GetLogger(ctx)
 
@@ -639,7 +655,7 @@ func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, volumeID
 		},
 	}
 
-	snapshotQueryResult, err := m.QuerySnapshots(ctx, snapshotQueryFilter)
+	snapshotQueryResult, err := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if err != nil {
 		log.Errorf("querySnapshots failed for snapshotQueryFilter: %v. Err=%+v", snapshotQueryFilter, err)
 		return nil, false

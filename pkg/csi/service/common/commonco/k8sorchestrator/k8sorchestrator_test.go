@@ -34,6 +34,7 @@ import (
 	wcpcapv1alph1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities/v1alpha1"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	csitypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/types"
 )
 
 var (
@@ -484,4 +485,50 @@ func TestGetPVCNameFromCSIVolumeIDNilMap(t *testing.T) {
 	assert.False(t, exists)
 	assert.Empty(t, pvcName)
 	assert.Empty(t, pvcNamespace)
+}
+
+// TestPvDeletedKeepsReusedPVCMapping verifies that deleting an old PV whose
+// claimRef names a PVC that has since been recreated (and bound to a new
+// volume) does not remove the new PVC's pvcToVolumeIDMap entry.
+func TestPvDeletedKeepsReusedPVCMapping(t *testing.T) {
+	saved := k8sOrchestratorInstance
+	defer func() { k8sOrchestratorInstance = saved }()
+
+	k8sOrchestratorInstance = &K8sOrchestrator{
+		volumeIDToPvcMap:  &volumeIDToPvcMap{RWMutex: &sync.RWMutex{}, items: map[string]string{}},
+		pvcToVolumeIDMap:  &pvcToVolumeIDMap{RWMutex: &sync.RWMutex{}, items: map[string]string{}},
+		volumeIDToNameMap: &volumeIDToNameMap{RWMutex: &sync.RWMutex{}, items: map[string]string{}},
+	}
+	const pvcKey = "ns1/pvc1"
+	newPv := func(name, handle string) *v1.PersistentVolume {
+		return &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: handle},
+				},
+				ClaimRef: &v1.ObjectReference{Namespace: "ns1", Name: "pvc1"},
+			},
+		}
+	}
+
+	// The recreated PVC is now bound to vol-new.
+	k8sOrchestratorInstance.pvcToVolumeIDMap.add(pvcKey, "vol-new")
+	k8sOrchestratorInstance.volumeIDToPvcMap.add("vol-new", pvcKey)
+
+	// Deleting the old PV must not erase the new mapping.
+	pvDeleted(newPv("pv-old", "vol-old"))
+	got, ok := k8sOrchestratorInstance.pvcToVolumeIDMap.get(pvcKey)
+	assert.True(t, ok)
+	assert.Equal(t, "vol-new", got)
+
+	// Deleting the current PV removes it.
+	pvDeleted(newPv("pv-new", "vol-new"))
+	_, ok = k8sOrchestratorInstance.pvcToVolumeIDMap.get(pvcKey)
+	assert.False(t, ok)
+
+	// A PV without claimRef must not panic.
+	pv := newPv("pv-unbound", "vol-x")
+	pv.Spec.ClaimRef = nil
+	assert.NotPanics(t, func() { pvDeleted(pv) })
 }

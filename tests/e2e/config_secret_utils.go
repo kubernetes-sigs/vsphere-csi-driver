@@ -35,18 +35,19 @@ import (
 	fpod "k8s.io/kubernetes/test/e2e/framework/pod"
 	fpv "k8s.io/kubernetes/test/e2e/framework/pv"
 	fssh "k8s.io/kubernetes/test/e2e/framework/ssh"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 // createTestUser util method is used for creating test users
 func createTestUser(masterIp string, sshClientConfig *ssh.ClientConfig, testUser string,
 	testUserPassword string) error {
 	createUser := govcLoginCmd() + "govc sso.user.create -p " + testUserPassword + " " + testUser
-	framework.Logf("Create testuser: %s ", createUser)
+	framework.Logf("Create testuser: %s ", logsafe.Cmd(createUser))
 	result, err := sshExec(sshClientConfig, masterIp, createUser)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			createUser, masterIp, err)
+			logsafe.Cmd(createUser), masterIp, err)
 	}
 	return nil
 }
@@ -142,12 +143,12 @@ func deleteDataCenterPermissions(masterIp string, sshClientConfig *ssh.ClientCon
 	for i := 0; i < len(dataCenter); i++ {
 		deleteDataCenterPermissions := govcLoginCmd() +
 			"govc permissions.remove -principal " + testUser + " " + dataCenter[i].InventoryPath
-		framework.Logf("delete datacenter level permissions %s", deleteDataCenterPermissions)
+		framework.Logf("delete datacenter level permissions %s", logsafe.Cmd(deleteDataCenterPermissions))
 		result, err := sshExec(sshClientConfig, masterIp, deleteDataCenterPermissions)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteDataCenterPermissions, masterIp, err)
+				logsafe.Cmd(deleteDataCenterPermissions), masterIp, err)
 		}
 	}
 	return nil
@@ -159,12 +160,12 @@ func deleteHostsLevelPermission(masterIp string, sshClientConfig *ssh.ClientConf
 	for i := 0; i < len(hosts); i++ {
 		deleteHostsLevelPermissions := govcLoginCmd() +
 			"govc permissions.remove -principal " + testUser + " " + hosts[i]
-		framework.Logf("delete host level permissions %s", deleteHostsLevelPermissions)
+		framework.Logf("delete host level permissions %s", logsafe.Cmd(deleteHostsLevelPermissions))
 		result, err := sshExec(sshClientConfig, masterIp, deleteHostsLevelPermissions)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteHostsLevelPermissions, masterIp, err)
+				logsafe.Cmd(deleteHostsLevelPermissions), masterIp, err)
 		}
 	}
 	return nil
@@ -175,12 +176,12 @@ func deleteVMsLevelPermission(masterIp string, sshClientConfig *ssh.ClientConfig
 	for i := 0; i < len(vms); i++ {
 		deleteVmsLevelPermissions := govcLoginCmd() + "govc permissions.remove -principal " + testUser +
 			" " + vms[i]
-		framework.Logf("delete vm level permissions %s", deleteVmsLevelPermissions)
+		framework.Logf("delete vm level permissions %s", logsafe.Cmd(deleteVmsLevelPermissions))
 		result, err := sshExec(sshClientConfig, masterIp, deleteVmsLevelPermissions)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteVmsLevelPermissions, masterIp, err)
+				logsafe.Cmd(deleteVmsLevelPermissions), masterIp, err)
 		}
 	}
 	return nil
@@ -192,12 +193,12 @@ func deleteClusterLevelPermission(masterIp string, sshClientConfig *ssh.ClientCo
 	for i := 0; i < len(clusters); i++ {
 		deleteClusterLevelPermissions := govcLoginCmd() +
 			"govc permissions.remove -principal " + testUser + " " + clusters[i]
-		framework.Logf("delete cluster level permissions %s", deleteClusterLevelPermissions)
+		framework.Logf("delete cluster level permissions %s", logsafe.Cmd(deleteClusterLevelPermissions))
 		result, err := sshExec(sshClientConfig, masterIp, deleteClusterLevelPermissions)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteClusterLevelPermissions, masterIp, err)
+				logsafe.Cmd(deleteClusterLevelPermissions), masterIp, err)
 		}
 	}
 	return nil
@@ -209,12 +210,12 @@ func deleteDataStoreLevelPermission(masterIp string, sshClientConfig *ssh.Client
 	for i := 0; i < len(datastores); i++ {
 		deleteDataStoreLevelPermissions := govcLoginCmd() + "govc permissions.remove -principal " +
 			testUser + " '" + datastores[i] + "'"
-		framework.Logf("delete datastore level permissions %s", deleteDataStoreLevelPermissions)
+		framework.Logf("delete datastore level permissions %s", logsafe.Cmd(deleteDataStoreLevelPermissions))
 		result, err := sshExec(sshClientConfig, masterIp, deleteDataStoreLevelPermissions)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				deleteDataStoreLevelPermissions, masterIp, err)
+				logsafe.Cmd(deleteDataStoreLevelPermissions), masterIp, err)
 		}
 	}
 	return nil
@@ -224,12 +225,12 @@ func deleteDataStoreLevelPermission(masterIp string, sshClientConfig *ssh.Client
 func deleteOtherPermissionsFromTestUser(masterIp string, sshClientConfig *ssh.ClientConfig, testUser string) error {
 	deleteOtherPermissions := govcLoginCmd() + "govc permissions.remove -principal " +
 		testUser
-	framework.Logf("delete other permissions %s", deleteOtherPermissions)
+	framework.Logf("delete other permissions %s", logsafe.Cmd(deleteOtherPermissions))
 	result, err := sshExec(sshClientConfig, masterIp, deleteOtherPermissions)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			deleteOtherPermissions, masterIp, err)
+			logsafe.Cmd(deleteOtherPermissions), masterIp, err)
 	}
 	return nil
 }
@@ -240,12 +241,12 @@ func deleteUserRoles(masterIp string, sshClientConfig *ssh.ClientConfig, testUse
 	for key := range roleMap {
 		if key != "ReadOnly" {
 			deleteRoles := govcLoginCmd() + "govc role.remove " + key + "-" + testUser
-			framework.Logf("delete user roles %s", deleteRoles)
+			framework.Logf("delete user roles %s", logsafe.Cmd(deleteRoles))
 			result, err := sshExec(sshClientConfig, masterIp, deleteRoles)
 			if err != nil && result.Code != 0 {
 				fssh.LogResult(result)
 				return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-					deleteRoles, masterIp, err)
+					logsafe.Cmd(deleteRoles), masterIp, err)
 			}
 		}
 	}
@@ -255,12 +256,12 @@ func deleteUserRoles(masterIp string, sshClientConfig *ssh.ClientConfig, testUse
 // deleteTestUser method is used to delete config secret test users
 func deleteTestUser(masterIp string, sshClientConfig *ssh.ClientConfig, testUser string) error {
 	deleteUser := govcLoginCmd() + "govc sso.user.rm " + testUser
-	framework.Logf("delete test user %s", deleteUser)
+	framework.Logf("delete test user %s", logsafe.Cmd(deleteUser))
 	result, err := sshExec(sshClientConfig, masterIp, deleteUser)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			deleteUser, masterIp, err)
+			logsafe.Cmd(deleteUser), masterIp, err)
 	}
 	return nil
 }
@@ -271,12 +272,12 @@ func createRolesForTestUser(masterIp string, sshClientConfig *ssh.ClientConfig, 
 	for key, val := range roleMap {
 		if key != "ReadOnly" {
 			createRoleCmdFortestUser := govcLoginCmd() + "govc role.create " + key + "-" + testUser + " " + val
-			framework.Logf("Create roles for test user %s", createRoleCmdFortestUser)
+			framework.Logf("Create roles for test user %s", logsafe.Cmd(createRoleCmdFortestUser))
 			result, err := sshExec(sshClientConfig, masterIp, createRoleCmdFortestUser)
 			if err != nil && result.Code != 0 {
 				fssh.LogResult(result)
 				return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-					createRoleCmdFortestUser, masterIp, err)
+					logsafe.Cmd(createRoleCmdFortestUser), masterIp, err)
 			}
 		}
 	}
@@ -328,7 +329,7 @@ func getClusterNames(masterIp string, sshClientConfig *ssh.ClientConfig,
 		if err != nil && clusterFolderNameResult.Code != 0 {
 			fssh.LogResult(clusterFolderNameResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterFolder, masterIp, err)
+				logsafe.Cmd(clusterFolder), masterIp, err)
 		}
 		if clusterFolderNameResult.Stdout != "" {
 			clusDetails = strings.Split(clusterFolderNameResult.Stdout, "\n")
@@ -345,7 +346,7 @@ func getClusterNames(masterIp string, sshClientConfig *ssh.ClientConfig,
 		if err != nil && clusterGroupResult.Code != 0 {
 			fssh.LogResult(clusterGroupResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				clusterGroup, masterIp, err)
+				logsafe.Cmd(clusterGroup), masterIp, err)
 		}
 		if clusterGroupResult.Stdout != "" {
 			clusterNames = strings.Split(clusterGroupResult.Stdout, "\n")
@@ -355,7 +356,7 @@ func getClusterNames(masterIp string, sshClientConfig *ssh.ClientConfig,
 		if err != nil && clusterResult.Code != 0 {
 			fssh.LogResult(clusterResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				cluster, masterIp, err)
+				logsafe.Cmd(cluster), masterIp, err)
 		}
 		clusterList = strings.Split(strings.TrimSpace(clusterResult.Stdout), "\n")
 	}
@@ -372,7 +373,7 @@ func getEsxiHostNames(masterIp string, sshClientConfig *ssh.ClientConfig, cluste
 		if err != nil && hostsResult.Code != 0 {
 			fssh.LogResult(hostsResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				hosts, masterIp, err)
+				logsafe.Cmd(hosts), masterIp, err)
 		}
 		if hostsResult.Stdout != "" {
 			hostListTemp := strings.Split(hostsResult.Stdout, "\n")
@@ -396,7 +397,7 @@ func getVmNames(masterIp string, sshClientConfig *ssh.ClientConfig, dataCenter [
 		if err != nil && vMsResult.Code != 0 {
 			fssh.LogResult(vMsResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				vms, masterIp, err)
+				logsafe.Cmd(vms), masterIp, err)
 		}
 		if vMsResult.Stdout != "" {
 			vmListTemp := strings.Split(vMsResult.Stdout, "\n")
@@ -421,7 +422,7 @@ func getDatastoreNames(masterIp string, sshClientConfig *ssh.ClientConfig,
 		if err != nil && dsResult.Code != 0 {
 			fssh.LogResult(dsResult)
 			return nil, fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				ds, masterIp, err)
+				logsafe.Cmd(ds), masterIp, err)
 		}
 		if dsResult.Stdout != "" {
 			dsListTemp := strings.Split(dsResult.Stdout, "\n")
@@ -444,7 +445,7 @@ func setDataCenterLevelPermission(masterIp string, sshClientConfig *ssh.ClientCo
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			setPermissionForDataCenter, masterIp, err)
+			logsafe.Cmd(setPermissionForDataCenter), masterIp, err)
 	}
 
 	return nil
@@ -460,7 +461,7 @@ func setHostLevelPermission(masterIp string, sshClientConfig *ssh.ClientConfig, 
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				setPermissionForHosts, masterIp, err)
+				logsafe.Cmd(setPermissionForHosts), masterIp, err)
 		}
 	}
 
@@ -475,11 +476,11 @@ func setVMLevelPermission(masterIp string, sshClientConfig *ssh.ClientConfig, te
 			testUserAlias + " -propagate=" + propagateVal + " -role " + vmRole + "-" + testUser +
 			" " + vms[i] + " | tr -d '\n'"
 		result, err := sshExec(sshClientConfig, masterIp, setPermissionForK8sVms)
-		framework.Logf("Vm level permissions %s", setPermissionForK8sVms)
+		framework.Logf("Vm level permissions %s", logsafe.Cmd(setPermissionForK8sVms))
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				setPermissionForK8sVms, masterIp, err)
+				logsafe.Cmd(setPermissionForK8sVms), masterIp, err)
 		}
 	}
 	return nil
@@ -491,12 +492,12 @@ func setClusterLevelPermission(masterIp string, sshClientConfig *ssh.ClientConfi
 	setPermissionForCluster := govcLoginCmd() + "govc permissions.set -principal " +
 		testUserAlias + " -propagate=" + propagateVal + " -role " + hostRole + "-" +
 		testUser + " " + cluster + " | tr -d '\n'"
-	framework.Logf("Cluster level permissions %s", setPermissionForCluster)
+	framework.Logf("Cluster level permissions %s", logsafe.Cmd(setPermissionForCluster))
 	result, err := sshExec(sshClientConfig, masterIp, setPermissionForCluster)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			setPermissionForCluster, masterIp, err)
+			logsafe.Cmd(setPermissionForCluster), masterIp, err)
 	}
 	return nil
 }
@@ -508,12 +509,12 @@ func setDataStoreLevelPermission(masterIp string, sshClientConfig *ssh.ClientCon
 		setPermissionForDataStore := govcLoginCmd() + "govc permissions.set -principal " +
 			testUserAlias + " " + "-propagate=" + propagateVal + " -role " + datastoreRole + "-" + testUser + " '" +
 			datastores[i] + "'"
-		framework.Logf("Datastore level permissions %s", setPermissionForDataStore)
+		framework.Logf("Datastore level permissions %s", logsafe.Cmd(setPermissionForDataStore))
 		result, err := sshExec(sshClientConfig, masterIp, setPermissionForDataStore)
 		if err != nil && result.Code != 0 {
 			fssh.LogResult(result)
 			return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-				setPermissionForDataStore, masterIp, err)
+				logsafe.Cmd(setPermissionForDataStore), masterIp, err)
 		}
 	}
 	return nil
@@ -524,12 +525,12 @@ func setSearchlevelPermission(masterIp string, sshClientConfig *ssh.ClientConfig
 	propagateVal string, searchRole string) error {
 	setSearchLevelPermission := govcLoginCmd() + "govc permissions.set -principal " + testUserAlias +
 		" -propagate=" + propagateVal + " -role " + searchRole + "-" + testUser + " /"
-	framework.Logf("Search level permissions %s", setSearchLevelPermission)
+	framework.Logf("Search level permissions %s", logsafe.Cmd(setSearchLevelPermission))
 	result, err := sshExec(sshClientConfig, masterIp, setSearchLevelPermission)
 	if err != nil && result.Code != 0 {
 		fssh.LogResult(result)
 		return fmt.Errorf("couldn't execute command: %s on host: %v , error: %s",
-			setSearchLevelPermission, masterIp, err)
+			logsafe.Cmd(setSearchLevelPermission), masterIp, err)
 	}
 	return nil
 }

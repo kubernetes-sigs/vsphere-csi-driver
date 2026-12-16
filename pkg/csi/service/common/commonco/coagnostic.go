@@ -80,7 +80,8 @@ type COCommonInterface interface {
 	// GetFakeAttachedVolumes returns a map of volumeIDs to a bool, which is set
 	// to true if volumeID key is fake attached else false
 	GetFakeAttachedVolumes(ctx context.Context, volumeIDs []string) map[string]bool
-	//GetVolumeAttachment is used to fetch the VA object from the cluster.
+	// GetVolumeAttachment fetches the VA by volume handle and node name.
+	// Vanilla also accepts the CSI node ID (VM UUID).
 	GetVolumeAttachment(ctx context.Context, volumeId string, nodeName string) (*storagev1.VolumeAttachment, error)
 	// GetAllVolumes returns list of volumes in a bound state
 	GetAllVolumes() []string
