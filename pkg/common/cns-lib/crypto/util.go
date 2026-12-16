@@ -101,6 +101,29 @@ func IsVACPolicyEffective(pvc *corev1.PersistentVolumeClaim) bool {
 		*pvc.Status.CurrentVolumeAttributesClassName == *pvc.Spec.VolumeAttributesClassName
 }
 
+// IsVACChangePending reports whether the PVC requests a VolumeAttributesClass that has not
+// yet taken effect and whose change is not settled: the resizer hasn't picked it up yet, or
+// reports it Pending or InProgress. While it is pending, IsEncryptedStoragePolicyForPVC is
+// not reliable. A change rejected as Infeasible is settled: the volume keeps its previous
+// policy, and the external-resizer only retries it from its slow-retry queue. If a retry does
+// go through, the status leaves Infeasible and the change is pending again. An Infeasible
+// status for an earlier VolumeAttributesClass is not settled: the VolumeAttributesClass has
+// since been edited and the new change hasn't started yet.
+//
+// Callers check that VolumeAttributesClass-based storage policy mutability is enabled;
+// otherwise the VolumeAttributesClass never drives the volume's policy.
+func IsVACChangePending(pvc *corev1.PersistentVolumeClaim) bool {
+	if pvc.Spec.VolumeAttributesClassName == nil || *pvc.Spec.VolumeAttributesClassName == "" ||
+		IsVACPolicyEffective(pvc) {
+		return false
+	}
+
+	modifyStatus := pvc.Status.ModifyVolumeStatus
+	return modifyStatus == nil ||
+		modifyStatus.Status != corev1.PersistentVolumeClaimModifyVolumeInfeasible ||
+		modifyStatus.TargetVolumeAttributesClassName != *pvc.Spec.VolumeAttributesClassName
+}
+
 // StoragePolicySource identifies where the storage policy backing a PVC's volume comes from.
 type StoragePolicySource string
 

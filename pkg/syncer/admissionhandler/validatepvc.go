@@ -849,19 +849,11 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 		}
 
-		// Compare svStorageClass values
+		// A linked clone may use a different storage policy than its source, e.g. a thin
+		// policy for a thick source, since FCD rejects a linked clone with a thick policy.
 		if sourceSvStorageClass != linkedCloneSvStorageClass {
-			errMsg := fmt.Sprintf("StorageClass svStorageClass mismatch, Namespace: %s, "+
-				"LinkedClone StorageClass: %s (svStorageClass: %s), "+
-				"source PVC StorageClass: %s (svStorageClass: %s)",
-				sourcePVC.Namespace, *linkedClonePVCStorageClassName, linkedCloneSvStorageClass,
-				*sourcePVCStorageClassName, sourceSvStorageClass)
-			return &admissionv1.AdmissionResponse{
-				Allowed: false,
-				Result: &metav1.Status{
-					Message: errMsg,
-				},
-			}
+			log.Infof("LinkedClone PVC %s/%s uses svStorageClass %s, source PVC %s uses svStorageClass %s",
+				pvc.Namespace, pvc.Name, linkedCloneSvStorageClass, sourcePVC.Name, sourceSvStorageClass)
 		}
 
 		// the size should be same

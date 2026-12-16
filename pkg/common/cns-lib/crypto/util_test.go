@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -127,6 +128,46 @@ func TestIsVACPolicyEffective(t *testing.T) {
 		}
 		assert.True(t, IsVACPolicyEffective(pvc))
 	})
+}
+
+func TestIsVACChangePending(t *testing.T) {
+	vacName := "encrypted-vac"
+	newPVC := func(spec *string, current *string, modify *corev1.ModifyVolumeStatus) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{
+			Spec: corev1.PersistentVolumeClaimSpec{VolumeAttributesClassName: spec},
+			Status: corev1.PersistentVolumeClaimStatus{
+				CurrentVolumeAttributesClassName: current,
+				ModifyVolumeStatus:               modify,
+			},
+		}
+	}
+	modifyStatus := func(target string, status corev1.PersistentVolumeClaimModifyVolumeStatus) *corev1.ModifyVolumeStatus {
+		return &corev1.ModifyVolumeStatus{TargetVolumeAttributesClassName: target, Status: status}
+	}
+
+	tests := []struct {
+		name     string
+		pvc      *corev1.PersistentVolumeClaim
+		expected bool
+	}{
+		{"NoVACSet", newPVC(nil, nil, nil), false},
+		{"EmptyVAC", newPVC(ptr.To(""), nil, nil), false},
+		{"VACInEffect", newPVC(&vacName, &vacName, nil), false},
+		{"NotPickedUpYet", newPVC(&vacName, nil, nil), true},
+		{"Pending", newPVC(&vacName, nil,
+			modifyStatus(vacName, corev1.PersistentVolumeClaimModifyVolumePending)), true},
+		{"InProgress", newPVC(&vacName, nil,
+			modifyStatus(vacName, corev1.PersistentVolumeClaimModifyVolumeInProgress)), true},
+		{"InfeasibleForCurrentTarget", newPVC(&vacName, nil,
+			modifyStatus(vacName, corev1.PersistentVolumeClaimModifyVolumeInfeasible)), false},
+		{"InfeasibleForEarlierTarget", newPVC(&vacName, nil,
+			modifyStatus("earlier-vac", corev1.PersistentVolumeClaimModifyVolumeInfeasible)), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, IsVACChangePending(tt.pvc))
+		})
+	}
 }
 
 func TestIsEncryptedStoragePolicyForPVC(t *testing.T) {
