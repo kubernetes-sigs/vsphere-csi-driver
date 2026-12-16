@@ -3118,6 +3118,15 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		c.acquireSnapshotLock(ctx, volumeID)
 		defer c.releaseSnapshotLock(ctx, volumeID)
 
+		if isSnapshotProtectionOn(ctx) {
+			pvc, err := c.resolveSnapshotSourcePVC(ctx, volumeID)
+			if err != nil {
+				return nil, err
+			}
+			log.Infof("Attached-disk snapshot protection is on: volume %q belongs to PVC %s/%s at resourceVersion %s",
+				volumeID, pvc.Namespace, pvc.Name, pvc.ResourceVersion)
+		}
+
 		// Query existing snapshots for this volume
 		snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, c.manager.VolumeManager, volumeID,
 			common.QuerySnapshotLimit)
