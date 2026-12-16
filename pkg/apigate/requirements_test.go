@@ -67,6 +67,8 @@ var exceptions = map[schema.GroupVersionResource]string{
 	// mobility-operator crash-loops until the syncer has created CnsRegisterVolume, and is installed after CSI.
 	VirtualMachineInfraMigrationsGVR: "after-csi: mobility-operator; the migration watcher waits for the version",
 	VolumeMigrationsGVR:              "after-csi: mobility-operator; the migration watcher waits for the version",
+	StoragePolicyChangesGVR: "after-csi: mobility-operator; " +
+		"policy sync discovers the served version and skips if absent",
 	// VKS (tkg) is installed after CSI on greenfield.
 	ClustersV1beta2GVR: "after-csi: VKS; the namespace controller adds its Cluster watch once the kind is served",
 }

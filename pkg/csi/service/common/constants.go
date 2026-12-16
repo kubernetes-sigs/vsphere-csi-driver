@@ -784,6 +784,9 @@ const (
 	// MigrationCRKindVolume is the value of AnnMigrationCRKind for detached PVCs.
 	// The Mobility Operator handles detached PVCs via the VolumeMigration CR.
 	MigrationCRKindVolume = "VolumeMigration"
+	// LabelManagedBySPC is set by the Mobility Operator on a migration CR managed by a
+	// StoragePolicyChange, with the SPC name as the label value.
+	LabelManagedBySPC = "mobility-operator.vmware.com/managed-by-spc"
 
 	// CNSBatchRelocatePolicySync is the WCP capability of a Supervisor that supports syncing the
 	// Kubernetes view of a volume's storage policy after a CNS batch relocate: the

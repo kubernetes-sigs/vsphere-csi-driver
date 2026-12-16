@@ -17,10 +17,13 @@ limitations under the License.
 package common
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
@@ -60,4 +63,15 @@ func TestPolicySyncKeysAreDistinctAndNamespaced(t *testing.T) {
 		// A label key's name part is limited to 63 characters.
 		assert.LessOrEqual(t, len(strings.TrimPrefix(k, "cns.vmware.com/")), 63, k)
 	}
+}
+
+func TestIsStorageQuotaWebhookDenial(t *testing.T) {
+	gr := schema.GroupResource{Resource: "persistentvolumeclaims"}
+	assert.True(t, IsStorageQuotaWebhookDenial(apierrors.NewForbidden(gr, "pvc-1",
+		errors.New(`admission webhook "validate-quota-on-update.k8s.io" denied the request: insufficient storage quota`))))
+	assert.False(t, IsStorageQuotaWebhookDenial(apierrors.NewForbidden(gr, "pvc-1",
+		errors.New(`admission webhook "validation.csi.vsphere.vmware.com" denied the request: forbidden`))))
+	assert.False(t, IsStorageQuotaWebhookDenial(apierrors.NewBadRequest(
+		`admission webhook "validate-quota-on-update.k8s.io" denied the request`)))
+	assert.False(t, IsStorageQuotaWebhookDenial(nil))
 }

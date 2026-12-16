@@ -1,0 +1,107 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cnsvolumepolicysync
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+)
+
+const (
+	maxGuestPVCNamespaceLen = 63
+	maxGuestPVCNameLen      = 253
+)
+
+// guestPVCInfo holds the VKS guest identity extracted from a Supervisor PVC.
+type guestPVCInfo struct {
+	isVKS             bool
+	guestCluster      string
+	guestClusterID    string
+	guestPVCNamespace string
+	guestPVCName      string
+}
+
+// detectVKSBackedPVC identifies whether pvc backs a VKS guest PVC and extracts its guest cluster
+// and guest PVC metadata when present.
+//
+// Detection fails closed: either the csi.vsphere.volume/guest-cluster-pvc annotation (even if its
+// JSON is incomplete or unparseable) or any label key containing TKGService marks the PVC as
+// VKS-backed so a guest-backed PVC is never mistaken for a direct Supervisor PVC.
+func detectVKSBackedPVC(pvc *corev1.PersistentVolumeClaim) guestPVCInfo {
+	if pvc == nil {
+		return guestPVCInfo{}
+	}
+	var info guestPVCInfo
+
+	if raw, ok := pvc.Annotations[common.AnnKeyGuestClusterPvc]; ok {
+		info.isVKS = true
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			info.guestCluster = strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterName])
+			info.guestClusterID = strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterID])
+			if ns := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyNamespace]); ns != "" &&
+				len(ns) <= maxGuestPVCNamespaceLen {
+				info.guestPVCNamespace = ns
+			}
+			if name := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyName]); name != "" &&
+				len(name) <= maxGuestPVCNameLen {
+				info.guestPVCName = name
+			}
+		}
+	}
+
+	if len(pvc.Labels) > 0 {
+		keys := make([]string, 0, len(pvc.Labels))
+		for k := range pvc.Labels {
+			if strings.Contains(k, common.TKGServiceLabelMarker) {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			info.isVKS = true
+			if prefix, _, hasSlash := strings.Cut(k, "/"); hasSlash && prefix != "" && info.guestCluster == "" {
+				info.guestCluster = prefix
+			}
+			if val := strings.TrimSpace(pvc.Labels[k]); val != "" && info.guestClusterID == "" {
+				info.guestClusterID = val
+			}
+		}
+	}
+
+	return info
+}
+
+// isVKSNodeOrBootDiskPVC reports whether pvc is owned by a VirtualMachine or VSphereMachine
+// (a VKS node disk or VM boot disk). Such PVCs are excluded from policy sync and are not counted
+// as guest workload PVCs.
+func isVKSNodeOrBootDiskPVC(pvc *corev1.PersistentVolumeClaim) bool {
+	if pvc == nil {
+		return false
+	}
+	for _, owner := range pvc.OwnerReferences {
+		if owner.Kind == common.OwnerKindVirtualMachine || owner.Kind == common.OwnerKindVSphereMachine {
+			return true
+		}
+	}
+	return false
+}
