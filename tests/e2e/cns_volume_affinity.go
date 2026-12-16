@@ -24,6 +24,7 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/vmware/govmomi/cns"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -240,7 +241,18 @@ func zonesFromPVNodeAffinity(pv *v1.PersistentVolume) []string {
 // getCnsVolumeAffinity returns the affinity CNS returns for the volume, or nil when it
 // returns none.
 func getCnsVolumeAffinity(volumeID string) (*cnstypes.CnsVolumeAffinity, error) {
-	result, err := e2eVSphere.queryCNSVolumeWithResult(volumeID)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	connect(ctx, &e2eVSphere)
+	// The shared e2e CNS client sends no vSAN service version, and CNS omits fields newer
+	// than the requested version, affinity among them. cns.NewClient negotiates the version.
+	cnsClient, err := cns.NewClient(ctx, e2eVSphere.Client.Client)
+	if err != nil {
+		return nil, err
+	}
+	result, err := cnsClient.QueryVolume(ctx, &cnstypes.CnsQueryFilter{
+		VolumeIds: []cnstypes.CnsVolumeId{{Id: volumeID}},
+	})
 	if err != nil {
 		return nil, err
 	}
