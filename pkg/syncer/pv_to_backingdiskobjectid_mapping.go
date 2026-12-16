@@ -28,6 +28,7 @@ import (
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
@@ -96,19 +97,21 @@ func csiGetPVtoBackingDiskObjectIdMapping(ctx context.Context, k8sclient clients
 		}
 		val, ok := vol.BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
 		if ok {
-			volumeIdToBackingObjectIdMap[vol.VolumeId.Id] = val.BackingDiskObjectId
+			// Keyed by the canonical ID: a static PV may spell its handle in capital letters.
+			volumeIdToBackingObjectIdMap[common.CanonicalVolumeID(vol.VolumeId.Id)] = val.BackingDiskObjectId
 		}
 	}
 
 	for volID, pvc := range volumeHandleToPvcMap {
 
-		if _, ok := volumeIdToBackingObjectIdMap[volID]; !ok {
+		backingObjectID, ok := volumeIdToBackingObjectIdMap[common.CanonicalVolumeID(volID)]
+		if !ok {
 			log.Debugf("csiGetPVtoBackingDiskObjectIdMapping for %s: Skipping vol %s as it is not found on this VC.",
 				vc, volID)
 			continue
 		}
 
-		pvToBackingDiskObjectIdPair := volumeHandleToPvUidMap[volID] + ":" + volumeIdToBackingObjectIdMap[volID]
+		pvToBackingDiskObjectIdPair := volumeHandleToPvUidMap[volID] + ":" + backingObjectID
 		updated, err := updatePVtoBackingDiskObjectIdMappingStatus(ctx, k8sclient, pvc, pvToBackingDiskObjectIdPair)
 		if err != nil {
 			log.Error("csiGetPVtoBackingDiskObjectIdMapping for %s: Failed to update pv to backingDiskObjectId mapping",

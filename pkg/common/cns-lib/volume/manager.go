@@ -958,6 +958,15 @@ func isContextFailure(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// operationNameID returns the form of a volume or snapshot ID used in the name of a
+// CnsVolumeOperationRequest. The ID is a UUID, and a static PV or pre-provisioned snapshot may
+// spell it in capital letters, which a Kubernetes object name does not allow. CNS IDs are
+// lowercase, so a name built from a CNS ID is unchanged. The ID sent to CNS keeps the caller's
+// spelling. Same rule as common.CanonicalVolumeID, which this package cannot import.
+func operationNameID(id string) string {
+	return strings.ToLower(id)
+}
+
 // IsTaskPending returns true in two cases -
 // 1. if the task status was in progress
 // 2. if the status was an error but the error was for adding the task to the listview
@@ -1764,7 +1773,7 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 		// Reference to the DeleteVolume task on CNS.
 		task *object.Task
 		// Name of the CnsVolumeOperationRequest instance.
-		instanceName = "delete-" + volumeID
+		instanceName = "delete-" + operationNameID(volumeID)
 		// Local instance of DeleteVolume details that needs to
 		// be persisted.
 		volumeOperationDetails *cnsvolumeoperationrequest.VolumeOperationRequestDetails
@@ -2292,7 +2301,7 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 		volumeOperationDetails *cnsvolumeoperationrequest.VolumeOperationRequestDetails
 		// CnsVolumeOperationRequest instance name.
 		// File volume IDs contain a ":" which is invalid in a Kubernetes object name.
-		instanceName = "expand-" + strings.ReplaceAll(volumeID, ":", "-")
+		instanceName = "expand-" + strings.ReplaceAll(operationNameID(volumeID), ":", "-")
 		// quotaInfo consists of values required to populate QuotaDetails in CnsVolumeOperationRequest CR.
 		quotaInfo                            *cnsvolumeoperationrequest.QuotaDetails
 		isPodVMOnStretchSupervisorFSSEnabled bool
@@ -3038,7 +3047,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 		// false when it resumed a pending task started by an earlier attempt, whose result may be stale.
 		invokedNewCreateSnapshotTask bool
 		// Name of the CnsVolumeOperationRequest instance.
-		instanceName = snapshotName + "-" + volumeID
+		instanceName = snapshotName + "-" + operationNameID(volumeID)
 		// Local instance of CreateSnapshot details that needs to be persisted.
 		volumeOperationDetails *cnsvolumeoperationrequest.VolumeOperationRequestDetails
 		// error
@@ -3379,7 +3388,7 @@ func (m *defaultManager) createSnapshotWithTransaction(ctx context.Context, vc *
 		// Reference to the CreateSnapshot task on CNS.
 		createSnapshotsTask *object.Task
 		// Name of the CnsVolumeOperationRequest instance.
-		instanceName = snapshotName + "-" + volumeID
+		instanceName = snapshotName + "-" + operationNameID(volumeID)
 		// Local instance of CreateSnapshot details that needs to be persisted.
 		volumeOperationDetails *cnsvolumeoperationrequest.VolumeOperationRequestDetails
 		// error
@@ -3616,7 +3625,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 		// false when it resumed a pending task started by an earlier attempt, whose result may be stale.
 		invokedNewDeleteSnapshotTask bool
 		// Name of the CnsVolumeOperationRequest instance.
-		instanceName = "deletesnapshot-" + volumeID + "-" + snapshotID
+		instanceName = "deletesnapshot-" + operationNameID(volumeID) + "-" + operationNameID(snapshotID)
 		// quotaInfo consists of values required to populate QuotaDetails in CnsVolumeOperationRequest CR.
 		quotaInfo *cnsvolumeoperationrequest.QuotaDetails
 		// Local instance of DeleteSnapshot details that needs to be persisted.

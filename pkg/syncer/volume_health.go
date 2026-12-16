@@ -103,12 +103,13 @@ func csiGetVolumeHealthStatus(ctx context.Context, k8sclient clientset.Interface
 		} else {
 			volumeIdToHealthStatusMap := make(volumeIdHealthStatusMap, len(queryAllResult.Volumes))
 			for _, vol := range queryAllResult.Volumes {
-				volumeIdToHealthStatusMap[vol.VolumeId.Id] = vol.HealthStatus
+				// Keyed by the canonical ID: a static PV may spell its handle in capital letters.
+				volumeIdToHealthStatusMap[common.CanonicalVolumeID(vol.VolumeId.Id)] = vol.HealthStatus
 			}
 
 			for volID, pvc := range volumeHandleToPvcMap {
 				var volHealthStatusAnn string
-				if volHealthStatus, ok := volumeIdToHealthStatusMap[volID]; ok {
+				if volHealthStatus, ok := volumeIdToHealthStatusMap[common.CanonicalVolumeID(volID)]; ok {
 					if volHealthStatus != string(pbmtypes.PbmHealthStatusForEntityUnknown) {
 						volHealthStatusAnn, err = common.ConvertVolumeHealthStatus(ctx, volID, volHealthStatus)
 						if err != nil {
