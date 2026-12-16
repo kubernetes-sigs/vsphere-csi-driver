@@ -1,0 +1,206 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: cnsvolumepolicysyncitems.cns.vmware.com
+spec:
+  group: cns.vmware.com
+  names:
+    kind: CnsVolumePolicySyncItem
+    listKind: CnsVolumePolicySyncItemList
+    plural: cnsvolumepolicysyncitems
+    shortNames:
+    - cnsvpsitem
+    singular: cnsvolumepolicysyncitem
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.pvcName
+      name: PVC
+      type: string
+    - jsonPath: .spec.guestCluster
+      name: Guest Cluster
+      priority: 1
+      type: string
+    - jsonPath: .status.guestPVCNamespace
+      name: Guest NS
+      priority: 1
+      type: string
+    - jsonPath: .status.guestPVCName
+      name: Guest PVC
+      type: string
+    - jsonPath: .spec.targetVAC
+      name: Target VAC
+      type: string
+    - jsonPath: .status.state
+      name: State
+      type: string
+    - jsonPath: .status.reason
+      name: Reason
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          CnsVolumePolicySyncItem is the plan and the result for one PVC that is not in sync. It is a
+          child of a CnsVolumePolicySync: it is owned by it, and deleting the sweep deletes its items.
+
+          The item deliberately has no status subresource. The state label and status.state have to
+          change together, and the scan creates the item with its first state; both are one write when
+          status is part of the main resource. Users only ever read items.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: CnsVolumePolicySyncItemSpec is written once by the scan and
+              is immutable.
+            properties:
+              complianceStatus:
+                description: |-
+                  ComplianceStatus is the SPBM compliance of the volume against its CNS policy at scan time:
+                  compliant, nonCompliant, outOfDate, unknown or notApplicable. Informational only: it never
+                  changes the outcome of the item.
+                type: string
+              fromStoragePolicyID:
+                description: |-
+                  FromStoragePolicyID is the effective policy of the PVC before the sweep: the policy of
+                  its VAC if it has one, else the one of its StorageClass.
+                type: string
+              guestCluster:
+                description: |-
+                  GuestCluster is the VKS cluster name, for VKS-backed PVCs only. Set means the item is
+                  applied through the pvCSI hint instead of a direct patch.
+                type: string
+              guestClusterID:
+                description: GuestClusterID is the VKS cluster UID.
+                type: string
+              previousVAC:
+                description: |-
+                  PreviousVAC is the PVC's spec.volumeAttributesClassName at scan time. It is empty when
+                  the PVC had none. Kubernetes does not allow clearing a VAC once one was applied, so a
+                  manual revert sets the VAC of fromStoragePolicyID instead of restoring an empty value.
+                type: string
+              pvcName:
+                description: PVCName is the Supervisor PVC, also for VKS-backed items.
+                type: string
+              pvcUID:
+                description: PVCUID guards against a PVC that was deleted and recreated
+                  with the same name.
+                type: string
+              syncName:
+                description: SyncName is the parent CnsVolumePolicySync.
+                type: string
+              syncUID:
+                description: |-
+                  SyncUID is the UID of the parent CnsVolumePolicySync. A sweep that is deleted and
+                  recreated with the same name has the same syncName but a new syncUID.
+                type: string
+              targetVAC:
+                description: TargetVAC is the VAC of toStoragePolicyID.
+                type: string
+              toStoragePolicyID:
+                description: ToStoragePolicyID is the real CNS policy.
+                type: string
+              volumeID:
+                type: string
+            required:
+            - pvcName
+            - pvcUID
+            - syncName
+            - syncUID
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+          status:
+            description: CnsVolumePolicySyncItemStatus is the outcome of one item.
+            properties:
+              guestPVCName:
+                maxLength: 253
+                type: string
+              guestPVCNamespace:
+                description: |-
+                  GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
+                  PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
+                  them in every result and the guest-reported value wins.
+                maxLength: 63
+                type: string
+              hintWrittenTime:
+                description: |-
+                  HintWrittenTime is when the hint was written, for VKS-backed items. It drives
+                  guestTimeoutMinutes.
+                format: date-time
+                type: string
+              lastTransitionTime:
+                description: |-
+                  LastTransitionTime is when the item entered its current state. Writers must set it
+                  when creating the item and whenever its state changes. The CRD rejects a zero timestamp.
+                format: date-time
+                type: string
+              message:
+                description: |-
+                  Message gives the details, for example the text of a webhook denial. Writers cut it with
+                  TruncateMessage, because a longer value makes the whole item write fail.
+                maxLength: 1024
+                type: string
+              modifyRequestedTime:
+                description: ModifyRequestedTime is when the change was requested.
+                  It drives modifyWaitMinutes.
+                format: date-time
+                type: string
+              reason:
+                description: Reason is a fixed CamelCase word from AllowedReasons
+                  for the state.
+                maxLength: 64
+                type: string
+              state:
+                description: "VolumeSyncState is the state of one CnsVolumePolicySyncItem.\n\n\tSupervisor
+                  PVC:  Planned -> InProgress -> Succeeded | Failed\n\tVKS-backed
+                  PVC:  Planned -> AwaitingGuest -> InProgress -> Succeeded | Failed\n\t
+                  \                AwaitingGuest -> Succeeded   (target reached before
+                  pvCSI's result)\n\t                 AwaitingGuest -> Failed      (pvCSI
+                  reported Failed, or guest timeout)\n\tPlanned -> Failed          (the
+                  patch or the hint write was rejected)\n\tPlanned -> Skipped         (re-check
+                  before the change; PVC deleted or replaced)\n\tInProgress -> Unresolved
+                  \  (modifyWaitMinutes passed, or another writer changed the VAC)\n\tAwaitingGuest
+                  | InProgress -> Unresolved   (PVC deleted or replaced)\n\nThe scan
+                  creates an item directly in its first state, Planned or Skipped.
+                  Succeeded, Failed,\nSkipped and Unresolved are terminal: an item
+                  never leaves them. In a dry run Planned is final\nas well (see IsFinal)."
+                enum:
+                - Planned
+                - AwaitingGuest
+                - InProgress
+                - Succeeded
+                - Failed
+                - Skipped
+                - Unresolved
+                type: string
+            required:
+            - lastTransitionTime
+            - state
+            type: object
+        required:
+        - spec
+        - status
+        type: object
+    served: true
+    storage: true
+    subresources: {}

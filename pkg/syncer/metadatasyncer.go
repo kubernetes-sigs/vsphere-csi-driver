@@ -135,6 +135,16 @@ var (
 	// Supervisor and the FSS name only resolves on a Guest, so a single hardcoded name silently
 	// evaluates to false on the other flavor.
 	IsVMPVCStoragePolicyMutabilityEnabled bool
+	// IsCNSBatchRelocatePolicySyncEnabled is true when the CNS batch relocate policy sync is
+	// enabled: on the Supervisor the CNSBatchRelocatePolicySync WCP capability (the
+	// CnsVolumePolicySync controller); on a Guest additionally the paired
+	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
+	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
+	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
+	// restarts the syncer, which then reads it as true. On the Supervisor, manager.InitCnsOperator
+	// sets it, before it creates the CRDs and registers the controller that it gates; on a Guest,
+	// InitMetadataSyncer sets it.
+	IsCNSBatchRelocatePolicySyncEnabled bool
 	// IsCSITransactionSupportEnabled is true when csi-transaction-support FSS is enabled.
 	IsCSITransactionSupportEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled
@@ -551,6 +561,21 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		if vacPolicyMutabilityPVCSIFSS && !vacPolicyMutabilityCapability {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.VMPVCStoragePolicyMutability,
+				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
+		}
+		// The policy sync hint watcher needs the pvCSI FSS and the Supervisor capability. As with
+		// VM/PVC storage-policy mutability, both are looked up by the pvCSI FSS name, which
+		// IsFSSEnabled maps to the capability on the Supervisor.
+		policySyncPVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(
+			ctx, common.CNSBatchRelocatePolicySyncFSS)
+		policySyncCapability := commonco.ContainerOrchestratorUtility.IsFSSEnabled(
+			ctx, common.CNSBatchRelocatePolicySyncFSS)
+		IsCNSBatchRelocatePolicySyncEnabled = policySyncPVCSIFSS && policySyncCapability
+		// Start the late enablement watcher only if the pvCSI FSS is enabled, but the current
+		// Supervisor capability is disabled.
+		if policySyncPVCSIFSS && !policySyncCapability {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+				clusterFlavor, common.CNSBatchRelocatePolicySync,
 				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
 		}
 		// Full-sync backfill and the CSINodeTopology reconciler read the HostLocalStorage + PodVM v2

@@ -1,0 +1,370 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: cnsvolumepolicysyncs.cns.vmware.com
+spec:
+  group: cns.vmware.com
+  names:
+    kind: CnsVolumePolicySync
+    listKind: CnsVolumePolicySyncList
+    plural: cnsvolumepolicysyncs
+    shortNames:
+    - cnsvps
+    singular: cnsvolumepolicysync
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.dryRun
+      name: DryRun
+      type: boolean
+    - jsonPath: .status.summary.scanned
+      name: Scanned
+      type: integer
+    - jsonPath: .status.summary.inProgress
+      name: InProgress
+      type: integer
+    - jsonPath: .status.summary.succeeded
+      name: Succeeded
+      type: integer
+    - jsonPath: .status.summary.failed
+      name: Failed
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          CnsVolumePolicySync is a one-shot sweep that brings the PVCs of detached volumes that were
+          batch-relocated to a new storage policy in line with the real CNS policy, by setting each
+          PVC's VolumeAttributesClass to the one of that policy. Everything after that is the existing
+          VAC / ModifyVolume flow.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:
+              a sweep runs once, and to sweep again a new CnsVolumePolicySync is created.
+              Defaults give omitted and zero-valued selectors the same representation after a typed
+              client round trip, so metadata-only updates can pass the whole-spec equality check.
+            properties:
+              allVolumes:
+                default: false
+                description: |-
+                  AllVolumes sweeps every PVC in the Supervisor. Set it to true explicitly and leave
+                  VolumeIDs empty to select all volumes.
+                type: boolean
+              dryRun:
+                default: false
+                description: |-
+                  DryRun computes and reports the plan without patching or annotating any PVC. Its items
+                  stay Planned, and the sweep is Completed once the scan is done. It is always stored, also
+                  when false, so the DryRun printer column never shows <none>.
+                type: boolean
+              guestTimeoutMinutes:
+                default: 30
+                description: |-
+                  GuestTimeoutMinutes is how long a VKS-backed PVC may stay AwaitingGuest (hint written, no
+                  response from that cluster's pvCSI) before the item is Failed / GuestNotResponding and the
+                  hint is withdrawn. At most one week, so the value always fits a time.Duration.
+                format: int32
+                maximum: 10080
+                minimum: 5
+                type: integer
+              maxConcurrentModifications:
+                default: 10
+                description: |-
+                  MaxConcurrentModifications bounds how many PVC VAC changes are in flight at once. Each one
+                  creates a Mobility VolumeMigration and a CNS workflow. It limits concurrency, not the size
+                  of the sweep. Supervisor PVCs and VKS-backed PVCs share this one window.
+                format: int32
+                maximum: 200
+                minimum: 1
+                type: integer
+              modifyWaitMinutes:
+                default: 30
+                description: |-
+                  ModifyWaitMinutes is how long an item may stay InProgress (the VAC change was requested)
+                  before the sweep stops waiting for it. The item then becomes Unresolved / StillWaiting and
+                  frees its concurrency slot. The PVC is not touched again and the change may still finish
+                  through the normal VAC flow. At most one week, so the value always fits a time.Duration.
+                format: int32
+                maximum: 10080
+                minimum: 5
+                type: integer
+              ttlSecondsAfterFinished:
+                description: |-
+                  TTLSecondsAfterFinished deletes the CR (and, through ownerReferences, its items) this many
+                  seconds after status.completionTime, once the phase is Completed or Failed. Unset keeps the
+                  CR until someone deletes it.
+                format: int32
+                minimum: 0
+                type: integer
+              volumeIDs:
+                default: []
+                description: |-
+                  VolumeIDs limits the sweep to these CNS volume IDs (FCD IDs), for example the volumes that
+                  were just batch-relocated. An ID cannot be empty or contain whitespace. The controller
+                  lower-cases and de-duplicates the list.
+                  IDs that match no bound PVC in this Supervisor are reported in status.unmatchedVolumeIDs;
+                  they are not errors. These are Supervisor-side FCD IDs: a VKS guest PVC is covered by
+                  listing the FCD ID of its Supervisor PVC.
+
+                  At most 1000 IDs. A vSphere batch relocate moves at most 200 volumes, so one CR covers
+                  five full batch relocates, and 1000 UUIDs are about 39 KB, which keeps the CR well below
+                  the kubectl last-applied-configuration annotation limit (256 KiB) and the 1.5 MiB request
+                  limit. For more volumes, create several CRs; they run one after another.
+                items:
+                  maxLength: 64
+                  minLength: 1
+                  pattern: ^\S+$
+                  type: string
+                maxItems: 1000
+                type: array
+                x-kubernetes-list-type: atomic
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+            - message: set exactly one of allVolumes=true or a non-empty volumeIDs
+              rule: (has(self.allVolumes) && self.allVolumes) != (has(self.volumeIDs)
+                && size(self.volumeIDs) > 0)
+          status:
+            description: |-
+              CnsVolumePolicySyncStatus holds only bounded data: phase, counts, conditions, a bounded
+              guest-cluster list and a bounded unmatched-ID list. Per-volume results live in
+              CnsVolumePolicySyncItem objects, never here, so the status stays a few tens of KB no matter
+              how many PVCs the sweep touches.
+            properties:
+              completionTime:
+                format: date-time
+                type: string
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              guestClusters:
+                description: GuestClusters has one entry per VKS cluster that owns
+                  items of this sweep (not per PVC).
+                items:
+                  description: |-
+                    GuestClusterRef has the same buckets as SyncSummary (minus inSync) for the VKS-backed PVCs of
+                    one VKS cluster. Its counts are also included in the summary.
+                  properties:
+                    failed:
+                      description: Failed includes GuestNotResponding and GuestOptedOut.
+                      format: int32
+                      type: integer
+                    inProgress:
+                      format: int32
+                      type: integer
+                    name:
+                      description: Name is the VKS cluster name.
+                      type: string
+                    namespace:
+                      description: Namespace is the Supervisor namespace of the VKS
+                        cluster.
+                      type: string
+                    planned:
+                      format: int32
+                      type: integer
+                    skipped:
+                      format: int32
+                      type: integer
+                    succeeded:
+                      format: int32
+                      type: integer
+                    unresolved:
+                      format: int32
+                      type: integer
+                  required:
+                  - failed
+                  - inProgress
+                  - name
+                  - namespace
+                  - planned
+                  - skipped
+                  - succeeded
+                  - unresolved
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
+              guestClustersTruncated:
+                description: |-
+                  GuestClustersTruncated is true when more than 256 VKS clusters own items of this sweep and
+                  guestClusters lists only the first 256.
+                type: boolean
+              phase:
+                description: SyncPhase is the phase of a CnsVolumePolicySync.
+                enum:
+                - Pending
+                - Scanning
+                - Modifying
+                - Completed
+                - Failed
+                type: string
+              startTime:
+                format: date-time
+                type: string
+              summary:
+                description: Summary is recomputed from the items by status.state.
+                properties:
+                  failed:
+                    description: Failed is the number of items whose change was attempted
+                      and did not complete.
+                    format: int32
+                    type: integer
+                  inProgress:
+                    description: InProgress is the number of items with a change requested,
+                      including AwaitingGuest.
+                    format: int32
+                    type: integer
+                  inSync:
+                    description: InSync is the number of PVCs already on the CNS policy.
+                      No item is created for them.
+                    format: int32
+                    type: integer
+                  planned:
+                    description: 'Planned is the number of items not started yet (in
+                      a dry run: the ones that would change).'
+                    format: int32
+                    type: integer
+                  scanned:
+                    description: 'Scanned is the number of PVCs in scope: all PVCs,
+                      or those matching spec.volumeIDs.'
+                    format: int32
+                    type: integer
+                  skipped:
+                    description: Skipped is the number of PVCs that were not touched.
+                      The item says why.
+                    format: int32
+                    type: integer
+                  succeeded:
+                    description: Succeeded is the number of PVCs now on the target
+                      VAC.
+                    format: int32
+                    type: integer
+                  unmatched:
+                    description: Unmatched is the number of listed volumeIDs with
+                      no bound PVC in this Supervisor.
+                    format: int32
+                    type: integer
+                  unresolved:
+                    description: Unresolved is the number of items the sweep stopped
+                      waiting for. They may still finish.
+                    format: int32
+                    type: integer
+                required:
+                - failed
+                - inProgress
+                - inSync
+                - planned
+                - scanned
+                - skipped
+                - succeeded
+                - unresolved
+                type: object
+              unmatchedVolumeIDs:
+                description: |-
+                  UnmatchedVolumeIDs lists the requested IDs that match no bound PVC in this Supervisor
+                  (another cluster's volume, a deleted PVC, a typo, an FCD that was never registered). No
+                  item is created for them, because there is no namespace to put it in. It is never longer
+                  than spec.volumeIDs.
+                items:
+                  type: string
+                maxItems: 1000
+                type: array
+                x-kubernetes-list-type: atomic
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: name must be at most 63 characters
+          rule: size(self.metadata.name) <= 63
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -226,6 +226,17 @@ func InitCnsOperator(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavo
 		}
 		syncer.IsPodVMOnStretchSupervisorFSSEnabled = cnsOperator.coCommonInterface.IsFSSEnabled(ctx,
 			common.PodVMOnStretchedSupervisor)
+		// Resolve the CNS batch relocate policy sync capability here, before the CRDs and the
+		// controller it gates are set up. InitMetadataSyncer runs after this, so it cannot be the
+		// one that sets the flag on the Supervisor. The capability is read once, because each check
+		// of a disabled late-enabled capability is a GET on the Capabilities CR; when WCP enables it
+		// later, the watcher restarts the syncer, which then reads it as true.
+		syncer.IsCNSBatchRelocatePolicySyncEnabled = cnsOperator.coCommonInterface.IsFSSEnabled(ctx,
+			common.CNSBatchRelocatePolicySync)
+		if !syncer.IsCNSBatchRelocatePolicySyncEnabled {
+			go cnsOperator.coCommonInterface.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.CNSBatchRelocatePolicySync, "", "")
+		}
 		// Create CnsNodeVmAttachment CRD
 		err = k8s.CreateCustomResourceDefinitionFromManifest(ctx, cnsoperatorconfig.EmbedCnsNodeVmAttachmentCRFile,
 			cnsoperatorconfig.EmbedCnsNodeVmAttachmentCRFileName)
