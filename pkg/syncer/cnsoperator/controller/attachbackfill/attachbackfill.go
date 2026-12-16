@@ -17,7 +17,8 @@ limitations under the License.
 // Package attachbackfill holds the attach-state backfill. It converts the existing attachment CRs
 // into PVC annotations. This file registers the field indexes that find the CRs of a PVC, the
 // priority feed that moves the PVC of a new VolumeSnapshot to the front of the backfill queue, and
-// the workers that drain the queue.
+// the workers that drain the queue. When the queue has run out of work, the workers record that the
+// backfill has finished and stop, together with the feed.
 package attachbackfill
 
 import (
@@ -99,18 +100,20 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 
 	// The queue is shared with the workers that drain it.
 	queue := NewQueue()
+	// The runner closes this channel once the backfill has finished, which stops the feed.
+	finished := make(chan struct{})
 	snapClient, err := newBackfillSnapshotClient(mgr.GetConfig())
 	if err != nil {
 		log.Errorf("Failed to create the VolumeSnapshot client for the attach-state backfill. Err: %v", err)
 		return err
 	}
-	if err := mgr.Add(newSnapshotFeed(snapClient, queue)); err != nil {
+	if err := mgr.Add(newSnapshotFeed(snapClient, queue, finished)); err != nil {
 		log.Errorf("Failed to add the backfill priority feed to the manager. Err: %v", err)
 		return err
 	}
 	log.Info("Added the backfill priority feed from VolumeSnapshots")
 
-	if err := addRunner(ctx, mgr, k8sClient, queue); err != nil {
+	if err := addRunner(ctx, mgr, k8sClient, queue, finished); err != nil {
 		log.Errorf("Failed to add the backfill workers to the manager. Err: %v", err)
 		return err
 	}
@@ -122,7 +125,7 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 // the backfill cannot use up the request budget of the rest of the syncer. The PVC and PV reads that
 // need no API call come from the shared syncer informers, which the metadata syncer starts.
 func addRunner(ctx context.Context, mgr manager.Manager, defaultClient kubernetes.Interface,
-	queue *Queue) error {
+	queue *Queue, finished chan struct{}) error {
 	cfg := newBackfillRestConfig(mgr.GetConfig())
 	clientset, crClient, err := newResolverClients(cfg, mgr.GetScheme())
 	if err != nil {
@@ -142,7 +145,11 @@ func addRunner(ctx context.Context, mgr manager.Manager, defaultClient kubernete
 	waitForCaches := func(ctx context.Context) bool {
 		return waitForBackfillCaches(ctx, mgr, informers)
 	}
-	return mgr.Add(newRunner(queue, resolver, mgr.GetCache(), informers.GetPVCLister(), waitForCaches))
+	markDone := func(ctx context.Context) error {
+		return attachintent.MarkBackfillDone(ctx, clientset, config.GetCSINamespace())
+	}
+	return mgr.Add(newRunner(queue, resolver, mgr.GetCache(), informers.GetPVCLister(), waitForCaches,
+		markDone, finished))
 }
 
 // waitForBackfillCaches waits for the manager cache and for the PVC and PV informers. The informers

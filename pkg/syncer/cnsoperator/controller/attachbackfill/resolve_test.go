@@ -156,7 +156,8 @@ func TestResolveBatchAttachmentsOfSharedPVC(t *testing.T) {
 	)
 	r, k8sClient := resolverFor(t, boundPVC(map[string]string{keyVM(uuidA): ""}), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{
@@ -176,7 +177,8 @@ func TestResolveKeepsAnExistingValueAndOtherAnnotations(t *testing.T) {
 	pvc := boundPVC(map[string]string{keyVM(uuidA): "independent_persistent", "unrelated": "kept"})
 	r, k8sClient := resolverFor(t, pvc, ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{
@@ -191,7 +193,8 @@ func TestResolveUnattachedPVCGetsOnlyTheSyncedMarker(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	r, k8sClient := resolverFor(t, boundPVC(nil), newCtrlClient(t))
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"}, annotationsOf(t, k8sClient))
@@ -203,7 +206,8 @@ func TestResolveAlreadySyncedWritesNothing(t *testing.T) {
 	pvc := boundPVC(map[string]string{attachintent.AttachStateSyncedKey: "true"})
 	r, k8sClient := resolverFor(t, pvc, ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeAlreadySynced, outcome)
 	assert.Zero(t, patchCount(k8sClient))
@@ -214,7 +218,8 @@ func TestResolvePVCGone(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	r, _ := resolverFor(t, nil, newCtrlClient(t))
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomePVCGone, outcome)
 }
@@ -228,7 +233,8 @@ func TestResolveDetachInProgressRequeuesThenSettles(t *testing.T) {
 	ctrl := newCtrlClient(t, ptrBatch(detaching), newTestVM("vm-a", uuidA, biosA, nil))
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeRequeue, outcome)
 	assert.Zero(t, patchCount(k8sClient), "nothing is written while a detach is under way")
@@ -239,7 +245,8 @@ func TestResolveDetachInProgressRequeuesThenSettles(t *testing.T) {
 	settled.Status.VolumeStatus = nil
 	require.NoError(t, ctrl.Update(ctx, settled))
 
-	outcome, err = r.Resolve(ctx, testKey)
+	res, err = r.Resolve(ctx, testKey)
+	outcome = res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"}, annotationsOf(t, k8sClient))
@@ -259,7 +266,8 @@ func TestResolveRequeuesWhileAnAttachmentIsBeingDeleted(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r, k8sClient := resolverFor(t, boundPVC(nil), newCtrlClient(t, tt.objs...))
-			outcome, err := r.Resolve(ctx, testKey)
+			res, err := r.Resolve(ctx, testKey)
+			outcome := res.Outcome
 			require.NoError(t, err)
 			assert.Equal(t, OutcomeRequeue, outcome)
 			assert.Zero(t, patchCount(k8sClient))
@@ -277,7 +285,8 @@ func TestResolveLegacyAttachmentOnVKSNode(t *testing.T) {
 	)
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{
@@ -303,7 +312,8 @@ func TestResolveLegacyAttachmentVMLookups(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := newCtrlClient(t, append(tt.vms, ptrLegacy(tt.cr))...)
 			r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
-			outcome, err := r.Resolve(ctx, testKey)
+			res, err := r.Resolve(ctx, testKey)
+			outcome := res.Outcome
 			require.NoError(t, err)
 			assert.Equal(t, OutcomeSynced, outcome)
 			assert.Equal(t, map[string]string{
@@ -322,7 +332,8 @@ func TestResolveLegacyAttachmentOfAnEarlierPVCWithTheSameNameIsIgnored(t *testin
 	)
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"}, annotationsOf(t, k8sClient))
@@ -345,7 +356,8 @@ func TestResolveBatchAttachmentTakesPrecedenceOverLegacyOfTheSameVM(t *testing.T
 
 	t.Run("same VM", func(t *testing.T) {
 		r, k8sClient := resolverFor(t, boundPVC(nil), build(newTestVM("vm-a", uuidA, biosA, nil)))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeSynced, outcome)
 		assert.Equal(t, map[string]string{
@@ -355,7 +367,8 @@ func TestResolveBatchAttachmentTakesPrecedenceOverLegacyOfTheSameVM(t *testing.T
 	})
 	t.Run("batch VM not found: both keys", func(t *testing.T) {
 		r, k8sClient := resolverFor(t, boundPVC(nil), build(nil))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeSynced, outcome)
 		assert.Equal(t, map[string]string{
@@ -384,7 +397,8 @@ func TestResolveVMReadErrorRequeues(t *testing.T) {
 	r, err := NewResolver(ctrl, ctrl, failingReader{err: errors.New("boom")}, k8sClient, testPVLookup)
 	require.NoError(t, err)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeRequeue, outcome)
 	assert.Zero(t, patchCount(k8sClient))
@@ -399,7 +413,8 @@ func TestResolveVMReadErrorRequeuesForAnIndependentAttachment(t *testing.T) {
 	r, err := NewResolver(ctrl, ctrl, failingReader{err: errors.New("boom")}, k8sClient, testPVLookup)
 	require.NoError(t, err)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeRequeue, outcome)
 	assert.Zero(t, patchCount(k8sClient))
@@ -420,7 +435,8 @@ func TestResolveSpecAheadOfAttachedMode(t *testing.T) {
 		vm)
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{
@@ -444,7 +460,8 @@ func TestResolveSpecAheadOfAttachedModeWithAPendingEntryFirst(t *testing.T) {
 		vm)
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{
@@ -464,7 +481,8 @@ func TestResolveFallsBackToTheSpecModeWhenTheAttachedModeIsUnknown(t *testing.T)
 		vm)
 	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, "independent_persistent", annotationsOf(t, k8sClient)[keyVM(uuidA)])
@@ -477,7 +495,8 @@ func TestResolveAttachmentReadErrorIsReturned(t *testing.T) {
 	r, err := NewResolver(ctrl, failingReader{err: errors.New("boom")}, ctrl, k8sClient, testPVLookup)
 	require.NoError(t, err)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	assert.Error(t, err)
 	assert.Equal(t, OutcomeRequeue, outcome)
 	assert.Zero(t, patchCount(k8sClient))
@@ -492,7 +511,8 @@ func TestResolveReadsTheAPIServerNotTheCache(t *testing.T) {
 	r, err := NewResolver(cache, apiServer, apiServer, k8sClient, testPVLookup)
 	require.NoError(t, err)
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"}, annotationsOf(t, k8sClient))
@@ -506,7 +526,8 @@ func TestResolvePVAndBindingProblems(t *testing.T) {
 		pvc := boundPVC(nil)
 		pvc.Spec.VolumeName = "pv-unknown"
 		r, k8sClient := resolverFor(t, pvc, newCtrlClient(t, attach))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeRequeue, outcome)
 		assert.Zero(t, patchCount(k8sClient))
@@ -515,7 +536,8 @@ func TestResolvePVAndBindingProblems(t *testing.T) {
 		pvc := boundPVC(nil)
 		pvc.Spec.VolumeName = "pv-unknown"
 		r, k8sClient := resolverFor(t, pvc, newCtrlClient(t))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeSynced, outcome)
 		assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"},
@@ -524,7 +546,8 @@ func TestResolvePVAndBindingProblems(t *testing.T) {
 	t.Run("unbound PVC that an attachment names", func(t *testing.T) {
 		pvc := pvcWith(nil)
 		r, k8sClient := resolverFor(t, pvc, newCtrlClient(t, attach))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeRequeue, outcome)
 		assert.Zero(t, patchCount(k8sClient))
@@ -533,14 +556,16 @@ func TestResolvePVAndBindingProblems(t *testing.T) {
 		pvc := boundPVC(nil)
 		pvc.Status.Phase = v1.ClaimPending
 		r, k8sClient := resolverFor(t, pvc, newCtrlClient(t, attach))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeRequeue, outcome)
 		assert.Zero(t, patchCount(k8sClient))
 	})
 	t.Run("unbound PVC that nothing names", func(t *testing.T) {
 		r, k8sClient := resolverFor(t, pvcWith(nil), newCtrlClient(t))
-		outcome, err := r.Resolve(ctx, testKey)
+		res, err := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		require.NoError(t, err)
 		assert.Equal(t, OutcomeSynced, outcome)
 		assert.Equal(t, map[string]string{attachintent.AttachStateSyncedKey: "true"},
@@ -565,7 +590,8 @@ func TestResolveRetriesAfterAConflict(t *testing.T) {
 			return false, nil, nil
 		})
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
 	assert.Equal(t, 2, patchCount(k8sClient))
@@ -581,7 +607,8 @@ func TestResolveFailsWhenConflictsPersist(t *testing.T) {
 				schema.GroupResource{Resource: "persistentvolumeclaims"}, testPVC, errors.New("changed"))
 		})
 
-	outcome, err := r.Resolve(ctx, testKey)
+	res, err := r.Resolve(ctx, testKey)
+	outcome := res.Outcome
 	require.Error(t, err)
 	assert.True(t, apierrors.IsConflict(err))
 	assert.Equal(t, OutcomeRequeue, outcome)
@@ -595,7 +622,8 @@ func TestResolveWaitsForThePVCLock(t *testing.T) {
 
 	done := make(chan Outcome, 1)
 	go func() {
-		outcome, _ := r.Resolve(ctx, testKey)
+		res, _ := r.Resolve(ctx, testKey)
+		outcome := res.Outcome
 		done <- outcome
 	}()
 

@@ -110,7 +110,7 @@ func TestScanPendingFollowsPagesAndFilters(t *testing.T) {
 	client.PrependReactor("list", "volumesnapshots", pagedListReactor(pages, &calls))
 
 	q := NewQueue()
-	feed := newSnapshotFeed(client, q)
+	feed := newSnapshotFeed(client, q, nil)
 	rv, err := feed.scanPending(ctx)
 	require.NoError(t, err)
 
@@ -147,7 +147,7 @@ func TestNewSnapshotMovesPVCToFrontOfQueue(t *testing.T) {
 	for _, name := range []string{"pvc-1", "pvc-2", "pvc-3"} {
 		q.AddBackground(types.NamespacedName{Namespace: "ns1", Name: name})
 	}
-	feed := newSnapshotFeed(client, q)
+	feed := newSnapshotFeed(client, q, nil)
 	done := make(chan error, 1)
 	go func() { done <- feed.Start(ctx) }()
 
@@ -200,7 +200,7 @@ func TestExpiredScanBacksOff(t *testing.T) {
 		lists++
 		return true, nil, apierrors.NewResourceExpired("continue token expired")
 	})
-	feed := newSnapshotFeed(client, NewQueue())
+	feed := newSnapshotFeed(client, NewQueue(), nil)
 	feed.minRetryDelay = 5 * time.Millisecond
 	feed.maxRetryDelay = time.Hour
 
@@ -222,7 +222,7 @@ func TestFailingWatchBacksOff(t *testing.T) {
 		w.Error(&apierrors.NewResourceExpired("resource version too old").ErrStatus)
 		return true, w, nil
 	})
-	feed := newSnapshotFeed(client, NewQueue())
+	feed := newSnapshotFeed(client, NewQueue(), nil)
 	feed.minRetryDelay = 5 * time.Millisecond
 	feed.maxRetryDelay = time.Hour
 
@@ -232,4 +232,20 @@ func TestFailingWatchBacksOff(t *testing.T) {
 	// Delays of 5, 10, 20, 40, 80 and 160ms allow about six scans and watches in 300ms. Without the
 	// growing delay there would be one every 5ms.
 	assert.LessOrEqual(t, watches, 8)
+}
+
+func TestSnapshotFeedStopsWhenBackfillFinishes(t *testing.T) {
+	finished := make(chan struct{})
+	feed := newSnapshotFeed(fakesnapshot.NewClientset(), NewQueue(), finished)
+	done := make(chan error, 1)
+	go func() { done <- feed.Start(logger.NewContextWithLogger(context.Background())) }()
+
+	close(finished)
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the feed did not stop after the backfill finished")
+	}
 }

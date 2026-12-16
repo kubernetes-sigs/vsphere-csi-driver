@@ -65,6 +65,13 @@ func (o Outcome) String() string {
 	return fmt.Sprintf("Outcome(%d)", int(o))
 }
 
+// Result is what Resolve reports for one PVC. Reason says why the PVC was not settled and is set
+// only when Outcome is OutcomeRequeue.
+type Result struct {
+	Outcome Outcome
+	Reason  string
+}
+
 // requeueError is returned from the annotation check to abort the write and ask for a requeue.
 type requeueError struct {
 	reason string
@@ -105,10 +112,10 @@ func NewResolver(indexReader, apiReader, vmReader client.Reader, k8sClient kuber
 // Resolve converts the attachments of the PVC into annotations and marks the PVC as synced. It
 // holds the PVC's lock, so no attach or detach of the PVC runs at the same time. The annotations
 // and the synced marker are written in one conditional patch. Resolve writes nothing and returns
-// OutcomeRequeue when an attachment is in a state that is not settled, because writing then could
-// bring back a key that a detach has just removed. An error means the PVC could not be resolved
+// an OutcomeRequeue result when an attachment is in a state that is not settled, because writing then
+// could bring back a key that a detach has just removed. An error means the PVC could not be resolved
 // now; the caller should retry it.
-func (r *Resolver) Resolve(ctx context.Context, key types.NamespacedName) (Outcome, error) {
+func (r *Resolver) Resolve(ctx context.Context, key types.NamespacedName) (Result, error) {
 	log := logger.GetLogger(ctx)
 	log.Infof("Resolving the attach state of PVC %s", key)
 	unlock := pvclock.LockPVC(ctx, key.Namespace, key.Name)
@@ -135,20 +142,20 @@ func (r *Resolver) Resolve(ctx context.Context, key types.NamespacedName) (Outco
 	switch {
 	case err == nil && alreadySynced:
 		log.Infof("PVC %s is already marked as synced, nothing to do", key)
-		return OutcomeAlreadySynced, nil
+		return Result{Outcome: OutcomeAlreadySynced}, nil
 	case err == nil:
 		log.Infof("Resolved the attach state of PVC %s: wrote %d annotation(s), left alone: %v, modes: %v",
 			key, len(decided.set), decided.skipped, decided.notes)
-		return OutcomeSynced, nil
+		return Result{Outcome: OutcomeSynced}, nil
 	case errors.As(err, &requeue):
 		log.Infof("Requeuing PVC %s, nothing written: %s", key, requeue.reason)
-		return OutcomeRequeue, nil
+		return Result{Outcome: OutcomeRequeue, Reason: requeue.reason}, nil
 	case apierrors.IsNotFound(err):
 		log.Infof("PVC %s no longer exists, nothing to resolve", key)
-		return OutcomePVCGone, nil
+		return Result{Outcome: OutcomePVCGone}, nil
 	}
 	log.Errorf("Failed to resolve the attach state of PVC %s: %v", key, err)
-	return OutcomeRequeue, err
+	return Result{Outcome: OutcomeRequeue, Reason: err.Error()}, err
 }
 
 // decideForPVC reads the attachment CRs and the VMs of the PVC and returns the annotations to write.

@@ -230,6 +230,21 @@ func (q *Queue) Len() (priority, background int) {
 	return q.priority.Len(), q.backgr.Len()
 }
 
+// Delayed returns the number of keys that wait for a retry timer before they are queued.
+func (q *Queue) Delayed() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.delayed)
+}
+
+// Idle reports whether the queue has no work left: no key waits in either tier, none is being
+// processed, none is waiting for a retry timer, and none is held back until its worker is done.
+func (q *Queue) Idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.waiting) == 0 && len(q.processing) == 0 && len(q.deferred) == 0 && len(q.delayed) == 0
+}
+
 // ShutDown stops the queue. New adds are ignored, pending delayed adds are cancelled, and blocked
 // Get calls return once the queue is empty.
 func (q *Queue) ShutDown() {

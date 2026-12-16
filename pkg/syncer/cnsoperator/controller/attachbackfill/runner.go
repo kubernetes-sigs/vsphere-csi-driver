@@ -19,7 +19,10 @@ package attachbackfill
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -37,20 +40,44 @@ const (
 	// backfillWorkers is the number of workers that resolve PVCs at the same time.
 	backfillWorkers = 8
 	// requeueMinDelay and requeueMaxDelay bound the wait before a PVC that could not be resolved is
-	// tried again. The wait doubles on each consecutive failure of the same PVC.
+	// tried again. The wait doubles on each consecutive failure of the same PVC. The same bounds
+	// apply to the retries of the background fill and of the done marker write.
 	requeueMinDelay = time.Second
 	requeueMaxDelay = 5 * time.Minute
+	// progressEvery is the number of settled PVCs between two progress log lines.
+	progressEvery = 50
+	// maxStuckLogged is the most stuck PVCs that a progress line names.
+	maxStuckLogged = 20
 )
 
 // pvcResolver converts the attachments of one PVC. *Resolver implements it.
 type pvcResolver interface {
-	Resolve(ctx context.Context, key types.NamespacedName) (Outcome, error)
+	Resolve(ctx context.Context, key types.NamespacedName) (Result, error)
+}
+
+// progress counts what the workers have done. It is guarded by runner.mu.
+type progress struct {
+	synced        int
+	alreadySynced int
+	gone          int
+	skipped       int
+	requeues      int
+	errors        int
+}
+
+// settled returns the number of PVCs that need no more work.
+func (p progress) settled() int {
+	return p.synced + p.alreadySynced + p.gone + p.skipped
 }
 
 // runner drains the backfill queue with a fixed number of workers. It implements manager.Runnable.
 //
 // The background tier is filled from the attachment CRs in the manager cache. The priority tier is
 // filled by the VolumeSnapshot feed. Workers always serve the priority tier first.
+//
+// The backfill is finished when the background tier has been filled and the queue has no work left.
+// The runner then records that in the done marker, closes the finished channel and returns, which
+// also stops the workers and, through the channel, the VolumeSnapshot feed.
 type runner struct {
 	queue    *Queue
 	resolver pvcResolver
@@ -61,28 +88,57 @@ type runner struct {
 	// waitForCaches blocks until the caches that the runner reads have synced. It returns false if
 	// the context ended first.
 	waitForCaches func(ctx context.Context) bool
+	// markDone records that the backfill has finished. It must be idempotent, because a new leader
+	// can run it again after a restart.
+	markDone func(ctx context.Context) error
+	// finished is closed once, after the done marker has been written.
+	finished chan struct{}
 	// backoff holds the retry delay of each PVC that was requeued.
 	backoff workqueue.TypedRateLimiter[types.NamespacedName]
 	workers int
+	// retryMin and retryMax bound the wait between retries of the background fill and of markDone.
+	retryMin time.Duration
+	retryMax time.Duration
+	// stuckDelay is the retry delay at which a requeued PVC is reported as stuck.
+	stuckDelay time.Duration
+
+	// filled is set once the background tier has been filled.
+	filled atomic.Bool
+	// idle wakes Start when a worker finds the queue without work. It holds at most one signal.
+	idle chan struct{}
+
+	mu    sync.Mutex
+	stats progress
+	// stuck holds the PVCs that reached the longest retry delay, with the last reason each gave.
+	stuck map[types.NamespacedName]string
 }
 
-// newRunner returns a runner that retries a requeued PVC with an exponential backoff.
+// newRunner returns a runner that retries a requeued PVC with an exponential backoff. The finished
+// channel is closed after markDone has succeeded.
 func newRunner(queue *Queue, resolver pvcResolver, cacheReader client.Reader,
-	pvcLister corelisters.PersistentVolumeClaimLister, waitForCaches func(ctx context.Context) bool) *runner {
+	pvcLister corelisters.PersistentVolumeClaimLister, waitForCaches func(ctx context.Context) bool,
+	markDone func(ctx context.Context) error, finished chan struct{}) *runner {
 	return &runner{
 		queue:         queue,
 		resolver:      resolver,
 		cacheReader:   cacheReader,
 		pvcLister:     pvcLister,
 		waitForCaches: waitForCaches,
+		markDone:      markDone,
+		finished:      finished,
 		backoff: workqueue.NewTypedItemExponentialFailureRateLimiter[types.NamespacedName](
 			requeueMinDelay, requeueMaxDelay),
-		workers: backfillWorkers,
+		workers:    backfillWorkers,
+		retryMin:   requeueMinDelay,
+		retryMax:   requeueMaxDelay,
+		stuckDelay: requeueMaxDelay,
+		idle:       make(chan struct{}, 1),
+		stuck:      make(map[types.NamespacedName]string),
 	}
 }
 
-// Start waits for the caches, starts the workers, fills the background tier and then runs until
-// the context is cancelled. It always returns nil on cancellation.
+// Start waits for the caches, starts the workers, fills the background tier and then runs until the
+// backfill has finished or the context is cancelled. It always returns nil.
 //
 // The workers start before the background tier is filled, so a PVC that the priority feed has
 // already queued is served without waiting for the fill.
@@ -103,14 +159,87 @@ func (r *runner) Start(ctx context.Context) error {
 			r.runWorker(ctx, id)
 		}(i)
 	}
-	if err := r.seedBackground(ctx); err != nil {
-		// A failed list only delays the background work. The next leader term, or a restart, lists again.
-		log.Errorf("Failed to queue the PVCs of the attachment CRs for the attach-state backfill. Err: %v", err)
+	defer func() {
+		r.queue.ShutDown()
+		wg.Wait()
+	}()
+
+	if !r.fillBackground(ctx) {
+		return nil
 	}
-	<-ctx.Done()
-	r.queue.ShutDown()
-	wg.Wait()
-	return nil
+	r.filled.Store(true)
+	r.signalIdle()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-r.idle:
+			if !r.filled.Load() || !r.queue.Idle() {
+				continue
+			}
+			// finish only fails when the context ended, which is also a normal way to stop.
+			r.finish(ctx)
+			return nil
+		}
+	}
+}
+
+// signalIdle wakes Start so that it checks whether the queue has run out of work. It never blocks.
+func (r *runner) signalIdle() {
+	select {
+	case r.idle <- struct{}{}:
+	default:
+	}
+}
+
+// finish records that the backfill has finished and tells the other components to stop. It retries
+// the marker write until it succeeds or the context ends, and reports whether it succeeded. It is
+// only called by Start, so a runner closes the finished channel at most once.
+func (r *runner) finish(ctx context.Context) bool {
+	log := logger.GetLogger(ctx)
+	// The workers and the VolumeSnapshot feed keep running until the marker is written, and work that
+	// arrives after the idle check can be cut short by the shutdown. That work is not needed: once the
+	// backfill is done, snapshot admission no longer requires the synced marker.
+	if !r.retry(ctx, "write the attach-state backfill done marker", r.markDone) {
+		return false
+	}
+	r.mu.Lock()
+	stats := r.stats
+	r.mu.Unlock()
+	log.Infof("The attach-state backfill has finished: %d PVC(s) settled (%d synced, %d already synced, "+
+		"%d gone, %d skipped as synced), %d requeue(s), %d error(s)", stats.settled(), stats.synced,
+		stats.alreadySynced, stats.gone, stats.skipped, stats.requeues, stats.errors)
+	close(r.finished)
+	return true
+}
+
+// retry runs fn until it succeeds, waiting between attempts with a delay that doubles from retryMin
+// to retryMax. It reports false if the context ended first.
+func (r *runner) retry(ctx context.Context, what string, fn func(ctx context.Context) error) bool {
+	log := logger.GetLogger(ctx)
+	delay := r.retryMin
+	for {
+		err := fn(ctx)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		log.Errorf("Failed to %s. Retrying in %s. Err: %v", what, delay, err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, r.retryMax)
+	}
+}
+
+// fillBackground queues the PVCs of the attachment CRs until it has succeeded or the context ends,
+// and reports whether it succeeded. The backfill cannot finish before it has.
+func (r *runner) fillBackground(ctx context.Context) bool {
+	return r.retry(ctx, "queue the PVCs of the attachment CRs for the attach-state backfill", r.seedBackground)
 }
 
 // seedBackground queues every PVC that an attachment CR names, in the background tier. A PVC that
@@ -166,6 +295,9 @@ func (r *runner) runWorker(ctx context.Context, id int) {
 		}
 		r.process(ctx, key, tier)
 		r.queue.Done(key)
+		if r.filled.Load() && r.queue.Idle() {
+			r.signalIdle()
+		}
 	}
 }
 
@@ -180,21 +312,115 @@ func (r *runner) process(ctx context.Context, key types.NamespacedName, tier que
 	if tier == tierBackground && r.isSynced(ctx, key) {
 		log.Infof("Skipping PVC %s: it is already marked as synced", key)
 		r.backoff.Forget(key)
+		r.recordSettled(ctx, key, func(p *progress) { p.skipped++ })
 		return
 	}
-	outcome, err := r.resolver.Resolve(ctx, key)
-	if err == nil && outcome != OutcomeRequeue {
-		log.Infof("Attach-state backfill finished PVC %s with outcome %s", key, outcome)
+	res, err := r.resolver.Resolve(ctx, key)
+	if err == nil && res.Outcome != OutcomeRequeue {
+		log.Infof("Attach-state backfill finished PVC %s with outcome %s", key, res.Outcome)
 		r.backoff.Forget(key)
+		r.recordSettled(ctx, key, func(p *progress) {
+			if res.Outcome == OutcomePVCGone {
+				p.gone++
+			} else if res.Outcome == OutcomeAlreadySynced {
+				p.alreadySynced++
+			} else {
+				p.synced++
+			}
+		})
 		return
 	}
 	delay := r.backoff.When(key)
 	if err != nil {
 		log.Warnf("Attach-state backfill will retry PVC %s in %s after an error: %v", key, delay, err)
 	} else {
-		log.Infof("Attach-state backfill will retry PVC %s in %s: its attachments are not settled", key, delay)
+		log.Infof("Attach-state backfill will retry PVC %s in %s: %s", key, delay, res.Reason)
 	}
+	r.recordRequeue(ctx, key, delay, res.Reason, err != nil)
 	r.queue.AddAfter(key, tier, delay)
+}
+
+// recordSettled counts a PVC that needs no more work, reports it as no longer stuck, and writes a
+// progress line after every progressEvery settled PVCs.
+func (r *runner) recordSettled(ctx context.Context, key types.NamespacedName, count func(p *progress)) {
+	log := logger.GetLogger(ctx)
+	wasStuck, progressLine := r.settle(key, count)
+	if wasStuck {
+		log.Infof("PVC %s is no longer stuck in the attach-state backfill", key)
+	}
+	if progressLine != "" {
+		log.Info(progressLine)
+	}
+}
+
+// settle counts a settled PVC and removes it from the stuck set. It reports whether the PVC was stuck,
+// and returns the progress line when this PVC completes a block of progressEvery settled PVCs, or an
+// empty string otherwise. The stuck summary sorts every stuck PVC, so it is only built for that line.
+func (r *runner) settle(key types.NamespacedName, count func(p *progress)) (bool, string) {
+	r.mu.Lock()
+	count(&r.stats)
+	_, wasStuck := r.stuck[key]
+	delete(r.stuck, key)
+	stats := r.stats
+	if stats.settled()%progressEvery != 0 {
+		r.mu.Unlock()
+		return wasStuck, ""
+	}
+	stuckNames := r.stuckSummaryLocked()
+	stuckCount := len(r.stuck)
+	r.mu.Unlock()
+
+	priority, background := r.queue.Len()
+	return wasStuck, fmt.Sprintf("Attach-state backfill progress: %d PVC(s) settled (%d synced, "+
+		"%d already synced, %d gone, %d skipped as synced), %d requeue(s), %d error(s); waiting: "+
+		"%d priority, %d background, %d retrying; stuck: %d%s", stats.settled(), stats.synced,
+		stats.alreadySynced, stats.gone, stats.skipped, stats.requeues, stats.errors, priority, background,
+		r.queue.Delayed(), stuckCount, stuckNames)
+}
+
+// recordRequeue counts a PVC that was not settled. A PVC whose retry delay has reached stuckDelay is
+// reported once as stuck, with the reason it gave last.
+func (r *runner) recordRequeue(ctx context.Context, key types.NamespacedName, delay time.Duration,
+	reason string, failed bool) {
+	log := logger.GetLogger(ctx)
+	r.mu.Lock()
+	if failed {
+		r.stats.errors++
+	} else {
+		r.stats.requeues++
+	}
+	_, alreadyStuck := r.stuck[key]
+	reportStuck := delay >= r.stuckDelay
+	if reportStuck || alreadyStuck {
+		r.stuck[key] = reason
+	}
+	r.mu.Unlock()
+
+	if reportStuck && !alreadyStuck {
+		log.Warnf("PVC %s is stuck in the attach-state backfill: it is retried every %s. Last reason: %s",
+			key, delay, reason)
+	}
+}
+
+// stuckSummaryLocked returns the text that names up to maxStuckLogged stuck PVCs with their last
+// reason, or an empty string when none is stuck. The caller holds r.mu.
+func (r *runner) stuckSummaryLocked() string {
+	if len(r.stuck) == 0 {
+		return ""
+	}
+	keys := make([]types.NamespacedName, 0, len(r.stuck))
+	for key := range r.stuck {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
+	if len(keys) > maxStuckLogged {
+		keys = keys[:maxStuckLogged]
+	}
+	entries := make([]string, 0, len(keys))
+	for _, key := range keys {
+		entries = append(entries, fmt.Sprintf("%s (%s)", key, r.stuck[key]))
+	}
+	return " [" + strings.Join(entries, "; ") + "]"
 }
 
 // listAttachmentPVCKeys returns the distinct PVCs that the attachment CRs of both kinds name, taken
