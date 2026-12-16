@@ -145,6 +145,9 @@ type COCommonInterface interface {
 	// If the PVC is not found in the cache, it returns an empty string and false.
 	GetPVCNamespacedNameByUID(uid string) (k8stypes.NamespacedName, bool)
 	ListPVCs(ctx context.Context, namespace string) []*v1.PersistentVolumeClaim
+	// ListPVCsUsedByVM returns the PVCs in namespace that have the used-by annotation key of the VM
+	// with vmInstanceUUID, from the informer cache, without listing every PVC of the namespace.
+	ListPVCsUsedByVM(ctx context.Context, namespace, vmInstanceUUID string) ([]*v1.PersistentVolumeClaim, error)
 }
 
 // IsSVPVCSnapshotFinalizerAddEnabled reports whether pvCSI may add the CNS finalizers

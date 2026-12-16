@@ -177,6 +177,31 @@ func (im *InformerManager) AddPVCListener(ctx context.Context, add func(obj inte
 	return nil
 }
 
+// AddPVCIndexers registers the PVC informer with the factory, if it is not registered yet, and adds
+// indexers to it. It must be called before Listen, because indexers cannot be added to an informer
+// that has started.
+func (im *InformerManager) AddPVCIndexers(indexers cache.Indexers) error {
+	informer := im.informerFactory.Core().V1().PersistentVolumeClaims().Informer()
+	if im.pvcInformer == nil {
+		im.pvcInformer = informer
+		if err := im.pvcInformer.SetTransform(TransformStripManagedFields); err != nil {
+			logger.GetLoggerWithNoContext().Warnf(
+				"failed to set managedFields-stripping transform on PVC informer: %v", err)
+		}
+	}
+	im.pvcSynced = im.pvcInformer.HasSynced
+	return informer.AddIndexers(indexers)
+}
+
+// GetPVCInformer returns the PVC informer, or nil if no PVC listener or indexer was registered
+// before Listen.
+func (im *InformerManager) GetPVCInformer() cache.SharedIndexInformer {
+	if im.pvcInformer == nil {
+		return nil
+	}
+	return im.informerFactory.Core().V1().PersistentVolumeClaims().Informer()
+}
+
 // AddPVListener hooks up add, update, delete callbacks.
 func (im *InformerManager) AddPVListener(ctx context.Context, add func(obj interface{}),
 	update func(oldObj, newObj interface{}), remove func(obj interface{})) error {

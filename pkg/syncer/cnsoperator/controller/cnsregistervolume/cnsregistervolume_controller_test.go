@@ -288,6 +288,11 @@ func (m *mockVolumeManager) ReRegisterVolume(ctx context.Context, volumeID strin
 
 type mockCOCommon struct{}
 
+func (m *mockCOCommon) ListPVCsUsedByVM(ctx context.Context, namespace,
+	vmInstanceUUID string) ([]*corev1.PersistentVolumeClaim, error) {
+	return nil, nil
+}
+
 func (m *mockCOCommon) ListPVCs(ctx context.Context, namespace string) []*corev1.PersistentVolumeClaim {
 	//TODO implement me
 	panic("implement me")

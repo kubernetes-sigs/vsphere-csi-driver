@@ -715,3 +715,112 @@ func TestConditionallyPatchPVCAnnotations(t *testing.T) {
 		assert.Equal(t, 0, calls)
 	})
 }
+
+func TestConditionallyPatchPVCMetadata(t *testing.T) {
+	ctx := context.TODO()
+	const fin = "cns.vmware.com/pvc-protection"
+	pvcWith := func(annotations map[string]string, finalizers ...string) *v1.PersistentVolumeClaim {
+		pvc := newTestPVC(annotations)
+		pvc.Finalizers = finalizers
+		return pvc
+	}
+	fixed := func(p PVCMetadataPatch) PVCMetadataCheck {
+		return func(context.Context, *v1.PersistentVolumeClaim) (PVCMetadataPatch, error) { return p, nil }
+	}
+
+	t.Run("adds a key and a finalizer in one patch with the resourceVersion", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(map[string]string{"keep": "x"}, "other"))
+		bodies := capturePVCPatches(client)
+		got, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1", fixed(PVCMetadataPatch{
+			Annotations:   PVCAnnotationPatch{Set: map[string]string{"a": ""}},
+			AddFinalizers: []string{fin},
+		}))
+		assert.NoError(t, err)
+		assert.Len(t, *bodies, 1)
+		meta := (*bodies)[0]["metadata"].(map[string]interface{})
+		assert.Equal(t, "1", meta["resourceVersion"])
+		assert.Equal(t, map[string]interface{}{"a": ""}, meta["annotations"])
+		assert.Equal(t, []interface{}{"other", fin}, meta["finalizers"])
+		assert.Equal(t, map[string]string{"keep": "x", "a": ""}, got.Annotations)
+		assert.Equal(t, []string{"other", fin}, got.Finalizers)
+	})
+
+	t.Run("removes a key and the last finalizer", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(map[string]string{"a": ""}, fin))
+		got, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1", fixed(PVCMetadataPatch{
+			Annotations:      PVCAnnotationPatch{Remove: []string{"a"}},
+			RemoveFinalizers: []string{fin},
+		}))
+		assert.NoError(t, err)
+		assert.NotContains(t, got.Annotations, "a")
+		assert.Empty(t, got.Finalizers)
+	})
+
+	t.Run("a finalizer already present and nothing else sends no patch", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(nil, fin))
+		bodies := capturePVCPatches(client)
+		got, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1",
+			fixed(PVCMetadataPatch{AddFinalizers: []string{fin}, RemoveFinalizers: []string{"absent"}}))
+		assert.NoError(t, err)
+		assert.Empty(t, *bodies)
+		assert.Equal(t, []string{fin}, got.Finalizers)
+	})
+
+	t.Run("409 re-reads, re-runs the check and succeeds", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(nil))
+		patches := 0
+		client.PrependReactor("patch", "persistentvolumeclaims",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				patches++
+				if patches > 1 {
+					return false, nil, nil
+				}
+				// A concurrent writer adds another VM's key.
+				pvc := pvcWith(map[string]string{"other-vm": ""})
+				pvc.ResourceVersion = "2"
+				_ = client.Tracker().Update(schema.GroupVersionResource{Version: "v1",
+					Resource: "persistentvolumeclaims"}, pvc, "ns1")
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"},
+					"pvc-1", errors.New("the object has been modified"))
+			})
+		var seen []map[string]string
+		_, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1",
+			func(_ context.Context, pvc *v1.PersistentVolumeClaim) (PVCMetadataPatch, error) {
+				seen = append(seen, pvc.Annotations)
+				return PVCMetadataPatch{AddFinalizers: []string{fin}}, nil
+			})
+		assert.NoError(t, err)
+		assert.Equal(t, []map[string]string{nil, {"other-vm": ""}}, seen)
+	})
+
+	t.Run("persistent conflicts wrap the conflict error", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(nil))
+		client.PrependReactor("patch", "persistentvolumeclaims",
+			func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"},
+					"pvc-1", errors.New("the object has been modified"))
+			})
+		_, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1",
+			fixed(PVCMetadataPatch{AddFinalizers: []string{fin}}))
+		assert.True(t, apierrors.IsConflict(err), "got %v", err)
+	})
+
+	t.Run("a check error stops without patching", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(nil))
+		bodies := capturePVCPatches(client)
+		checkErr := errors.New("PVC is being deleted")
+		_, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1",
+			func(context.Context, *v1.PersistentVolumeClaim) (PVCMetadataPatch, error) {
+				return PVCMetadataPatch{}, checkErr
+			})
+		assert.ErrorIs(t, err, checkErr)
+		assert.Empty(t, *bodies)
+	})
+
+	t.Run("a finalizer in both lists is rejected", func(t *testing.T) {
+		client := k8sfake.NewClientset(pvcWith(nil))
+		_, err := ConditionallyPatchPVCMetadata(ctx, client, "ns1", "pvc-1",
+			fixed(PVCMetadataPatch{AddFinalizers: []string{fin}, RemoveFinalizers: []string{fin}}))
+		assert.ErrorContains(t, err, "both the add and remove lists")
+	})
+}

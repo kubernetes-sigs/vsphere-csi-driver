@@ -585,6 +585,11 @@ func (m *mockCOCommonForFullSync) IsLinkedCloneRequest(ctx context.Context, arg1
 	return false, nil
 }
 
+func (m *mockCOCommonForFullSync) ListPVCsUsedByVM(ctx context.Context, namespace,
+	vmInstanceUUID string) ([]*v1.PersistentVolumeClaim, error) {
+	return nil, nil
+}
+
 func (m *mockCOCommonForFullSync) ListPVCs(ctx context.Context, namespace string) []*v1.PersistentVolumeClaim {
 	return []*v1.PersistentVolumeClaim{}
 }

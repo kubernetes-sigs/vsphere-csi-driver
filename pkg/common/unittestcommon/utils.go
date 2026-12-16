@@ -45,6 +45,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/migration"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -731,6 +732,18 @@ func (c *FakeK8SOrchestrator) GetActiveClustersForNamespaceInRequestedZones(ctx 
 // SetCSINodeTopologyInstances sets the CSINodeTopology instances for testing
 func (c *FakeK8SOrchestrator) SetCSINodeTopologyInstances(instances []interface{}) {
 	c.csiNodeTopologyInstances = instances
+}
+
+// ListPVCsUsedByVM returns the fake's PVCs in namespace that have the used-by key of the VM.
+func (c *FakeK8SOrchestrator) ListPVCsUsedByVM(ctx context.Context, namespace,
+	vmInstanceUUID string) ([]*v1.PersistentVolumeClaim, error) {
+	var pvcs []*v1.PersistentVolumeClaim
+	for _, pvc := range c.ListPVCs(ctx, namespace) {
+		if _, ok := pvc.Annotations[attachintent.UsedByVMPrefix+vmInstanceUUID]; ok {
+			pvcs = append(pvcs, pvc)
+		}
+	}
+	return pvcs, nil
 }
 
 func (c *FakeK8SOrchestrator) ListPVCs(ctx context.Context, namespace string) []*v1.PersistentVolumeClaim {

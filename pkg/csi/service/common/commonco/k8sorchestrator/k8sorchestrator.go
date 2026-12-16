@@ -535,6 +535,13 @@ func Newk8sOrchestrator(ctx context.Context, controllerClusterFlavor cnstypes.Cn
 			return nil, errors.Join(errors.New("failed to index volume attachments"), err)
 		}
 	}
+	if controllerClusterFlavor == cnstypes.CnsClusterFlavorWorkload && operationMode != operationModeWebHookServer {
+		if err := k8sOrchestratorInstance.informerManager.AddPVCIndexers(
+			cache.Indexers{pvcUsedByVMIndex: pvcUsedByVMIndexFunc}); err != nil {
+			log.Errorw("Failed to index PVCs by used-by VM", "error", err)
+			return nil, errors.Join(errors.New("failed to index PVCs by used-by VM"), err)
+		}
+	}
 	k8sOrchestratorInstance.informerManager.Listen()
 	atomic.StoreUint32(&k8sOrchestratorInstanceInitialized, 1)
 	log.Info("k8sOrchestratorInstance initialized")

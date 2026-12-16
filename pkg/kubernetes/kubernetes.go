@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -855,6 +856,134 @@ func ConditionallyPatchPVCAnnotations(ctx context.Context, k8sClient clientset.I
 	}
 	if err != nil {
 		log.Errorf("Failed to conditionally patch annotations on PVC %s/%s after %d attempt(s): %v",
+			namespace, name, attempt, err)
+		return nil, fmt.Errorf("failed to conditionally patch PVC %s/%s: %w", namespace, name, err)
+	}
+	return result, nil
+}
+
+// PVCMetadataPatch lists the annotation and finalizer changes to make on a PVC in a single patch.
+// Annotation keys and finalizers that are not listed are left untouched. A finalizer must not appear
+// in both AddFinalizers and RemoveFinalizers.
+type PVCMetadataPatch struct {
+	// Annotations lists the annotation keys to set and to remove.
+	Annotations PVCAnnotationPatch
+	// AddFinalizers lists the finalizers to add. A finalizer that is already present is not added again.
+	AddFinalizers []string
+	// RemoveFinalizers lists the finalizers to remove. A finalizer that is not present is ignored.
+	RemoveFinalizers []string
+}
+
+// IsEmpty returns true when the patch changes neither annotations nor finalizers.
+func (p PVCMetadataPatch) IsEmpty() bool {
+	return p.Annotations.IsEmpty() && len(p.AddFinalizers) == 0 && len(p.RemoveFinalizers) == 0
+}
+
+// PVCMetadataCheck inspects a PVC that was just read from the API server and returns the
+// annotation and finalizer changes to make. An empty patch means the PVC is already in the desired
+// state and nothing is written. A returned error aborts the operation without retrying.
+type PVCMetadataCheck func(ctx context.Context, pvc *v1.PersistentVolumeClaim) (PVCMetadataPatch, error)
+
+// buildPVCMetadataMergePatch builds a JSON merge patch for patch, applied to pvc as it was read. A
+// merge patch replaces the finalizer list as a whole, so the new list is computed from pvc's
+// finalizers. That is only safe because the patch always carries pvc's resourceVersion, so the API
+// server rejects it if the PVC changed in between. It returns nil when the patch would change
+// nothing.
+func buildPVCMetadataMergePatch(pvc *v1.PersistentVolumeClaim, patch PVCMetadataPatch) ([]byte, error) {
+	for _, f := range patch.AddFinalizers {
+		if slices.Contains(patch.RemoveFinalizers, f) {
+			return nil, fmt.Errorf("finalizer %q is in both the add and remove lists", f)
+		}
+	}
+	metadata := map[string]interface{}{"resourceVersion": pvc.ResourceVersion}
+	if !patch.Annotations.IsEmpty() {
+		annotations := make(map[string]interface{}, len(patch.Annotations.Set)+len(patch.Annotations.Remove))
+		for k, v := range patch.Annotations.Set {
+			annotations[k] = v
+		}
+		for _, k := range patch.Annotations.Remove {
+			if _, ok := patch.Annotations.Set[k]; ok {
+				return nil, fmt.Errorf("annotation key %q is in both the set and remove lists", k)
+			}
+			annotations[k] = nil
+		}
+		metadata["annotations"] = annotations
+	}
+	finalizers := slices.DeleteFunc(slices.Clone(pvc.Finalizers), func(f string) bool {
+		return slices.Contains(patch.RemoveFinalizers, f)
+	})
+	for _, f := range patch.AddFinalizers {
+		if !slices.Contains(finalizers, f) {
+			finalizers = append(finalizers, f)
+		}
+	}
+	if !slices.Equal(finalizers, pvc.Finalizers) {
+		// An empty list (not null) removes every finalizer in a merge patch.
+		if finalizers == nil {
+			finalizers = []string{}
+		}
+		metadata["finalizers"] = finalizers
+	}
+	if len(metadata) == 1 {
+		return nil, nil
+	}
+	return json.Marshal(map[string]interface{}{"metadata": metadata})
+}
+
+// ConditionallyPatchPVCMetadata is ConditionallyPatchPVCAnnotations for a patch that can also add
+// and remove finalizers, so that annotations and finalizers change together or not at all. It reads
+// the PVC from the API server, runs check on it, and applies the returned patch conditional on the
+// resourceVersion that was read. On a 409 conflict it reads the PVC again and runs check again, a
+// bounded number of times (retry.DefaultRetry). If the conflicts persist, the returned error wraps
+// the conflict error, so callers can test it with apierrors.IsConflict and requeue. Errors from the
+// read or from check are returned without retrying. When check returns a patch that changes nothing,
+// nothing is written and the PVC that was read is returned.
+func ConditionallyPatchPVCMetadata(ctx context.Context, k8sClient clientset.Interface,
+	namespace, name string, check PVCMetadataCheck) (*v1.PersistentVolumeClaim, error) {
+	log := logger.GetLogger(ctx)
+
+	var result *v1.PersistentVolumeClaim
+	var checkErr error
+	attempt := 0
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		attempt++
+		pvc, err := k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		patch, err := check(ctx, pvc)
+		if err != nil {
+			// Stop the retry even if check returned a conflict error.
+			checkErr = err
+			return errCheckFailed
+		}
+		patchBytes, err := buildPVCMetadataMergePatch(pvc, patch)
+		if err != nil {
+			return err
+		}
+		if patchBytes == nil {
+			log.Infof("PVC %s/%s is already in the desired annotation and finalizer state, nothing to patch",
+				namespace, name)
+			result = pvc
+			return nil
+		}
+		log.Infof("Conditionally patching PVC %s/%s (attempt %d, resourceVersion %s): set keys %v, "+
+			"remove keys %v, add finalizers %v, remove finalizers %v", namespace, name, attempt,
+			pvc.ResourceVersion, annotationKeys(patch.Annotations.Set), patch.Annotations.Remove,
+			patch.AddFinalizers, patch.RemoveFinalizers)
+		result, err = k8sClient.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name,
+			apitypes.MergePatchType, patchBytes, metav1.PatchOptions{})
+		if apierrors.IsConflict(err) {
+			log.Warnf("Conflict while patching PVC %s/%s at resourceVersion %s, will re-read and retry",
+				namespace, name, pvc.ResourceVersion)
+		}
+		return err
+	})
+	if checkErr != nil {
+		return nil, checkErr
+	}
+	if err != nil {
+		log.Errorf("Failed to conditionally patch PVC %s/%s after %d attempt(s): %v",
 			namespace, name, attempt, err)
 		return nil, fmt.Errorf("failed to conditionally patch PVC %s/%s: %w", namespace, name, err)
 	}

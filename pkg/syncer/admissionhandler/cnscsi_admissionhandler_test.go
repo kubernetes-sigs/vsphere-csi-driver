@@ -49,6 +49,11 @@ type MockCOCommonInterface struct {
 	podVMV2EnabledAtStartup bool
 }
 
+func (m *MockCOCommonInterface) ListPVCsUsedByVM(ctx context.Context, namespace,
+	vmInstanceUUID string) ([]*corev1.PersistentVolumeClaim, error) {
+	return nil, nil
+}
+
 func (m *MockCOCommonInterface) ListPVCs(ctx context.Context, namespace string) []*corev1.PersistentVolumeClaim {
 	//TODO implement me
 	panic("implement me")

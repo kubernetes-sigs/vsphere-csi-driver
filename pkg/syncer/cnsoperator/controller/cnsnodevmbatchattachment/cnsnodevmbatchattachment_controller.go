@@ -329,6 +329,9 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	// volumeErr collects per-volume problems found before attach and detach start, for example a PVC
 	// that could not be looked up. They do not stop the reconcile, but they make it fail and retry.
 	var volumeErr error
+	// disksOnVM: the canonical volumeIDs of all disks on the VM, including the ones the cache does not
+	// know. It stays empty if the VM no longer exists.
+	disksOnVM := make(map[string]bool)
 	if vm == nil {
 		// If VM is nil, it means it is deleted from the vCenter.
 		if instance.DeletionTimestamp == nil {
@@ -343,13 +346,31 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 			request.NamespacedName)
 	} else {
 		// If VM was found on vCenter, find the volumes to be attached and detached.
-		volumesToAttach, volumesToDetach, attachedFCDs, volumeErr, err = getVolumesToAttachAndDetach(
-			batchAttachCtx, instance, vm, r.client, k8sClient, r.cnsOperatorClient)
+		volumesToAttach, volumesToDetach, attachedFCDs, disksOnVM, volumeErr, err =
+			getVolumesToAttachAndDetachWithDisksOnVM(batchAttachCtx, instance, vm, k8sClient, r.cnsOperatorClient)
 		if err != nil {
 			log.Errorf("failed to find volumes to detach for instance %s. Err: %s",
 				request.NamespacedName.String(), err)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
+	}
+
+	// Release PVCs reserved for an attach to this VM that was never recorded (see
+	// sweepOrphanedPvcReservations). The disks on the VM are known here: if they could not be listed,
+	// the reconcile has already returned with an error and retries.
+	if sweepErr := sweepOrphanedPvcReservations(batchAttachCtx, k8sClient, r.cnsOperatorClient,
+		instance, disksOnVM); sweepErr != nil {
+		if instance.DeletionTimestamp != nil {
+			// Once the instance is gone, nothing else releases these PVCs, so keep the instance's
+			// finalizer and retry.
+			log.Errorf("failed to release PVCs reserved for VM %s. Err: %s", instance.Spec.InstanceUUID, sweepErr)
+			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout,
+				sweepErr)
+		}
+		// The volumes in spec are not affected, so do not fail the reconcile. The sweep runs again on
+		// the next reconcile.
+		log.Warnf("failed to release PVCs reserved for VM %s. Will retry on the next reconcile. Err: %s",
+			instance.Spec.InstanceUUID, sweepErr)
 	}
 
 	// If instance is being deleted and VM object is also nil,
@@ -358,7 +379,8 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	if instance.DeletionTimestamp != nil && vm == nil {
 		log.Infof("Instance %s is being deleted and VM object is also deleted from VC", request.NamespacedName.String())
 
-		patchErr := removeFinalizerFromCRDInstance(batchAttachCtx, instance, r.client, k8sClient, r.cnsOperatorClient)
+		patchErr := removeFinalizerFromCRDInstance(batchAttachCtx, instance, r.client, k8sClient,
+			r.cnsOperatorClient)
 		if patchErr != nil {
 			log.Errorf("failed to update CnsNodeVMBatchAttachment %s. Err: %s", instance.Name, patchErr)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, patchErr)
@@ -742,7 +764,7 @@ func (r *Reconciler) detachVolumes(ctx context.Context,
 			continue
 		}
 		// The detach succeeded, so clean up the PVC.
-		removeFinalizerAndStatusEntry(ctx, r.client, k8sClient, r.cnsOperatorClient,
+		removeFinalizerAndStatusEntry(ctx, k8sClient, r.cnsOperatorClient,
 			instance, volumeID, volume, volumesThatFailedToDetach)
 		log.Infof("Detach call ended for volume %s of PVC %s in namespace %s for instance %s",
 			volumeID, volume.pvc, instance.Namespace, instance.Name)
@@ -804,7 +826,7 @@ func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 //
 // If the finalizer cannot be removed, the volume is added to volumesThatFailedToDetach so that the
 // next reconcile tries again.
-func removeFinalizerAndStatusEntry(ctx context.Context, client client.Client, k8sClient kubernetes.Interface,
+func removeFinalizerAndStatusEntry(ctx context.Context, k8sClient kubernetes.Interface,
 	cnsOperatorClient client.Client,
 	instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string, volume volumeToDetach,
 	volumesThatFailedToDetach map[string]error) {
@@ -819,7 +841,7 @@ func removeFinalizerAndStatusEntry(ctx context.Context, client client.Client, k8
 		return
 	}
 
-	err := removePvcFinalizer(ctx, client, k8sClient, cnsOperatorClient,
+	err := removePvcFinalizer(ctx, k8sClient, cnsOperatorClient,
 		pvc, instance.Namespace, instance.Spec.InstanceUUID)
 	if err != nil {
 		log.Errorf("failed to remove finalizer from PVC %s. Err: %s", pvc, err)
@@ -873,6 +895,21 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return unresolvedErr
 	}
 
+	// Reserve each PVC (this VM's used-by annotation and the CNS PVC protection finalizer) before its
+	// disk is attached, so that the PVC cannot be deleted while an attach of its disk may be in flight,
+	// and an attached disk always has its VM's used-by annotation, even if CSI stops right after the
+	// attach. A PVC that cannot be reserved, for example because it is being deleted, is left out of
+	// the attach and marked AttachFailed. The reservation is not undone if the attach fails: the
+	// attach may have partly applied, and removing the finalizer from an attached disk would bring
+	// back the race. A PVC in spec stays protected, and the detach, stale-entry, CR deletion and
+	// sweep paths release it once the volume leaves the spec.
+	batchAttachRequest, reservationErr := r.reservePvcsBeforeAttach(ctx, k8sClient, instance,
+		batchAttachRequest, volumeIdsInAttachList)
+	if len(batchAttachRequest) == 0 {
+		log.Infof("No volumes left to attach to VM %q", instance.Spec.InstanceUUID)
+		return errors.Join(reservationErr, unresolvedErr)
+	}
+
 	// Manage CBT for each volume before batch attach.
 	batchVolumeIDs := make([]string, 0, len(batchAttachRequest))
 	for _, req := range batchAttachRequest {
@@ -896,24 +933,10 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		log.Infof("Successfully attached all volumes")
 	}
 
-	// Update instance based on the result of BatchAttach. Adding the PVC
-	// protection finalizer involves multiple sequential API-server round trips
-	// per PVC (see addPvcFinalizer), so PVCs are processed concurrently (up to
-	// maxConcurrentPVCFinalizers at a time) to keep this from scaling linearly
-	// with the number of disks attached to a VM. Each PVC holds its own
-	// PVC lock and the API calls are independent, so this is safe.
-	type attachStatusResult struct {
-		volumeName   string
-		pvcName      string
-		volumeID     string
-		diskUUID     string
-		attachErr    error // error from the CNS attach itself, as reported in batchAttachResult
-		finalizerErr error // error from addPvcFinalizer; only attempted when attachErr == nil
-	}
-	results := make(chan attachStatusResult, len(batchAttachResult))
-	sem := make(chan struct{}, maxConcurrentPVCFinalizers)
-	var wg sync.WaitGroup
-
+	// Update instance based on the result of BatchAttach. The PVCs were reserved before the attach,
+	// so nothing is written on them here.
+	// gotResult holds the canonical volumeIDs that CNS returned a result for.
+	gotResult := make(map[string]bool, len(batchAttachResult))
 	for _, result := range batchAttachResult {
 		// volumeIdsInAttachList is keyed canonically; CNS may return the ID in the spelling it was sent.
 		pvcName, ok := volumeIdsInAttachList[common.CanonicalVolumeID(result.VolumeID)]
@@ -921,59 +944,131 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			log.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 			return fmt.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 		}
+		gotResult[common.CanonicalVolumeID(result.VolumeID)] = true
 		volumeName, ok := pvcsInAttachList[pvcName]
 		if !ok {
 			log.Errorf("failed to get volumeName for pvc %s", pvcName)
 			return fmt.Errorf("failed to get volumeName for pvc %s", pvcName)
-
 		}
+		reason := v1alpha1.ReasonAttachFailed
+		if result.Error == nil {
+			reason = ""
+		}
+		updateInstanceVolumeStatus(ctx, instance, volumeName, pvcName, result.VolumeID, result.DiskUUID,
+			result.Error, v1alpha1.ConditionAttached, reason)
+	}
 
-		result := result
+	noResultErr := markVolumesWithoutAttachResult(ctx, instance, batchAttachRequest, gotResult,
+		volumeIdsInAttachList, pvcsInAttachList, attachErr)
+	if attachErr == nil {
+		attachErr = noResultErr
+	}
+	return errors.Join(attachErr, reservationErr, unresolvedErr)
+}
+
+// reservePvcsBeforeAttach reserves the PVC of each volume in batchAttachRequest for this VM and
+// returns the requests whose PVC was reserved. A volume whose PVC could not be reserved is marked
+// AttachFailed and left out, and its error is joined into the returned error.
+func (r *Reconciler) reservePvcsBeforeAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, batchAttachRequest []volumes.BatchAttachRequest,
+	volumeIDToPVC map[string]string) ([]volumes.BatchAttachRequest, error) {
+	log := logger.GetLogger(ctx)
+
+	reservationErrs := r.reservePvcsForAttach(ctx, k8sClient, instance, batchAttachRequest, volumeIDToPVC)
+	var reservationErr error
+	reserved := make([]volumes.BatchAttachRequest, 0, len(batchAttachRequest))
+	for _, req := range batchAttachRequest {
+		pvcName := volumeIDToPVC[common.CanonicalVolumeID(req.VolumeID)]
+		if err, failed := reservationErrs[pvcName]; failed {
+			log.Errorf("Not attaching volume %s of PVC %s to VM %s, as the PVC could not be reserved. Err: %v",
+				req.VolumeID, pvcName, instance.Spec.InstanceUUID, err)
+			markAttachFailed(ctx, instance, pvcName, req.VolumeID, err)
+			reservationErr = errors.Join(reservationErr, err)
+			continue
+		}
+		reserved = append(reserved, req)
+	}
+	return reserved, reservationErr
+}
+
+// markVolumesWithoutAttachResult sets an AttachFailed status entry for each requested volume that CNS
+// returned no result for, for example because the whole batch call failed, and returns an error for
+// them (nil if every volume got a result).
+//
+// The PVC of such a volume is already reserved (this VM's used-by annotation and the finalizer), as
+// that is done before the attach. Whether the disk got attached is not known: the batch call can fail
+// after the CNS task was submitted, and the task may still have attached the disk. Without a status
+// entry, nothing would release the PVC if the volume then left the spec. With the entry, the next
+// reconcile sorts it out: a volume still in spec is attached again, and a volume removed from spec is
+// detached (if its disk did get attached) or its stale entry is removed, and either path releases
+// the PVC.
+//
+// An entry that is already Attached is never overwritten.
+func markVolumesWithoutAttachResult(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
+	batchAttachRequest []volumes.BatchAttachRequest, gotResult map[string]bool,
+	volumeIDToPVC map[string]string, pvcToVolumeName map[string]string, attachErr error) error {
+	log := logger.GetLogger(ctx)
+
+	var noResultErr error
+	for _, req := range batchAttachRequest {
+		canonicalID := common.CanonicalVolumeID(req.VolumeID)
+		if gotResult[canonicalID] {
+			continue
+		}
+		pvcName := volumeIDToPVC[canonicalID]
+		if isPvcAttachedInStatus(instance, pvcName) {
+			log.Infof("No attach result for volume %s of PVC %s, which is Attached in status. "+
+				"Keeping its entry.", req.VolumeID, pvcName)
+			continue
+		}
+		err := fmt.Errorf("no attach result for volume %s of PVC %s from CNS batch attach", req.VolumeID, pvcName)
+		if attachErr != nil {
+			err = fmt.Errorf("%w: %w", err, attachErr)
+		}
+		log.Errorf("Marking volume %s of PVC %s as AttachFailed for VM %s. Err: %v", req.VolumeID, pvcName,
+			instance.Spec.InstanceUUID, err)
+		updateInstanceVolumeStatus(ctx, instance, pvcToVolumeName[pvcName], pvcName, req.VolumeID, "", err,
+			v1alpha1.ConditionAttached, v1alpha1.ReasonAttachFailed)
+		noResultErr = errors.Join(noResultErr, err)
+	}
+	return noResultErr
+}
+
+// reservePvcsForAttach reserves the PVC of each volume in batchAttachRequest for this VM (see
+// reservePvcForAttach). It returns the PVCs that could not be reserved (PVC -> error).
+//
+// PVCs are processed concurrently (up to maxConcurrentPVCFinalizers at a time), as each PVC holds its
+// own lock and the API calls are independent.
+func (r *Reconciler) reservePvcsForAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, batchAttachRequest []volumes.BatchAttachRequest,
+	volumeIDToPVC map[string]string) map[string]error {
+	type reservation struct {
+		pvcName string
+		err     error
+	}
+	results := make(chan reservation, len(batchAttachRequest))
+	sem := make(chan struct{}, maxConcurrentPVCFinalizers)
+	var wg sync.WaitGroup
+	for _, req := range batchAttachRequest {
+		pvcName := volumeIDToPVC[common.CanonicalVolumeID(req.VolumeID)]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-
-			attachRes := attachStatusResult{
-				volumeName: volumeName,
-				pvcName:    pvcName,
-				volumeID:   result.VolumeID,
-				diskUUID:   result.DiskUUID,
-				attachErr:  result.Error,
-			}
-			// If attach was successful, add finalizer to the PVC.
-			if attachRes.attachErr == nil {
-				if pvcErr := addPvcFinalizer(ctx, r.client, k8sClient, pvcName, instance.Namespace,
-					instance.Spec.InstanceUUID); pvcErr != nil {
-					log.Errorf("failed to add finalizer %s on PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvcName)
-					attachRes.finalizerErr = pvcErr
-				}
-			}
-			results <- attachRes
+			results <- reservation{pvcName, reservePvcForAttachFn(ctx, k8sClient, pvcName,
+				instance.Namespace, instance.Spec.InstanceUUID)}
 		}()
 	}
-
 	go func() { wg.Wait(); close(results) }()
 
+	failed := make(map[string]error)
 	for res := range results {
-		reason := v1alpha1.ReasonAttachFailed
-		statusErr := res.attachErr
-		if res.attachErr == nil {
-			reason = ""
-			if res.finalizerErr != nil {
-				statusErr = res.finalizerErr
-				attachErr = errors.Join(attachErr,
-					fmt.Errorf("failed to add finalizer on PVC %s after successful attach: %w. "+
-						"Verify API server connectivity and RBAC permissions to update PVC finalizers",
-						res.pvcName, res.finalizerErr))
-			}
+		if res.err != nil {
+			failed[res.pvcName] = res.err
 		}
-		// Update instance with attach result.
-		updateInstanceVolumeStatus(ctx, instance, res.volumeName, res.pvcName, res.volumeID, res.diskUUID, statusErr,
-			v1alpha1.ConditionAttached, reason)
 	}
-	return errors.Join(attachErr, unresolvedErr)
+	return failed
 }
 
 // recordEvent records the event, sets the backOffDuration for the instance
