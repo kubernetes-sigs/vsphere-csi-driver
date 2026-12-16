@@ -2164,7 +2164,7 @@ func (c *controller) ControllerExpandVolume(ctx context.Context, req *csi.Contro
 			vCenterHost, volumeManager, volumeID, volSizeMB, nil)
 		if err != nil {
 			return nil, faultType, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to expand volume %q to %d MB: %v", volumeID, volSizeMB, err)
+				"failed to expand volume: %q to size: %d with error: %+v", volumeID, volSizeMB, err)
 		}
 
 		// For filesystem block volumes always set nodeExpansionRequired to true, even if requested size is
