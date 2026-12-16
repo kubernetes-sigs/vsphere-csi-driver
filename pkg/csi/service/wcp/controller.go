@@ -3144,7 +3144,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if admission != nil && admission.isAlreadyAdmitted() {
 			log.Infof("Snapshot marker %q is already on the PVC of volume %q, skipping the snapshot limit check",
 				admission.markerKey, volumeID)
-		} else if err := c.checkSnapshotLimit(ctx, volumeID, volumeSnapshotNamespace, snapshotLimit,
+		} else if err := c.checkSnapshotLimit(ctx, volumeID, req.Name, volumeSnapshotNamespace, snapshotLimit,
 			protectionOn); err != nil {
 			return nil, err
 		}
@@ -3188,7 +3188,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 					IsCSITransactionSupportEnabled: isFCDTransactionSupportEnabled,
 				})
 			if err != nil {
-				return nil, createSnapshotCallError(ctx, protectionOn, err,
+				return nil, c.cnsSnapshotFailure(ctx, protectionOn, admission, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 			// cnsVolumeInfo was read before the snapshot was created, so its resourceVersion guards the write.
@@ -3207,7 +3207,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			snapshotID, cnsSnapshotInfo, err = common.CreateSnapshotUtil(ctx, c.manager.VolumeManager,
 				volumeID, req.Name, nil)
 			if err != nil {
-				return nil, createSnapshotCallError(ctx, protectionOn, err,
+				return nil, c.cnsSnapshotFailure(ctx, protectionOn, admission, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 		}
@@ -3240,6 +3240,10 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			log.Warnf("The snapshot: %s was created successfully, but failed to annotate volumesnapshot %s/%s"+
 				"with annotation %s:%s. Error: %v", snapshotID, volumeSnapshotNamespace,
 				volumeSnapshotName, common.VolumeSnapshotInfoKey, snapshotID, err)
+		}
+		// The final result is returned only after the marker is gone. Until then the request is retried.
+		if err := admission.removeMarker(ctx, c.k8sClient); err != nil {
+			return nil, err
 		}
 		return createSnapshotResponse, nil
 	}

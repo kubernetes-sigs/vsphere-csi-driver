@@ -316,7 +316,12 @@ func snapshotStepError(ctx context.Context, protectionOn bool, cause error, form
 // checkSnapshotLimit rejects the snapshot when the volume already has as many snapshots as the namespace
 // allows. A failed query is not final while protection is on, because a retry of an admitted snapshot passes
 // through here.
-func (c *controller) checkSnapshotLimit(ctx context.Context, volumeID, namespace string, limit int,
+//
+// A retry whose snapshot already exists is not checked: the snapshot was counted when it was created, and
+// counting it again would reject the retry of a snapshot that succeeded but whose result was lost. With FCD
+// transaction support the snapshot ID is derived from the request name, so the snapshot is found in the list.
+// Without it CNS picks a random ID, nothing matches, and the limit is checked as before.
+func (c *controller) checkSnapshotLimit(ctx context.Context, volumeID, snapshotName, namespace string, limit int,
 	protectionOn bool) error {
 	log := logger.GetLogger(ctx)
 	snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, c.manager.VolumeManager, volumeID,
@@ -324,6 +329,15 @@ func (c *controller) checkSnapshotLimit(ctx context.Context, volumeID, namespace
 	if err != nil {
 		return snapshotStepError(ctx, protectionOn, err,
 			"failed to query snapshots for volume %q: %v", volumeID, err)
+	}
+	if ownID, ok := derivedCSISnapshotID(volumeID, snapshotName); ok {
+		for _, snapshot := range snapshotList {
+			if snapshot.SnapshotId == ownID {
+				log.Infof("Snapshot %q of volume %q already exists, skipping the snapshot limit check",
+					ownID, volumeID)
+				return nil
+			}
+		}
 	}
 	currentSnapshotCount := len(snapshotList)
 	if currentSnapshotCount >= limit {
@@ -335,4 +349,58 @@ func (c *controller) checkSnapshotLimit(ctx context.Context, volumeID, namespace
 	log.Infof("Current snapshot count for volume %q is %d, within limit of %d",
 		volumeID, currentSnapshotCount, limit)
 	return nil
+}
+
+// derivedCSISnapshotID returns the CSI snapshot ID that a snapshot created with FCD transaction support gets
+// for the request name snapshotName: the CNS snapshot ID is the request name without its "snapshot-" prefix.
+// It returns false when the name does not have that prefix.
+func derivedCSISnapshotID(volumeID, snapshotName string) (string, bool) {
+	cnsSnapshotID, ok := strings.CutPrefix(snapshotName, "snapshot-")
+	if !ok || cnsSnapshotID == "" {
+		return "", false
+	}
+	return volumeID + common.VSphereCSISnapshotIdDelimiter + cnsSnapshotID, true
+}
+
+// removeMarker removes this snapshot's marker from the PVC, once the CNS task has ended and the bookkeeping
+// that follows it is done. It does nothing when the receiver is nil, which is the case when protection is off.
+//
+// The patch names only the marker key and carries no resourceVersion, so it never conflicts with attach
+// writers. It is idempotent: a marker that is already gone (the attach controller may have removed it as
+// stale) or a PVC that is gone counts as success. Any other failure returns codes.Unavailable, so the retry
+// finds the snapshot by its operation record and removes the marker then.
+func (a *snapshotAdmission) removeMarker(ctx context.Context, k8sClient clientset.Interface) error {
+	if a == nil {
+		return nil
+	}
+	log := logger.GetLogger(ctx)
+	err := k8s.PatchPVCAnnotations(ctx, k8sClient, a.pvc.Namespace, a.pvc.Name,
+		k8s.PVCAnnotationPatch{Remove: []string{a.markerKey}})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Infof("PVC %s/%s of volume %q is gone, so is the snapshot marker %q",
+				a.pvc.Namespace, a.pvc.Name, a.volumeID, a.markerKey)
+			return nil
+		}
+		return logger.LogNewErrorCodef(log, codes.Unavailable,
+			"failed to remove the snapshot marker %q from PVC %s/%s, retry later: %v",
+			a.markerKey, a.pvc.Namespace, a.pvc.Name, err)
+	}
+	log.Infof("Removed the snapshot marker %q from PVC %s/%s of volume %q",
+		a.markerKey, a.pvc.Namespace, a.pvc.Name, a.volumeID)
+	return nil
+}
+
+// cnsSnapshotFailure returns the error for a failed CNS CreateSnapshot call. It is createSnapshotCallError, except
+// that a final code is returned only after the marker is removed: the CNS task is known to have ended, so the
+// marker has no reason to stay. If the removal fails, the error is codes.Unavailable and the retry removes it.
+func (c *controller) cnsSnapshotFailure(ctx context.Context, protectionOn bool, admission *snapshotAdmission,
+	cause error, format string, args ...interface{}) error {
+	code := createSnapshotFailureCode(ctx, protectionOn, cause)
+	if code == codes.Internal && admission != nil {
+		if err := admission.removeMarker(ctx, c.k8sClient); err != nil {
+			return err
+		}
+	}
+	return logger.LogNewErrorCodef(logger.GetLogger(ctx), code, format, args...)
 }
