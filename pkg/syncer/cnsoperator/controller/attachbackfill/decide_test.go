@@ -352,11 +352,11 @@ func TestVMNamesToRead(t *testing.T) {
 		want       []string
 	}{
 		{"dependent persistent batch needs the VM", []candidate{batchDep}, []string{"vm-a"}},
-		{"independent batch needs no VM", []candidate{batchInd}, nil},
-		{"dependent nonpersistent needs no VM", []candidate{batchNonPersistent}, nil},
+		{"independent batch needs the VM, for its attached mode", []candidate{batchInd}, []string{"vm-b"}},
+		{"dependent nonpersistent batch needs the VM", []candidate{batchNonPersistent}, []string{"vm-d"}},
 		{"legacy needs its VM", []candidate{legacy}, []string{"vm-c"}},
 		{"legacy without an owner has no VM to read", []candidate{legacyNoOwner}, nil},
-		{"with a legacy CR every batch VM is read, for precedence",
+		{"with a legacy CR every batch VM is read",
 			[]candidate{batchInd, batchNonPersistent, legacy}, []string{"vm-b", "vm-c", "vm-d"}},
 		{"duplicates are removed",
 			[]candidate{batchDep, {kind: kindBatch, vmName: "vm-a", mode: attachintent.DependentPersistent}},
@@ -605,4 +605,207 @@ func TestDecideRequeuesWhenTheVMHasNoUUIDYet(t *testing.T) {
 			assert.Equal(t, tt.wantRetry, errors.As(err, &requeue), "err: %v", err)
 		})
 	}
+}
+
+func withDiskUUID(pvc, diskUUID string) batchOpt {
+	return func(cr *batchv1alpha1.CnsNodeVMBatchAttachment) {
+		for i := range cr.Status.VolumeStatus {
+			if cr.Status.VolumeStatus[i].PersistentVolumeClaim.ClaimName == pvc {
+				cr.Status.VolumeStatus[i].PersistentVolumeClaim.DiskUUID = diskUUID
+			}
+		}
+	}
+}
+
+// inStatusEntry adds a batch status entry with the given volume name and disk UUID. The disk UUID is
+// empty for an attach that has not succeeded.
+func inStatusEntry(name, pvc, volumeID, diskUUID string) batchOpt {
+	return func(cr *batchv1alpha1.CnsNodeVMBatchAttachment) {
+		cr.Status.VolumeStatus = append(cr.Status.VolumeStatus, batchv1alpha1.VolumeStatus{
+			Name: name,
+			PersistentVolumeClaim: batchv1alpha1.PersistentVolumeClaimStatus{
+				ClaimName: pvc, CnsVolumeID: volumeID, DiskUUID: diskUUID},
+		})
+	}
+}
+
+func TestBatchCandidateCarriesVolumeNameAndDiskUUID(t *testing.T) {
+	cr := newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+		inStatus(testPVC, testVolumeID), withDiskUUID(testPVC, "disk-1"))
+	got := classify(testPVC, testVolumeID, []batchv1alpha1.CnsNodeVMBatchAttachment{cr}, nil)
+	require.False(t, got.requeue)
+	require.Len(t, got.candidates, 1)
+	assert.Equal(t, "vol-"+testPVC, got.candidates[0].volumeName)
+	assert.Equal(t, []string{"disk-1"}, got.candidates[0].diskUUIDs)
+
+	// A status entry of an earlier PVC with the same name has another volume ID, so its disk is not used.
+	other := newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+		inStatus(testPVC, "other-volume"), withDiskUUID(testPVC, "disk-old"))
+	got = classify(testPVC, testVolumeID, []batchv1alpha1.CnsNodeVMBatchAttachment{other}, nil)
+	require.False(t, got.requeue)
+	require.Len(t, got.candidates, 1)
+	assert.Empty(t, got.candidates[0].diskUUIDs)
+}
+
+// While the volume is added again under a new name, the status has an entry of the new name without a
+// disk UUID, and the entry of the disk that is still attached. The disk UUID is found in either order.
+func TestBatchCandidateReadsEveryStatusEntryOfThePVC(t *testing.T) {
+	pending := inStatusEntry("vol-"+testPVC, testPVC, testVolumeID, "")
+	detaching := inStatusEntry("data:detaching", testPVC, testVolumeID, "disk-1")
+	tests := map[string][]batchOpt{
+		"entry without a disk UUID first": {pending, detaching},
+		"entry without a disk UUID last":  {detaching, pending},
+	}
+	for name, entries := range tests {
+		t.Run(name, func(t *testing.T) {
+			opts := append([]batchOpt{inSpec(testPVC, batchv1alpha1.IndependentPersistent)}, entries...)
+			cr := newBatchCR("vm-a", uuidA, opts...)
+			got := classify(testPVC, testVolumeID, []batchv1alpha1.CnsNodeVMBatchAttachment{cr}, nil)
+			require.False(t, got.requeue)
+			require.Len(t, got.candidates, 1)
+			assert.Equal(t, []string{"disk-1"}, got.candidates[0].diskUUIDs)
+
+			vms := map[string]vmFacts{"vm-a": {Found: true, InstanceUUID: uuidA,
+				Volumes: []observedVolume{{Name: "data", DiskUUID: "disk-1", DiskMode: "Persistent"}}}}
+			decided, err := decide(pvcWith(nil), got.candidates, vms)
+			require.NoError(t, err)
+			assert.Equal(t, "dependent_persistent", decided.set[keyVM(uuidA)])
+		})
+	}
+
+	// Every recorded disk UUID is kept, once, whatever its case.
+	cr := newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+		inStatusEntry("data:detaching", testPVC, testVolumeID, "disk-1"),
+		inStatusEntry("vol-"+testPVC, testPVC, "", "DISK-1"),
+		inStatusEntry("old:detaching", testPVC, testVolumeID, "disk-2"),
+		inStatusEntry("other", "other-pvc", testVolumeID, "disk-3"))
+	got := classify(testPVC, testVolumeID, []batchv1alpha1.CnsNodeVMBatchAttachment{cr}, nil)
+	require.Len(t, got.candidates, 1)
+	assert.Equal(t, []string{"disk-1", "disk-2"}, got.candidates[0].diskUUIDs)
+}
+
+func TestStricterMode(t *testing.T) {
+	const (
+		dp  = attachintent.DependentPersistent
+		dn  = attachintent.DependentNonPersistent
+		ip  = attachintent.IndependentPersistent
+		inp = attachintent.IndependentNonPersistent
+	)
+	tests := []struct{ a, b, want attachintent.Mode }{
+		{ip, dp, dp}, {dp, ip, dp}, {dp, dn, dn}, {dn, dp, dn}, {inp, dp, dp},
+		{ip, inp, ip}, {inp, ip, inp}, {dp, dp, dp},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, stricterMode(tt.a, tt.b), "%s vs %s", tt.a, tt.b)
+	}
+}
+
+func TestModeFromVMDiskMode(t *testing.T) {
+	tests := map[string]attachintent.Mode{
+		"Persistent":               attachintent.DependentPersistent,
+		"NonPersistent":            attachintent.DependentNonPersistent,
+		"IndependentPersistent":    attachintent.IndependentPersistent,
+		"IndependentNonPersistent": attachintent.IndependentNonPersistent,
+	}
+	for in, want := range tests {
+		got, ok := modeFromVMDiskMode(in)
+		assert.True(t, ok, in)
+		assert.Equal(t, want, got, in)
+	}
+	for _, in := range []string{"", "persistent", "Unknown"} {
+		_, ok := modeFromVMDiskMode(in)
+		assert.False(t, ok, in)
+	}
+}
+
+// The batch spec can be ahead of the disk: the VM status tells the mode that the disk is attached with.
+func TestDecideUsesTheStricterOfSpecAndAttachedMode(t *testing.T) {
+	const volName = "vol-" + testPVC
+	spec := func(mode attachintent.Mode, diskUUID string) candidate {
+		c := batchCandidateFor("vm-a", uuidA, mode)
+		c.volumeName = volName
+		if diskUUID != "" {
+			c.diskUUIDs = []string{diskUUID}
+		}
+		return c
+	}
+	vm := func(labels map[string]string, vols ...observedVolume) map[string]vmFacts {
+		return map[string]vmFacts{"vm-a": {Found: true, InstanceUUID: uuidA, BiosUUID: biosA,
+			Labels: labels, Volumes: vols}}
+	}
+	tests := []struct {
+		name string
+		c    candidate
+		vms  map[string]vmFacts
+		want string
+	}{
+		{"independent spec, disk still dependent, found by name",
+			spec(attachintent.IndependentPersistent, ""),
+			vm(nil, observedVolume{Name: volName, DiskMode: "Persistent"}), "dependent_persistent"},
+		{"independent spec, disk still dependent, on a VKS node",
+			spec(attachintent.IndependentPersistent, ""),
+			vm(vksLabels(), observedVolume{Name: volName, DiskMode: "Persistent"}), "dependent_persistent,vks-node"},
+		{"independent spec, disk still dependent under the earlier volume name, found by disk UUID",
+			spec(attachintent.IndependentPersistent, "disk-1"),
+			vm(nil, observedVolume{Name: "old-name:detaching", DiskUUID: "disk-1", DiskMode: "Persistent"}),
+			"dependent_persistent"},
+		{"disk UUID is compared ignoring case",
+			spec(attachintent.IndependentPersistent, "DISK-1"),
+			vm(nil, observedVolume{Name: "old-name", DiskUUID: "disk-1", DiskMode: "Persistent"}),
+			"dependent_persistent"},
+		{"an entry of another disk with the same name is ignored",
+			spec(attachintent.IndependentPersistent, "disk-1"),
+			vm(nil, observedVolume{Name: volName, DiskUUID: "disk-2", DiskMode: "Persistent"}),
+			"independent_persistent"},
+		{"a name match without a disk UUID in the status is used",
+			spec(attachintent.IndependentPersistent, "disk-1"),
+			vm(nil, observedVolume{Name: volName, DiskMode: "NonPersistent"}), "dependent_nonpersistent"},
+		{"dependent spec, disk attached independent: the spec is stricter",
+			spec(attachintent.DependentPersistent, ""),
+			vm(nil, observedVolume{Name: volName, DiskMode: "IndependentPersistent"}), "dependent_persistent"},
+		{"dependent persistent spec, disk dependent nonpersistent",
+			spec(attachintent.DependentPersistent, ""),
+			vm(nil, observedVolume{Name: volName, DiskMode: "NonPersistent"}), "dependent_nonpersistent"},
+		{"both independent: the spec mode is kept",
+			spec(attachintent.IndependentPersistent, ""),
+			vm(nil, observedVolume{Name: volName, DiskMode: "IndependentNonPersistent"}), "independent_persistent"},
+		{"the strictest of several matches is used",
+			spec(attachintent.IndependentPersistent, "disk-1"),
+			vm(nil, observedVolume{Name: volName, DiskMode: "IndependentPersistent"},
+				observedVolume{Name: "old:detaching", DiskUUID: "disk-1", DiskMode: "Persistent"}),
+			"dependent_persistent"},
+		{"VM not found: the spec mode",
+			spec(attachintent.IndependentPersistent, ""), map[string]vmFacts{"vm-a": {}}, "independent_persistent"},
+		{"VM reports another instance UUID: the spec mode",
+			spec(attachintent.IndependentPersistent, ""),
+			map[string]vmFacts{"vm-a": {Found: true, InstanceUUID: uuidB,
+				Volumes: []observedVolume{{Name: volName, DiskMode: "Persistent"}}}},
+			"independent_persistent"},
+		{"no status entry for the volume: the spec mode",
+			spec(attachintent.IndependentPersistent, ""),
+			vm(nil, observedVolume{Name: "other", DiskMode: "Persistent"}), "independent_persistent"},
+		{"empty disk mode in the status: the spec mode",
+			spec(attachintent.IndependentPersistent, ""),
+			vm(nil, observedVolume{Name: volName}), "independent_persistent"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := decide(pvcWith(nil), []candidate{tt.c}, tt.vms)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.set[tt.c.key])
+			assert.Len(t, got.notes, 1)
+		})
+	}
+}
+
+// An existing value was written by the attach controller before the attach, so it is kept even when the
+// VM status differs.
+func TestDecideKeepsAnExistingValueWhateverTheAttachedMode(t *testing.T) {
+	c := batchCandidateFor("vm-a", uuidA, attachintent.IndependentPersistent)
+	c.volumeName = "vol-" + testPVC
+	vms := map[string]vmFacts{"vm-a": {Found: true, InstanceUUID: uuidA,
+		Volumes: []observedVolume{{Name: c.volumeName, DiskMode: "Persistent"}}}}
+	got, err := decide(pvcWith(map[string]string{c.key: "independent_persistent"}), []candidate{c}, vms)
+	require.NoError(t, err)
+	assert.NotContains(t, got.set, c.key)
 }

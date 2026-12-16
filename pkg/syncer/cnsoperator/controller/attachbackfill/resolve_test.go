@@ -390,7 +390,8 @@ func TestResolveVMReadErrorRequeues(t *testing.T) {
 	assert.Zero(t, patchCount(k8sClient))
 }
 
-func TestResolveVMReadErrorIsIgnoredWhenNoVMIsNeeded(t *testing.T) {
+// An independent batch attachment also needs its VM, because the VM status tells the attached mode.
+func TestResolveVMReadErrorRequeuesForAnIndependentAttachment(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	ctrl := newCtrlClient(t,
 		ptrBatch(newBatchCR("vm-b", uuidB, inSpec(testPVC, batchv1alpha1.IndependentPersistent))))
@@ -400,8 +401,73 @@ func TestResolveVMReadErrorIsIgnoredWhenNoVMIsNeeded(t *testing.T) {
 
 	outcome, err := r.Resolve(ctx, testKey)
 	require.NoError(t, err)
+	assert.Equal(t, OutcomeRequeue, outcome)
+	assert.Zero(t, patchCount(k8sClient))
+}
+
+// The batch spec already says independent, but the volume was added again under a new name and the disk
+// is still attached dependent under the earlier name. The VM status tells it, and the key must say
+// dependent, so a snapshot is not admitted against a dependent disk.
+func TestResolveSpecAheadOfAttachedMode(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const diskUUID = "6000C29-disk-1"
+	vm := newTestVM("vm-a", uuidA, biosA, nil)
+	vm.Status.Volumes = []vmoperatortypes.VirtualMachineVolumeStatus{{
+		Name: "data:detaching", DiskUUID: diskUUID, DiskMode: vmoperatortypes.VolumeDiskModePersistent}}
+	ctrl := newCtrlClient(t,
+		ptrBatch(newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+			inStatus(testPVC, testVolumeID), withDiskUUID(testPVC, diskUUID))),
+		vm)
+	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
+
+	outcome, err := r.Resolve(ctx, testKey)
+	require.NoError(t, err)
 	assert.Equal(t, OutcomeSynced, outcome)
-	assert.Equal(t, "independent_persistent", annotationsOf(t, k8sClient)[keyVM(uuidB)])
+	assert.Equal(t, map[string]string{
+		keyVM(uuidA):                      "dependent_persistent",
+		attachintent.AttachStateSyncedKey: "true",
+	}, annotationsOf(t, k8sClient))
+}
+
+// The status entry of the new volume name comes first and has no disk UUID, as its attach waits for the
+// detach of the disk. The disk UUID of the "<name>:detaching" entry after it still finds the disk.
+func TestResolveSpecAheadOfAttachedModeWithAPendingEntryFirst(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const diskUUID = "6000C29-disk-1"
+	vm := newTestVM("vm-a", uuidA, biosA, nil)
+	vm.Status.Volumes = []vmoperatortypes.VirtualMachineVolumeStatus{{
+		Name: "data", DiskUUID: diskUUID, DiskMode: vmoperatortypes.VolumeDiskModePersistent}}
+	ctrl := newCtrlClient(t,
+		ptrBatch(newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+			inStatusEntry("vol-"+testPVC, testPVC, testVolumeID, ""),
+			inStatusEntry("data:detaching", testPVC, testVolumeID, diskUUID))),
+		vm)
+	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
+
+	outcome, err := r.Resolve(ctx, testKey)
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSynced, outcome)
+	assert.Equal(t, map[string]string{
+		keyVM(uuidA):                      "dependent_persistent",
+		attachintent.AttachStateSyncedKey: "true",
+	}, annotationsOf(t, k8sClient))
+}
+
+// When the VM status has not reported the mode yet, the spec mode is written.
+func TestResolveFallsBackToTheSpecModeWhenTheAttachedModeIsUnknown(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	vm := newTestVM("vm-a", uuidA, biosA, nil)
+	vm.Status.Volumes = []vmoperatortypes.VirtualMachineVolumeStatus{{Name: "vol-" + testPVC}}
+	ctrl := newCtrlClient(t,
+		ptrBatch(newBatchCR("vm-a", uuidA, inSpec(testPVC, batchv1alpha1.IndependentPersistent),
+			inStatus(testPVC, testVolumeID))),
+		vm)
+	r, k8sClient := resolverFor(t, boundPVC(nil), ctrl)
+
+	outcome, err := r.Resolve(ctx, testKey)
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSynced, outcome)
+	assert.Equal(t, "independent_persistent", annotationsOf(t, k8sClient)[keyVM(uuidA)])
 }
 
 func TestResolveAttachmentReadErrorIsReturned(t *testing.T) {

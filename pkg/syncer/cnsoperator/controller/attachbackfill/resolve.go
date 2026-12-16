@@ -137,8 +137,8 @@ func (r *Resolver) Resolve(ctx context.Context, key types.NamespacedName) (Outco
 		log.Infof("PVC %s is already marked as synced, nothing to do", key)
 		return OutcomeAlreadySynced, nil
 	case err == nil:
-		log.Infof("Resolved the attach state of PVC %s: wrote %d annotation(s), left alone: %v",
-			key, len(decided.set), decided.skipped)
+		log.Infof("Resolved the attach state of PVC %s: wrote %d annotation(s), left alone: %v, modes: %v",
+			key, len(decided.set), decided.skipped, decided.notes)
 		return OutcomeSynced, nil
 	case errors.As(err, &requeue):
 		log.Infof("Requeuing PVC %s, nothing written: %s", key, requeue.reason)
@@ -259,8 +259,12 @@ func (r *Resolver) readVM(ctx context.Context, namespace, name string) (vmFacts,
 	if err != nil {
 		return vmFacts{}, err
 	}
-	log.Infof("Read VirtualMachine %s/%s (instanceUUID %q, biosUUID %q)",
-		namespace, name, vm.Status.InstanceUUID, vm.Status.BiosUUID)
+	log.Infof("Read VirtualMachine %s/%s (instanceUUID %q, biosUUID %q, %d status volume(s))",
+		namespace, name, vm.Status.InstanceUUID, vm.Status.BiosUUID, len(vm.Status.Volumes))
+	volumes := make([]observedVolume, 0, len(vm.Status.Volumes))
+	for _, v := range vm.Status.Volumes {
+		volumes = append(volumes, observedVolume{Name: v.Name, DiskUUID: v.DiskUUID, DiskMode: string(v.DiskMode)})
+	}
 	return vmFacts{Found: true, InstanceUUID: vm.Status.InstanceUUID, BiosUUID: vm.Status.BiosUUID,
-		Labels: vm.Labels}, nil
+		Labels: vm.Labels, Volumes: volumes}, nil
 }
