@@ -3883,11 +3883,10 @@ func TestCreateCNSVolumeInfoForFileVolume(t *testing.T) {
 		common.AttributeStorageClassName: "test-sc",
 	}
 	tests := []struct {
-		name          string
-		params        map[string]string
-		serviceErr    error
-		wantErrorCode codes.Code
-		wantCalls     int
+		name       string
+		params     map[string]string
+		serviceErr error
+		wantCalls  int
 	}{
 		{
 			name:      "creates the CR with the request details",
@@ -3895,21 +3894,18 @@ func TestCreateCNSVolumeInfoForFileVolume(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
-			name:          "missing pvc namespace",
-			params:        map[string]string{common.AttributeStorageClassName: "test-sc"},
-			wantErrorCode: codes.Internal,
+			name:   "missing pvc namespace is skipped",
+			params: map[string]string{common.AttributeStorageClassName: "test-sc"},
 		},
 		{
-			name:          "missing storage class name",
-			params:        map[string]string{common.AttributePvcNamespace: "test-ns"},
-			wantErrorCode: codes.Internal,
+			name:   "missing storage class name is skipped",
+			params: map[string]string{common.AttributePvcNamespace: "test-ns"},
 		},
 		{
-			name:          "create failure",
-			params:        validParams,
-			serviceErr:    fmt.Errorf("apiserver unavailable"),
-			wantErrorCode: codes.Internal,
-			wantCalls:     1,
+			name:       "create failure is only logged",
+			params:     validParams,
+			serviceErr: fmt.Errorf("apiserver unavailable"),
+			wantCalls:  1,
 		},
 	}
 	for _, tc := range tests {
@@ -3919,15 +3915,13 @@ func TestCreateCNSVolumeInfoForFileVolume(t *testing.T) {
 			volumeInfoService = recorder
 			t.Cleanup(func() { volumeInfoService = saved })
 
-			err := createCNSVolumeInfoForFileVolume(context.Background(), volumeID, tc.params, policyID, vCenter,
-				size)
+			// The helper returns nothing, so none of these cases can fail CreateVolume.
+			createCNSVolumeInfoForFileVolume(context.Background(), volumeID, tc.params, policyID, vCenter, size)
 
 			assert.Equal(t, tc.wantCalls, recorder.calls)
-			if tc.wantErrorCode != codes.OK {
-				assert.Equal(t, tc.wantErrorCode, status.Code(err))
+			if tc.wantCalls == 0 || tc.serviceErr != nil {
 				return
 			}
-			assert.NoError(t, err)
 			assert.Equal(t, volumeID, recorder.volumeID)
 			assert.Equal(t, "test-ns", recorder.namespace)
 			assert.Equal(t, policyID, recorder.policyID)
