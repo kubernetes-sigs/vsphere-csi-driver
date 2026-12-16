@@ -614,9 +614,11 @@ func getZonesFromNodeAffinityRules(pv *v1.PersistentVolume) []string {
 
 // getHostnameFromNodeAffinityRules returns the lower-cased kubernetes.io/hostname of a
 // host-local PV, or "" when the PV is not one. A host-local PV names its zone and its host
-// in the same node selector term. The result is empty when no term does, or when the
-// terms name more than one host, because a single host cannot then be chosen. A PV that
-// names a hostname without a zone predates host-local provisioning and has no host here.
+// in the same node selector term. The terms are alternatives, so every term must name a
+// zone and a host: a term that does not constrain the host lets the volume be used on
+// other hosts, and the PV is then not host-local. The result is also empty when the terms
+// name more than one host, because a single host cannot then be chosen. A PV that names a
+// hostname without a zone predates host-local provisioning and has no host here.
 func getHostnameFromNodeAffinityRules(pv *v1.PersistentVolume) string {
 	if pv == nil || pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
 		return ""
@@ -636,8 +638,8 @@ func getHostnameFromNodeAffinityRules(pv *v1.PersistentVolume) string {
 				termHostnames = append(termHostnames, expr.Values...)
 			}
 		}
-		if !hasZone {
-			continue
+		if !hasZone || len(termHostnames) == 0 {
+			return ""
 		}
 		for _, hostname := range termHostnames {
 			hostnames[strings.ToLower(hostname)] = struct{}{}
@@ -653,15 +655,20 @@ func getHostnameFromNodeAffinityRules(pv *v1.PersistentVolume) string {
 }
 
 // getHostMoIDsForAffinity returns a snapshot of the node name to ESXi host MoID map when
-// host affinity can be sent, and nil otherwise. The snapshot is taken once per use so that
-// every volume in a full sync cycle is resolved against the same map.
+// host affinity can be sent, and nil otherwise. The result is never nil when host affinity
+// can be sent, even before the map is populated, because getCnsVolumeAffinity reads nil as
+// "send no host". The snapshot is taken once per use so that every volume in a full sync
+// cycle is resolved against the same map.
 func getHostMoIDsForAffinity(ctx context.Context, metadataSyncer *metadataSyncInformer) map[string]string {
 	if metadataSyncer == nil || metadataSyncer.coCommonInterface == nil ||
 		metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload ||
 		!IsCnsVolumeAffinityEnabled || !IsHostLocalStorageEnabled {
 		return nil
 	}
-	return metadataSyncer.coCommonInterface.GetNodeNameToHostMoIDMap(ctx)
+	if hostMoIDs := metadataSyncer.coCommonInterface.GetNodeNameToHostMoIDMap(ctx); hostMoIDs != nil {
+		return hostMoIDs
+	}
+	return map[string]string{}
 }
 
 // getCnsVolumeAffinity returns the affinity to record in CNS for a PV, or nil when none
@@ -670,9 +677,9 @@ func getHostMoIDsForAffinity(ctx context.Context, metadataSyncer *metadataSyncIn
 // other PVs, so CNS never gains affinity for a volume that has none and keeps whatever it
 // already holds.
 //
-// The host of a host-local PV is added when hostMoIDs, from getHostMoIDsForAffinity, can
-// resolve the PV's node. A node that is not in the map yet leaves the host out and is
-// never guessed; a later call with a fuller map adds it.
+// The host of a host-local PV is added only when hostMoIDs, from getHostMoIDsForAffinity,
+// is not nil, which keeps the capability gating; see getHostLocalHostMoID for where the
+// host comes from.
 func getCnsVolumeAffinity(pv *v1.PersistentVolume, clusterFlavor cnstypes.CnsClusterFlavor,
 	hostMoIDs map[string]string) *cnstypes.CnsVolumeAffinity {
 	if clusterFlavor != cnstypes.CnsClusterFlavorWorkload || !IsCnsVolumeAffinityEnabled ||
@@ -684,12 +691,38 @@ func getCnsVolumeAffinity(pv *v1.PersistentVolume, clusterFlavor cnstypes.CnsClu
 		return nil
 	}
 	affinity := &cnstypes.CnsVolumeAffinity{Zones: zones}
-	if hostname := getHostnameFromNodeAffinityRules(pv); hostname != "" {
-		if hostMoID, found := hostMoIDs[hostname]; found {
+	if hostMoIDs != nil {
+		if hostMoID := getHostLocalHostMoID(pv, hostMoIDs); hostMoID != "" {
 			affinity.Host = &vimtypes.ManagedObjectReference{Type: "HostSystem", Value: hostMoID}
 		}
 	}
 	return affinity
+}
+
+// getHostLocalHostMoID returns the MoID of the ESXi host backing a host-local PV, or ""
+// when the PV is not host-local or its host is not known yet.
+//
+// Under the HostLocalStorage + PodVM v2 contract the PV node affinity names only the zone,
+// and the backing host MoID is recorded on the PV instead: in the AnnESXiHostMoID volume
+// attribute, set from the CreateVolume response and by CnsRegisterVolume, and in the
+// AnnPodVMHostPinned annotation, set by CnsRegisterVolume. That recorded host is used as is.
+//
+// A legacy host-local PV names its host by kubernetes.io/hostname in its node affinity, and
+// that node is resolved through hostMoIDs. A node that is not in the map yet leaves the
+// host out and is never guessed; a later call with a fuller map adds it.
+func getHostLocalHostMoID(pv *v1.PersistentVolume, hostMoIDs map[string]string) string {
+	if pv.Spec.CSI != nil {
+		if hostMoID := pv.Spec.CSI.VolumeAttributes[common.AnnESXiHostMoID]; hostMoID != "" {
+			return hostMoID
+		}
+	}
+	if hostMoID := pv.Annotations[common.AnnPodVMHostPinned]; hostMoID != "" {
+		return hostMoID
+	}
+	if hostname := getHostnameFromNodeAffinityRules(pv); hostname != "" {
+		return hostMoIDs[hostname]
+	}
+	return ""
 }
 
 // Based on the topology segments, this function locates

@@ -27,6 +27,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
 
 // withHostLocalStorage latches IsHostLocalStorageEnabled for the duration of a test.
@@ -93,6 +94,16 @@ func TestGetHostnameFromNodeAffinityRules(t *testing.T) {
 			name: "the same host in several terms",
 			pv:   affinityPV(hostLocalTerm("zone-a", "esx-1"), hostLocalTerm("zone-a", "ESX-1")),
 			want: "esx-1",
+		},
+		{
+			name: "a term that allows any host in another zone",
+			pv: affinityPV(hostLocalTerm("zone-a", "esx-1"),
+				affinityTerm(v1.LabelTopologyZone, "zone-b")),
+		},
+		{
+			name: "a term that names a host without a zone",
+			pv: affinityPV(hostLocalTerm("zone-a", "esx-1"),
+				affinityTerm(v1.LabelHostname, "esx-1")),
 		},
 		{
 			name: "two hosts cannot be reduced to one",
@@ -173,6 +184,41 @@ func TestGetCnsVolumeAffinityHost(t *testing.T) {
 	assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}},
 		getCnsVolumeAffinity(zonal, flavor, map[string]string{"esx-1": "host-10"}),
 		"a zonal PV never gets a host")
+}
+
+// podVMV2HostLocalPV is a host-local PV under the HostLocalStorage + PodVM v2 contract: its
+// node affinity names only the zone, and its backing host is recorded on the PV.
+func podVMV2HostLocalPV(volumeID, zone, attrHost, annHost string) *v1.PersistentVolume {
+	pv := zonalBackfillPV(volumeID, zone)
+	if attrHost != "" {
+		pv.Spec.CSI.VolumeAttributes = map[string]string{common.AnnESXiHostMoID: attrHost}
+	}
+	if annHost != "" {
+		pv.Annotations = map[string]string{common.AnnPodVMHostPinned: annHost}
+	}
+	return pv
+}
+
+func TestGetCnsVolumeAffinityPodVMV2Host(t *testing.T) {
+	withCnsVolumeAffinity(t, true)
+	flavor := cnstypes.CnsClusterFlavorWorkload
+	withHost := &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}, Host: hostRef("host-20")}
+	zonesOnly := &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}}
+
+	assert.Equal(t, withHost,
+		getCnsVolumeAffinity(podVMV2HostLocalPV("vol-1", "zone-a", "host-20", ""), flavor, map[string]string{}),
+		"the host recorded in the volume attribute is used without the node map")
+	assert.Equal(t, withHost,
+		getCnsVolumeAffinity(podVMV2HostLocalPV("vol-1", "zone-a", "", "host-20"), flavor, map[string]string{}),
+		"the host recorded in the pin annotation is used without the node map")
+	assert.Equal(t, zonesOnly,
+		getCnsVolumeAffinity(podVMV2HostLocalPV("vol-1", "zone-a", "host-20", "host-20"), flavor, nil),
+		"no map means the host-local capability is off, so no host is sent")
+
+	legacy := hostLocalBackfillPV("vol-1", "zone-a", "esx-1")
+	assert.Equal(t, &cnstypes.CnsVolumeAffinity{Zones: []string{"zone-a"}, Host: hostRef("host-10")},
+		getCnsVolumeAffinity(legacy, flavor, map[string]string{"esx-1": "host-10"}),
+		"a legacy PV without a recorded host still resolves its hostname")
 }
 
 // TestCsiPVUpdatedSendsHost checks which host-local PVs name their host in their first
@@ -292,6 +338,15 @@ func TestGetAffinityBackfillSpecsHost(t *testing.T) {
 		specs = run(t, withCnsHost([]string{"zone-a"}, nil), nodes)
 		require.Len(t, specs, 1)
 		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Host: hostRef("host-10")}, specs[0].Metadata.Affinity)
+	})
+
+	t.Run("restores the recorded host of a PodVM v2 host-local PV", func(t *testing.T) {
+		withCnsVolumeAffinity(t, true)
+		podVMV2 := []*v1.PersistentVolume{podVMV2HostLocalPV("vol-1", "zone-a", "host-20", "host-20")}
+		specs := getAffinityBackfillSpecs([]cnstypes.CnsVolume{withCnsHost([]string{"zone-a"}, nil)},
+			podVMV2, cluster, map[string]string{})
+		require.Len(t, specs, 1)
+		assert.Equal(t, &cnstypes.CnsVolumeAffinity{Host: hostRef("host-20")}, specs[0].Metadata.Affinity)
 	})
 
 	t.Run("sends no host without a node map", func(t *testing.T) {
