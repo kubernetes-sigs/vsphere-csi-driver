@@ -92,7 +92,7 @@ func DiscoverTagEntities(ctx context.Context) error {
 			return logger.LogNewErrorf(log, "failed to create tagManager. Error: %v", err)
 		}
 		for _, cat := range categories {
-			// The tagging.Manager replacement needs vSphere 9.0+, and older vCenters are still supported.
+			//lint:ignore SA1019 tagging.Manager needs vSphere 9.0+, and older vCenters are still supported.
 			topoTags, err := tagManager.GetTagsForCategory(ctx, cat) //nolint:staticcheck // SA1019
 			if err != nil {
 				return logger.LogNewErrorf(log, "failed to fetch tags for category %q", cat)
@@ -516,7 +516,7 @@ func RefreshPreferentialDatastoresForMultiVCenter(ctx context.Context) error {
 		}
 
 		// Get tags for category reserved for preferred datastore tagging.
-		// The tagging.Manager replacement needs vSphere 9.0+, and older vCenters are still supported.
+		//lint:ignore SA1019 tagging.Manager needs vSphere 9.0+, and older vCenters are still supported.
 		tagIds, err := tagMgr.ListTagsForCategory(ctx, PreferredDatastoresCategory) //nolint:staticcheck // SA1019
 		if err != nil {
 			log.Warnf("failed to retrieve tags for category %q in vCenter %q. Reason: %+v",
