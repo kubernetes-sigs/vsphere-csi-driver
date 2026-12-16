@@ -398,6 +398,17 @@ func TestClassifyPVCTable(t *testing.T) {
 			wantReason: policysyncv1alpha1.ReasonModifyInProgress,
 		},
 		{
+			name: "unapplied user VAC before csi-resizer sets status",
+			buildInput: func() classifyInput {
+				p := basePVC()
+				p.Spec.VolumeAttributesClassName = strPtr("vac-a")
+				p.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
+				return classifyInput{pvc: p, volumeID: "vol-1", cnsVol: cnsB, policies: policies}
+			},
+			wantState:  policysyncv1alpha1.VolumeSyncStateSkipped,
+			wantReason: policysyncv1alpha1.ReasonModifyInProgress,
+		},
+		{
 			name: "migration-cr pair present without SPC label",
 			buildInput: func() classifyInput {
 				return classifyInput{
@@ -537,6 +548,7 @@ func TestClassifyPVCTable(t *testing.T) {
 			buildInput: func() classifyInput {
 				p := basePVC()
 				p.Spec.VolumeAttributesClassName = strPtr("vac-a")
+				p.Status.CurrentVolumeAttributesClassName = strPtr("vac-a")
 				return classifyInput{pvc: p, volumeID: "vol-1", cnsVol: cnsB, policies: policies}
 			},
 			wantState:      policysyncv1alpha1.VolumeSyncStatePlanned,

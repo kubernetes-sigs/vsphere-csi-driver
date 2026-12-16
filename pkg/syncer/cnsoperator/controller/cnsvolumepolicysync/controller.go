@@ -153,6 +153,7 @@ func Add(
 
 	r := &Reconciler{
 		client:               mgr.GetClient(),
+		apiReader:            mgr.GetAPIReader(),
 		scheme:               mgr.GetScheme(),
 		configInfo:           configInfo,
 		volumeManager:        volumeManager,
@@ -232,6 +233,7 @@ func volumeAttributesClassAPIAvailable(cfg *restclient.Config) (bool, error) {
 // Reconciler reconciles CnsVolumePolicySync objects.
 type Reconciler struct {
 	client           client.Client
+	apiReader        client.Reader
 	scheme           *runtime.Scheme
 	configInfo       *commonconfig.ConfigurationInfo
 	volumeManager    volumes.Manager
@@ -407,47 +409,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.mu.Unlock()
 	}
 
-	// 7. Dry-run completes directly once the item cache catches up to the scanned count.
-	if syncCR.Spec.DryRun {
-		items, err := r.listItemsForSync(ctx, syncCR)
+	items, err := listItemsForSync(ctx, r.client, syncCR)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if expected := expectedItemCount(syncCR); len(items) < expected {
+		// ScanComplete is written after all Creates returned. A consistent API list can
+		// distinguish informer lag from permanent loss, such as namespace deletion.
+		liveItems, err := listItemsForSync(ctx, r.apiReader, syncCR)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		completedNow, requeueAfter, err := r.syncParentStatus(ctx, syncCR, items)
+		if len(liveItems) < expected {
+			return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing,
+				fmt.Sprintf("expected %d items from the completed scan, found %d", expected, len(liveItems)))
+		}
+		return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
+	}
+
+	var trackRequeue time.Duration
+	if !syncCR.Spec.DryRun {
+		r.clearObservedInFlightStarts(syncCR.UID, items)
+		trackRequeue, err = r.trackInProgressItems(ctx, syncCR, items)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if completedNow {
-			r.cleanupSyncMemory(syncCR.UID)
-			r.enqueueNextPendingSync(ctx, syncCR.UID)
-			return r.handleTTL(ctx, syncCR)
+		if err := r.startPlannedItems(ctx, syncCR, items); err != nil {
+			return reconcile.Result{}, err
 		}
-		if requeueAfter > 0 {
-			return reconcile.Result{RequeueAfter: requeueAfter}, nil
+
+		// Refresh items so status reflects transitions made during this reconcile pass.
+		items, err = listItemsForSync(ctx, r.client, syncCR)
+		if err != nil {
+			return reconcile.Result{}, err
 		}
-		return reconcile.Result{}, nil
-	}
-
-	// 8. Modifying phase: track InProgress items, start Planned items up to concurrency window,
-	// then recompute parent status.
-	items, err := r.listItemsForSync(ctx, syncCR)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	r.clearObservedInFlightStarts(syncCR.UID, items)
-
-	trackRequeue, err := r.trackInProgressItems(ctx, syncCR, items)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	if err := r.startPlannedItems(ctx, syncCR, items); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// Refresh items so status reflects transitions made during this reconcile pass.
-	items, err = r.listItemsForSync(ctx, syncCR)
-	if err != nil {
-		return reconcile.Result{}, err
 	}
 	completedNow, statusRequeue, err := r.syncParentStatus(ctx, syncCR, items)
 	if err != nil {

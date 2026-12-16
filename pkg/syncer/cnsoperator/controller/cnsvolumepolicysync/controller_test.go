@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -42,7 +43,10 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	storagelisters "k8s.io/client-go/listers/storage/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -241,6 +245,7 @@ func newTestHarness(
 
 	h.reconciler = &Reconciler{
 		client:               ctrlClient,
+		apiReader:            ctrlClient,
 		scheme:               scheme,
 		configInfo:           cfgInfo,
 		volumeManager:        volMgr,
@@ -464,6 +469,20 @@ func TestModifyWindowAndFullLifecycle(t *testing.T) {
 	_, err = h.reconcile("window-sweep")
 	require.NoError(t, err)
 
+	// A subsequent reconcile sees the item writes while the PVC informer still shows
+	// the pre-patch PVCs. Neither active item should release its slot.
+	pvcLister := h.reconciler.pvcLister
+	stalePVCs := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	for _, obj := range k8sObjs {
+		if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+			require.NoError(t, stalePVCs.Add(pvc))
+		}
+	}
+	h.reconciler.pvcLister = corelisters.NewPersistentVolumeClaimLister(stalePVCs)
+	_, err = h.reconcile("window-sweep")
+	require.NoError(t, err)
+	h.reconciler.pvcLister = pvcLister
+
 	got := h.getSync("window-sweep")
 	assert.Equal(t, policysyncv1alpha1.SyncPhaseModifying, got.Status.Phase)
 	assert.Equal(t, int32(2), got.Status.Summary.InProgress)
@@ -477,6 +496,7 @@ func TestModifyWindowAndFullLifecycle(t *testing.T) {
 		require.NotNil(t, p.Spec.VolumeAttributesClassName)
 		assert.Equal(t, "vac-b", *p.Spec.VolumeAttributesClassName)
 		assert.Equal(t, "window-sweep", p.Annotations[common.AnnVolumePolicySync])
+		assert.Equal(t, string(syncCR.UID), p.Annotations[common.AnnVolumePolicySyncUID])
 
 		// Simulate csi-resizer completing the modification.
 		p.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
@@ -543,19 +563,18 @@ func TestRecheckRacesBeforePatch(t *testing.T) {
 		wantReason string
 	}{
 		{
-			name: "PVC becomes attached",
+			name: "PVC becomes attached before the VolumeAttachment informer sees it",
 			mutate: func(h *testHarness, _ *corev1.PersistentVolumeClaim) {
 				_, err := h.k8sClient.StorageV1().VolumeAttachments().Create(context.Background(), &storagev1.VolumeAttachment{
 					ObjectMeta: metav1.ObjectMeta{Name: "va-race"},
 					Spec: storagev1.VolumeAttachmentSpec{
 						Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: strPtr("pv-1")},
 					},
+					Status: storagev1.VolumeAttachmentStatus{Attached: true},
 				}, metav1.CreateOptions{})
 				require.NoError(t, err)
-				require.Eventually(t, func() bool {
-					_, getErr := h.reconciler.vaLister.Get("va-race")
-					return getErr == nil
-				}, 2*time.Second, 10*time.Millisecond)
+				h.reconciler.vaLister = storagelisters.NewVolumeAttachmentLister(
+					cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 			},
 			wantReason: policysyncv1alpha1.ReasonAttached,
 		},
@@ -613,6 +632,56 @@ func TestRecheckRacesBeforePatch(t *testing.T) {
 				require.NoError(t, err)
 			},
 			wantReason: policysyncv1alpha1.ReasonModifyInProgress,
+		},
+		{
+			name: "requested VAC differs from current VAC before ModifyVolumeStatus is set",
+			mutate: func(h *testHarness, pvc *corev1.PersistentVolumeClaim) {
+				pvc.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
+				_, err := h.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).UpdateStatus(
+					context.Background(), pvc, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			},
+			wantReason: policysyncv1alpha1.ReasonModifyInProgress,
+		},
+		{
+			name: "target VAC is recreated with a different storage policy",
+			mutate: func(h *testHarness, _ *corev1.PersistentVolumeClaim) {
+				ctx := context.Background()
+				vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "vac-b"}}
+				require.NoError(t, h.ctrlClient.Delete(ctx, vac))
+				vac.DriverName = common.VSphereCSIDriverName
+				vac.Parameters = map[string]string{"storagePolicyID": "policy-c"}
+				require.NoError(t, h.ctrlClient.Create(ctx, vac))
+			},
+			wantReason: policysyncv1alpha1.ReasonTargetVACChanged,
+		},
+		{
+			name: "target VAC is deleted",
+			mutate: func(h *testHarness, _ *corev1.PersistentVolumeClaim) {
+				vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "vac-b"}}
+				require.NoError(t, h.ctrlClient.Delete(context.Background(), vac))
+			},
+			wantReason: policysyncv1alpha1.ReasonTargetVACChanged,
+		},
+		{
+			name: "guest cluster annotation is backfilled",
+			mutate: func(h *testHarness, pvc *corev1.PersistentVolumeClaim) {
+				pvc.Annotations = map[string]string{common.AnnKeyGuestClusterPvc: `{"clusterName":"vks-1"}`}
+				_, err := h.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Update(
+					context.Background(), pvc, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			},
+			wantReason: policysyncv1alpha1.ReasonGuestClusterUnavailable,
+		},
+		{
+			name: "PVC becomes a VM-owned disk",
+			mutate: func(h *testHarness, pvc *corev1.PersistentVolumeClaim) {
+				pvc.OwnerReferences = []metav1.OwnerReference{{Kind: common.OwnerKindVirtualMachine, Name: "vm-1"}}
+				_, err := h.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Update(
+					context.Background(), pvc, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			},
+			wantReason: policysyncv1alpha1.ReasonVKSNodeVolume,
 		},
 		{
 			name: "DevOps VAC edit before ModifyVolumeStatus is set -> PVCChanged",
@@ -719,6 +788,9 @@ func TestRecheckRacesBeforePatch(t *testing.T) {
 			assert.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, items[0].Status.State)
 			assert.Equal(t, tc.wantReason, items[0].Status.Reason)
 			assert.Equal(t, string(policysyncv1alpha1.VolumeSyncStateSkipped), items[0].Labels[policysyncv1alpha1.LabelState])
+			for _, action := range h.k8sClient.Actions() {
+				assert.False(t, action.Matches("patch", "persistentvolumeclaims"))
+			}
 		})
 	}
 }
@@ -902,8 +974,12 @@ func indexString(s, sub string) int {
 }
 
 func TestTrackingCrashResumeOvertakenInfeasibleAndStillWaiting(t *testing.T) {
-	t.Run("A1: InProgress item with previousVAC and unpatched PVC resumes patch", func(t *testing.T) {
+	t.Run("crash before patch resumes even when the previous sweep had the same name", func(t *testing.T) {
 		pvc, pv := makeBoundPair("ns-a", "pvc-1", "uid-1", "pv-1", "vol-1", "vac-a")
+		pvc.Annotations = map[string]string{
+			common.AnnVolumePolicySync:    "resume-sweep",
+			common.AnnVolumePolicySyncUID: "previous-sweep-uid",
+		}
 		now := metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
 		syncCR := &policysyncv1alpha1.CnsVolumePolicySync{
 			ObjectMeta: metav1.ObjectMeta{
@@ -969,12 +1045,15 @@ func TestTrackingCrashResumeOvertakenInfeasibleAndStillWaiting(t *testing.T) {
 		require.NotNil(t, gotPVC.Spec.VolumeAttributesClassName)
 		assert.Equal(t, "vac-b", *gotPVC.Spec.VolumeAttributesClassName)
 		assert.Equal(t, "resume-sweep", gotPVC.Annotations[common.AnnVolumePolicySync])
+		assert.Equal(t, string(syncCR.UID), gotPVC.Annotations[common.AnnVolumePolicySyncUID])
 	})
 
-	t.Run("Overtaken when another writer changes VAC after patch landed", func(t *testing.T) {
+	t.Run("Overtaken when another writer restores previous VAC after patch landed", func(t *testing.T) {
 		pvc, pv := makeBoundPair("ns-a", "pvc-1", "uid-1", "pv-1", "vol-1", "vac-a")
-		pvc.Annotations = map[string]string{common.AnnVolumePolicySync: "overtake-sweep"}
-		pvc.Spec.VolumeAttributesClassName = strPtr("vac-c")
+		pvc.Annotations = map[string]string{
+			common.AnnVolumePolicySync:    "overtake-sweep",
+			common.AnnVolumePolicySyncUID: "sync-uid-ov",
+		}
 		now := metav1.NewTime(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
 		syncCR := &policysyncv1alpha1.CnsVolumePolicySync{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1021,7 +1100,7 @@ func TestTrackingCrashResumeOvertakenInfeasibleAndStillWaiting(t *testing.T) {
 		require.Len(t, items, 1)
 		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, items[0].Status.State)
 		assert.Equal(t, policysyncv1alpha1.ReasonOvertaken, items[0].Status.Reason)
-		assert.Contains(t, items[0].Status.Message, "vac-c")
+		assert.Contains(t, items[0].Status.Message, "vac-a")
 	})
 
 	t.Run("Infeasible ModifyVolumeStatus transitions to Failed/Infeasible", func(t *testing.T) {
@@ -1247,24 +1326,53 @@ func TestCacheLagCompletionGuard(t *testing.T) {
 		},
 	}
 
-	h := newTestHarness(t, nil, []client.Object{syncCR, item1}, nil)
-
-	res, err := h.reconcile("lag-sweep")
-	require.NoError(t, err)
-	assert.Equal(t, cacheLagCompletionRequeue, res.RequeueAfter)
-	assert.NotEqual(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync("lag-sweep").Status.Phase)
-
-	// Once the second item appears in the cache, completion proceeds.
 	item2 := item1.DeepCopy()
 	item2.Name = policysyncv1alpha1.ItemName("sync-uid-lag", "uid-2")
 	item2.Spec.PVCName = "p2"
 	item2.Spec.PVCUID = "uid-2"
-	item2.ResourceVersion = ""
-	require.NoError(t, h.ctrlClient.Create(context.Background(), item2))
 
-	_, err = h.reconcile("lag-sweep")
-	require.NoError(t, err)
-	assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync("lag-sweep").Status.Phase)
+	t.Run("item exists in the API server while the cache catches up", func(t *testing.T) {
+		h := newTestHarness(t, nil, []client.Object{syncCR, item1}, nil)
+		h.reconciler.apiReader = fake.NewClientBuilder().WithScheme(h.reconciler.scheme).
+			WithObjects(item1.DeepCopy(), item2.DeepCopy()).Build()
+
+		res, err := h.reconcile("lag-sweep")
+		require.NoError(t, err)
+		assert.Equal(t, cacheLagCompletionRequeue, res.RequeueAfter)
+		assert.Equal(t, policysyncv1alpha1.SyncPhaseScanning, h.getSync("lag-sweep").Status.Phase)
+
+		require.NoError(t, h.ctrlClient.Create(context.Background(), item2.DeepCopy()))
+		_, err = h.reconcile("lag-sweep")
+		require.NoError(t, err)
+		assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync("lag-sweep").Status.Phase)
+	})
+
+	t.Run("permanently missing item fails the sweep and unblocks the queue", func(t *testing.T) {
+		next := &policysyncv1alpha1.CnsVolumePolicySync{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "next-sweep",
+				UID:        "next-sweep-uid",
+				Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer},
+			},
+			Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{DryRun: true, AllVolumes: true},
+		}
+		h := newTestHarness(t, nil, []client.Object{syncCR, item1, item2, next}, nil)
+		require.NoError(t, h.ctrlClient.Delete(context.Background(), item2.DeepCopy()))
+
+		_, err := h.reconcile("lag-sweep")
+		require.NoError(t, err)
+		status := h.getSync("lag-sweep").Status
+		assert.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+		assert.NotNil(t, status.CompletionTime)
+		ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
+		require.NotNil(t, ready)
+		assert.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
+		require.Len(t, h.eventCh, 1)
+		assert.Equal(t, next.Name, (<-h.eventCh).Object.GetName())
+		_, err = h.reconcile(next.Name)
+		require.NoError(t, err)
+		assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync(next.Name).Status.Phase)
+	})
 }
 
 func TestSingletonQueueTTLAndFinalizerCleanup(t *testing.T) {
@@ -1677,4 +1785,44 @@ func TestInterruptedScanResumeAndScanFailure(t *testing.T) {
 		assert.Equal(t, int32(2), gotSync.Status.Summary.Unresolved)
 		assertSummaryInvariant(t, gotSync.Status.Summary)
 	})
+}
+
+func TestGuestClusterNameLabelValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		guestClusterName string
+		wantSpecName     string
+	}{
+		{name: "invalid name", guestClusterName: "invalid name"},
+		{
+			name:             "valid cluster name too long for a label value",
+			guestClusterName: strings.Repeat("a", 40) + "." + strings.Repeat("b", 30),
+			wantSpecName:     strings.Repeat("a", 40) + "." + strings.Repeat("b", 30),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc, pv := makeBoundPair("ns-a", "pvc-1", "uid-1", "pv-1", "vol-1", "")
+			pvc.Annotations = map[string]string{
+				common.AnnKeyGuestClusterPvc: fmt.Sprintf(`{"clusterName":%q}`, tc.guestClusterName),
+			}
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "guest-sweep",
+					UID:        "guest-sweep-uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer},
+				},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
+			}
+			h := newTestHarness(t, []runtime.Object{pvc, pv}, []client.Object{sweep},
+				[]cnstypes.CnsVolume{makeBlockCNSVol("vol-1", "policy-b")})
+			_, err := h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync(sweep.Name).Status.Phase)
+			items := h.listItems(string(sweep.UID))
+			require.Len(t, items, 1)
+			assert.Equal(t, policysyncv1alpha1.ReasonGuestClusterUnavailable, items[0].Status.Reason)
+			assert.Equal(t, tc.wantSpecName, items[0].Spec.GuestCluster)
+			assert.NotContains(t, items[0].Labels, policysyncv1alpha1.LabelGuestCluster)
+		})
+	}
 }

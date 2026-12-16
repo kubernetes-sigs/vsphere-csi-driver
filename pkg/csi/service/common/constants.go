@@ -811,6 +811,8 @@ const (
 	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
 	// so a label selector on PVCs never matches it.
 	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
+	// AnnVolumePolicySyncUID identifies which sweep patched a Supervisor PVC, even if the name is reused.
+	AnnVolumePolicySyncUID = "cns.vmware.com/volume-policy-synced-by-uid"
 	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
 	// pvCSI applied a sweep's hint.
 	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"

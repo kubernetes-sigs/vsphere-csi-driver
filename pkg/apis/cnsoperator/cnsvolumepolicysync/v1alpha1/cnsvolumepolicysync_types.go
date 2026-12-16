@@ -85,6 +85,8 @@ const (
 	ReasonInvalidSpec = "InvalidSpec"
 	// ReasonScanFailed is the reason of Ready=False on a Failed sweep whose scan kept failing.
 	ReasonScanFailed = "ScanFailed"
+	// ReasonItemsMissing is the reason of Ready=False when items from a completed scan are missing.
+	ReasonItemsMissing = "ItemsMissing"
 )
 
 // CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:

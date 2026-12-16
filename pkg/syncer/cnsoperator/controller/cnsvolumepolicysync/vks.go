@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
@@ -56,8 +57,14 @@ func detectVKSBackedPVC(pvc *corev1.PersistentVolumeClaim) guestPVCInfo {
 		info.isVKS = true
 		var parsed map[string]string
 		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
-			info.guestCluster = strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterName])
-			info.guestClusterID = strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterID])
+			if name := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterName]); name != "" &&
+				len(validation.IsDNS1123Subdomain(name)) == 0 {
+				info.guestCluster = name
+			}
+			if id := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterID]); id != "" &&
+				len(validation.IsValidLabelValue(id)) == 0 {
+				info.guestClusterID = id
+			}
 			if ns := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyNamespace]); ns != "" &&
 				len(ns) <= maxGuestPVCNamespaceLen {
 				info.guestPVCNamespace = ns

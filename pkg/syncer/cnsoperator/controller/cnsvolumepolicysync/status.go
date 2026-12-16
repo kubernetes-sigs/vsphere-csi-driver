@@ -46,16 +46,21 @@ const (
 
 // listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
 // recreated sweep with the same name never adopts items from a deleting predecessor).
-func (r *Reconciler) listItemsForSync(
+func listItemsForSync(
 	ctx context.Context,
+	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
 	itemList := &policysyncv1alpha1.CnsVolumePolicySyncItemList{}
-	if err := r.client.List(ctx, itemList,
+	if err := reader.List(ctx, itemList,
 		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}); err != nil {
 		return nil, err
 	}
 	return itemList.Items, nil
+}
+
+func expectedItemCount(syncCR *policysyncv1alpha1.CnsVolumePolicySync) int {
+	return max(0, int(syncCR.Status.Summary.Scanned-syncCR.Status.Summary.InSync))
 }
 
 // transitionItem atomically updates both item's state label and status (items intentionally have
@@ -270,14 +275,10 @@ func (r *Reconciler) syncParentStatus(
 	updated.Status.GuestClustersTruncated = truncated
 
 	scanComplete := meta.IsStatusConditionTrue(updated.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
-	expectedItems := int(updated.Status.Summary.Scanned - updated.Status.Summary.InSync)
-	if expectedItems < 0 {
-		expectedItems = 0
-	}
 
 	// A3 cache-lag completion guard: do not declare the sweep Completed until the item cache
 	// actually reflects all (scanned - inSync) created items and every item is final.
-	cacheLagged := scanComplete && len(items) < expectedItems
+	cacheLagged := scanComplete && len(items) < expectedItemCount(syncCR)
 	phaseChanged := false
 	if scanComplete && !cacheLagged && allFinal && !updated.Status.Phase.IsTerminal() {
 		now := metav1.NewTime(r.now())

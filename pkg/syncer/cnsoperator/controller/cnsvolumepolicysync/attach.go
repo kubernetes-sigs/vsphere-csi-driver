@@ -203,14 +203,13 @@ func isPVCAttachedFresh(
 	ctx context.Context,
 	pvc *corev1.PersistentVolumeClaim,
 	k8sClient clientset.Interface,
-	vaLister storagelistersv1.VolumeAttachmentLister,
-	cnsClient client.Reader,
+	apiReader client.Reader,
 	vmOperatorClient client.Client,
 ) (bool, error) {
 	if pvc == nil {
 		return false, nil
 	}
-	snap, err := loadAttachmentSnapshot(ctx, []string{pvc.Namespace}, k8sClient, vaLister, cnsClient, vmOperatorClient)
+	snap, err := loadAttachmentSnapshot(ctx, []string{pvc.Namespace}, k8sClient, nil, apiReader, vmOperatorClient)
 	if err != nil {
 		return false, err
 	}

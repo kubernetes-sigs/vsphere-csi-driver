@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -284,7 +285,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 
 	// List any items already created by an earlier interrupted scan pass of this same sweep so we
 	// neither recreate them nor count a PVC that already has an item as inSync.
-	existingItems, err := r.listItemsForSync(ctx, syncCR)
+	existingItems, err := listItemsForSync(ctx, r.apiReader, syncCR)
 	if err != nil {
 		return fmt.Errorf("failed to list existing items for sweep %q: %w", syncCR.Name, err)
 	}
@@ -419,7 +420,7 @@ func (r *Reconciler) buildSyncItem(
 		policysyncv1alpha1.LabelSyncUID: string(syncCR.UID),
 		policysyncv1alpha1.LabelState:   string(res.state),
 	}
-	if res.guestCluster != "" {
+	if res.guestCluster != "" && len(validation.IsValidLabelValue(res.guestCluster)) == 0 {
 		itemLabels[policysyncv1alpha1.LabelGuestCluster] = res.guestCluster
 	}
 

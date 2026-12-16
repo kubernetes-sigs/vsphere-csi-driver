@@ -27,11 +27,14 @@ import (
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -194,6 +197,13 @@ func (r *Reconciler) executeItemModify(
 				"PVC is being deleted", nil)
 		}
 
+		// A retried patch may conflict after the API server committed the previous attempt.
+		if item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress &&
+			pvc.Annotations[common.AnnVolumePolicySyncUID] == string(syncCR.UID) &&
+			derefString(pvc.Spec.VolumeAttributesClassName) == item.Spec.TargetVAC {
+			return true, nil
+		}
+
 		skipReason, skipMsg, recheckErr := r.recheckBeforePatch(ctx, item, pvc)
 		if recheckErr != nil {
 			return false, recheckErr
@@ -261,8 +271,15 @@ func (r *Reconciler) recheckBeforePatch(
 	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 	pvc *corev1.PersistentVolumeClaim,
 ) (skipReason, skipMsg string, err error) {
+	if isVKSNodeOrBootDiskPVC(pvc) {
+		return policysyncv1alpha1.ReasonVKSNodeVolume, "PVC is now owned by a VirtualMachine or VSphereMachine", nil
+	}
+	if detectVKSBackedPVC(pvc).isVKS {
+		return policysyncv1alpha1.ReasonGuestClusterUnavailable, "VKS-backed PVCs require hint-based policy sync", nil
+	}
+
 	// 1. Fresh attachment check.
-	attached, err := isPVCAttachedFresh(ctx, pvc, r.k8sClient, r.vaLister, r.client, r.vmOperatorClient)
+	attached, err := isPVCAttachedFresh(ctx, pvc, r.k8sClient, r.apiReader, r.vmOperatorClient)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to re-check attachment for PVC %s/%s: %w",
 			pvc.Namespace, pvc.Name, err)
@@ -319,6 +336,10 @@ func (r *Reconciler) recheckBeforePatch(
 				item.Spec.PreviousVAC, currentSpecVAC), nil
 	}
 
+	if hasUnappliedVAC(pvc) {
+		return policysyncv1alpha1.ReasonModifyInProgress, "PVC's requested VolumeAttributesClass has not taken effect", nil
+	}
+
 	// 7. CNS policy changed again (or volume disappeared from CNS).
 	if !foundInCNS {
 		return policysyncv1alpha1.ReasonCNSPolicyChanged,
@@ -330,6 +351,22 @@ func (r *Reconciler) recheckBeforePatch(
 				item.Spec.ToStoragePolicyID, cnsPolicyID), nil
 	}
 
+	// A VAC's parameters are immutable, but a VAC can be deleted and recreated under the same name.
+	vac := &storagev1.VolumeAttributesClass{}
+	err = r.apiReader.Get(ctx, client.ObjectKey{Name: item.Spec.TargetVAC}, vac)
+	if apierrors.IsNotFound(err) {
+		return policysyncv1alpha1.ReasonTargetVACChanged,
+			fmt.Sprintf("target VolumeAttributesClass %q no longer exists", item.Spec.TargetVAC), nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("failed to re-check target VolumeAttributesClass %q: %w", item.Spec.TargetVAC, err)
+	}
+	if vac.DeletionTimestamp != nil || vac.DriverName != common.VSphereCSIDriverName ||
+		canonicalPolicyID(crypto.GetStoragePolicyIDFromVAC(vac)) != canonicalPolicyID(item.Spec.ToStoragePolicyID) {
+		return policysyncv1alpha1.ReasonTargetVACChanged,
+			fmt.Sprintf("target VolumeAttributesClass %q can no longer be used to apply policy %s",
+				item.Spec.TargetVAC, item.Spec.ToStoragePolicyID), nil
+	}
 	return "", "", nil
 }
 
@@ -372,7 +409,8 @@ func (r *Reconciler) patchPVCVACWithRetry(
 		"metadata": map[string]interface{}{
 			"resourceVersion": pvc.ResourceVersion,
 			"annotations": map[string]interface{}{
-				common.AnnVolumePolicySync: syncCR.Name,
+				common.AnnVolumePolicySync:    syncCR.Name,
+				common.AnnVolumePolicySyncUID: string(syncCR.UID),
 			},
 		},
 		"spec": map[string]interface{}{

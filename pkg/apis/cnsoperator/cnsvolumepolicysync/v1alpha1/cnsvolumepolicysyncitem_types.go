@@ -110,6 +110,7 @@ const (
 	ReasonAlreadyInSync                = "AlreadyInSync"
 	ReasonPVCChanged                   = "PVCChanged"
 	ReasonCNSPolicyChanged             = "CNSPolicyChanged"
+	ReasonTargetVACChanged             = "TargetVACChanged"
 	ReasonPVCReplaced                  = "PVCReplaced"
 	ReasonPVCDeleted                   = "PVCDeleted"
 	ReasonQuotaExceeded                = "QuotaExceeded"
@@ -148,7 +149,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		ReasonAmbiguousVAC, ReasonPolicyNotAssignedToNamespace, ReasonUnknownEffectivePolicy,
 		ReasonEncryptionPolicyMismatch, ReasonGuestClusterUnavailable,
 		// At re-check, before the change is requested.
-		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged,
+		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged, ReasonTargetVACChanged,
 		// Any time before the change is requested.
 		ReasonPVCReplaced, ReasonPVCDeleted,
 	},

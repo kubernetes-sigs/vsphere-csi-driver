@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 )
 
 // cnsVolumeTruth holds the relevant CNS query fields for one volume.
@@ -63,6 +64,11 @@ type classifyResult struct {
 	guestClusterID    string
 	guestPVCNamespace string
 	guestPVCName      string
+}
+
+// hasUnappliedVAC also covers the interval before csi-resizer sets ModifyVolumeStatus.
+func hasUnappliedVAC(pvc *corev1.PersistentVolumeClaim) bool {
+	return derefString(pvc.Spec.VolumeAttributesClassName) != "" && !crypto.IsVACPolicyEffective(pvc)
 }
 
 // classifyPVC applies the first-match classification rules of the CnsVolumePolicySync scan.
@@ -153,7 +159,7 @@ func classifyPVC(in classifyInput) classifyResult {
 	}
 
 	// 8. A ModifyVolume / migration is already in flight.
-	if in.pvc.Status.ModifyVolumeStatus != nil || in.hasMigrationPair {
+	if in.pvc.Status.ModifyVolumeStatus != nil || in.hasMigrationPair || hasUnappliedVAC(in.pvc) {
 		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
 		res.reason = policysyncv1alpha1.ReasonModifyInProgress
 		res.message = "PVC already has a storage policy modification in progress"
