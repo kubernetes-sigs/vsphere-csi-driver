@@ -304,8 +304,7 @@ func TestReconciler_Reconcile(t *testing.T) {
 					return apierrors.NewInternalError(errors.New(errMsg))
 				},
 			}, nil)
-			expStatus := "Failed to remove finalizer from CnsUnregisterVolume mock-namespace/mock-instance: " +
-				"Internal error occurred: " + errMsg + ". The operation will be retried."
+			expStatus := "failed to remove finalizer from the instance"
 			expErrMsg := expStatus
 
 			// Execute
@@ -575,7 +574,7 @@ func TestUnregisterVolume(t *testing.T) {
 		newK8sClient = func(ctx context.Context) (clientset.Interface, error) {
 			return nil, errors.New(errMsg)
 		}
-		expErr := "failed to create a Kubernetes client for volume unregistration: " + errMsg
+		expErr := "failed to init K8s client for volume unregistration"
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params{})
@@ -597,9 +596,7 @@ func TestUnregisterVolume(t *testing.T) {
 			pvcName:   "mock-pvc",
 			namespace: "mock-namespace",
 		}
-		expErr := fmt.Sprintf("failed to add the unregister protection finalizer to PVC %s/%s: %s. "+
-			"The operation will be retried",
-			params.namespace, params.pvcName, errMsg)
+		expErr := fmt.Sprintf("failed to protect associated PVC %s/%s", params.namespace, params.pvcName)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
@@ -617,9 +614,7 @@ func TestUnregisterVolume(t *testing.T) {
 			return errors.New(errMsg)
 		}
 		params := params{pvName: "mock-pv"}
-		expErr := fmt.Sprintf("failed to set reclaim policy to Retain on PV %s: %s. "+
-			"The operation will be retried",
-			params.pvName, errMsg)
+		expErr := fmt.Sprintf("failed to set reclaim policy to Retain on associated PV %s", params.pvName)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
@@ -644,8 +639,7 @@ func TestUnregisterVolume(t *testing.T) {
 			pvcName:   "mock-pvc",
 			namespace: "mock-namespace",
 		}
-		expErr := fmt.Sprintf("failed to delete PVC %s/%s: %s. The operation will be retried",
-			params.namespace, params.pvcName, errMsg)
+		expErr := fmt.Sprintf("failed to delete associated PVC %s/%s", params.namespace, params.pvcName)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
@@ -666,7 +660,7 @@ func TestUnregisterVolume(t *testing.T) {
 			return errors.New(errMsg)
 		}
 		params := params{pvName: "mock-pv"}
-		expErr := fmt.Sprintf("failed to delete PV %s: %s. The operation will be retried", params.pvName, errMsg)
+		expErr := fmt.Sprintf("failed to delete associated PV %s", params.pvName)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), nil, request, params)
@@ -682,7 +676,7 @@ func TestUnregisterVolume(t *testing.T) {
 		}
 		mockMgr := volume.NewMockManager(true, errors.New(errMsg), fault.VimFaultCNSFault)
 		params := params{volumeID: "mock-volume-id"}
-		expErr := fmt.Sprintf("CNS unregister request for volume %q failed: %s", "mock-volume-id", errMsg)
+		expErr := fmt.Sprintf("failed to unregister associated volume %s", params.volumeID)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), mockMgr, request, params)
@@ -710,9 +704,7 @@ func TestUnregisterVolume(t *testing.T) {
 		mockMgr := volume.NewMockManager(true, nil, "")
 
 		params := params{pvcName: "mock-pvc", namespace: "mock-namespace"}
-		expErr := fmt.Sprintf("failed to remove the unregister protection finalizer from PVC %s/%s: %s. "+
-			"The operation will be retried",
-			params.namespace, params.pvcName, errMsg)
+		expErr := fmt.Sprintf("failed to remove finalizer from associated PVC %s/%s", params.namespace, params.pvcName)
 
 		// Execute
 		_, err := unregisterVolume(context.Background(), mockMgr, request, params)
