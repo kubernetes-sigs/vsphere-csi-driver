@@ -129,6 +129,9 @@ var (
 
 var getCandidateDatastores = cnsvsphere.GetCandidateDatastoresInCluster
 
+// getVolumeManager is a variable so that tests can make ReloadConfiguration fail to get the volume manager.
+var getVolumeManager = cnsvolume.GetManager
+
 // modifyVolumePollInterval is how often ControllerModifyVolume polls CNSVolumeInfo
 // for migration status updates. Each poll reads the local informer cache, not the
 // API server, so a short interval is cheap. Keep it well below the Syncer's
@@ -638,6 +641,17 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 				return err
 			}
 		}
+		// Get the volume manager before anything switches to the new instance. This is the last step that can
+		// fail without a way back: once ResetManager points the volume manager at vcenter, abandon would log out
+		// an instance that is in use, and once ReplaceVirtualCenterInstance has run, the instance it replaced is
+		// in no registry and nothing would log it out.
+		volumeManager, err := getVolumeManager(ctx, vcenter, operationStore,
+			idempotencyHandlingEnabled, false,
+			false, cnstypes.CnsClusterFlavorWorkload, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
+		if err != nil {
+			abandon()
+			return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
+		}
 		err = c.manager.VolumeManager.ResetManager(ctx, vcenter)
 		if err != nil {
 			abandon()
@@ -650,13 +664,6 @@ func (c *controller) ReloadConfiguration(reconnectToVCFromNewConfig bool) error 
 			retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, c.manager.VcenterConfig.Host)
 		}
 		c.manager.VcenterConfig = newVCConfig
-
-		volumeManager, err := cnsvolume.GetManager(ctx, vcenter, operationStore,
-			idempotencyHandlingEnabled, false,
-			false, cnstypes.CnsClusterFlavorWorkload, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
-		if err != nil {
-			return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
-		}
 		c.manager.VolumeManager = volumeManager
 		if c.authMgr != nil {
 			c.authMgr.ResetvCenterInstance(ctx, vcenter)
