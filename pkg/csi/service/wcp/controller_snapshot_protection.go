@@ -18,16 +18,23 @@ package wcp
 
 import (
 	"context"
+	"sort"
+	"strings"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clientset "k8s.io/client-go/kubernetes"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
 
 // isSnapshotProtectionOn reports whether attached-disk snapshot protection is active for CreateSnapshot.
@@ -94,4 +101,152 @@ func (c *controller) resolveSnapshotSourcePVC(ctx context.Context, volumeID stri
 	log.Infof("Resolved volume %q to PVC %s/%s through PV %q at resourceVersion %s",
 		volumeID, pvcNamespace, pvcName, pvName, pvc.ResourceVersion)
 	return pvc, nil
+}
+
+// snapshotAdmission carries what CreateSnapshot needs to admit one snapshot of a PVC-backed volume.
+type snapshotAdmission struct {
+	volumeID string
+	// markerKey is the PVC annotation key that records that this snapshot is admitted.
+	markerKey string
+	// pvc is the PVC resolved for the volume, read from the API server.
+	pvc *v1.PersistentVolumeClaim
+	// backfillDone is read once per request, so the early check and the conditional write agree.
+	backfillDone bool
+}
+
+// isBackfillDone reports whether the attach-state backfill has finished. Without a reader it reports
+// false, which is the safe side: PVCs that the backfill has not reached are held back.
+func (c *controller) isBackfillDone(ctx context.Context) bool {
+	return c.backfillDone != nil && c.backfillDone.IsDone(ctx)
+}
+
+// snapshotMarkerKey returns the PVC annotation key that marks the snapshot of this request as admitted.
+// The external-snapshotter passes the VolumeSnapshotContent name when --extra-create-metadata is set, so a
+// missing name is a deployment error and not something a retry can fix.
+func snapshotMarkerKey(ctx context.Context, req *csi.CreateSnapshotRequest) (string, error) {
+	log := logger.GetLogger(ctx)
+	vscName := req.GetParameters()[common.VolumeSnapshotContentNameKey]
+	if vscName == "" {
+		return "", logger.LogNewErrorCodef(log, codes.Internal,
+			"parameter %q is missing from the CreateSnapshot request, "+
+				"the external-snapshotter must run with --extra-create-metadata", common.VolumeSnapshotContentNameKey)
+	}
+	key, err := attachintent.SnapshottingKey(vscName)
+	if err != nil {
+		return "", logger.LogNewErrorCodef(log, codes.Internal,
+			"failed to build the snapshot marker key for %q: %v", vscName, err)
+	}
+	return key, nil
+}
+
+// beginSnapshotAdmission resolves the PVC of the volume and runs the read-only part of the admission
+// check, so that a snapshot that cannot be admitted is turned away before any CNS query is made.
+// Nothing is written.
+func (c *controller) beginSnapshotAdmission(ctx context.Context, req *csi.CreateSnapshotRequest,
+	volumeID string) (*snapshotAdmission, error) {
+	markerKey, err := snapshotMarkerKey(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	pvc, err := c.resolveSnapshotSourcePVC(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	admission := &snapshotAdmission{
+		volumeID:     volumeID,
+		markerKey:    markerKey,
+		pvc:          pvc,
+		backfillDone: c.isBackfillDone(ctx),
+	}
+	if err := admission.check(ctx, pvc); err != nil {
+		return nil, err
+	}
+	return admission, nil
+}
+
+// check decides from the annotations of pvc whether the snapshot may be admitted. A snapshot whose marker
+// is already on the PVC passed this check when the marker was written, so it is not checked again: later
+// attaches that are blocked by the marker must not turn a retry of an admitted snapshot into a rejection.
+func (a *snapshotAdmission) check(ctx context.Context, pvc *v1.PersistentVolumeClaim) error {
+	log := logger.GetLogger(ctx)
+	if _, ok := pvc.Annotations[a.markerKey]; ok {
+		log.Infof("Snapshot marker %q is already on PVC %s/%s, this is a retry of an admitted snapshot",
+			a.markerKey, pvc.Namespace, pvc.Name)
+		return nil
+	}
+	decision := attachintent.Decide(pvc.Annotations, a.backfillDone)
+	log.Infof("Snapshot admission decision for volume %q on PVC %s/%s at resourceVersion %s: %s",
+		a.volumeID, pvc.Namespace, pvc.Name, pvc.ResourceVersion, decision)
+	switch decision {
+	case attachintent.Reject:
+		return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+			"cannot snapshot volume %q: PVC %s/%s is attached in a dependent disk mode (%s). "+
+				"Detach the disk from the VM, or attach it in an independent disk mode, and try again",
+			a.volumeID, pvc.Namespace, pvc.Name, strings.Join(blockingAttachmentKeys(pvc.Annotations), ", "))
+	case attachintent.Unavailable:
+		return logger.LogNewErrorCodef(log, codes.Unavailable,
+			"the attach state of PVC %s/%s is not known yet (an attachment has no disk mode, or the "+
+				"attach-state backfill has not reached the PVC), retry later", pvc.Namespace, pvc.Name)
+	}
+	return nil
+}
+
+// blockingAttachmentKeys returns the sorted annotation keys of the attachments that block a snapshot.
+func blockingAttachmentKeys(annotations map[string]string) []string {
+	var keys []string
+	for key, value := range annotations {
+		isAttachment := strings.HasPrefix(key, attachintent.UsedByVMPrefix) ||
+			strings.HasPrefix(key, attachintent.UsedByLegacyPrefix)
+		if isAttachment && attachintent.IsBlocking(value) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// admit writes the snapshot marker on the PVC, which records that the snapshot is admitted and may be
+// running in CNS. The write is conditional on the resourceVersion that was read, and the check runs again
+// on every fresh read: if an attach wrote its key first, the write conflicts, the check sees that key and
+// rejects the snapshot with nothing written. After the bounded number of conflicts the snapshot is
+// aborted so that the external-snapshotter retries it.
+func (a *snapshotAdmission) admit(ctx context.Context, k8sClient clientset.Interface) error {
+	log := logger.GetLogger(ctx)
+	if _, ok := a.pvc.Annotations[a.markerKey]; ok {
+		log.Infof("Snapshot marker %q is already on PVC %s/%s, not writing it again",
+			a.markerKey, a.pvc.Namespace, a.pvc.Name)
+		return nil
+	}
+	check := func(ctx context.Context, pvc *v1.PersistentVolumeClaim) (k8s.PVCAnnotationPatch, error) {
+		// A new PVC under the same name is not the PVC that was resolved and verified.
+		if pvc.UID != a.pvc.UID {
+			return k8s.PVCAnnotationPatch{}, logger.LogNewErrorCodef(log, codes.Unavailable,
+				"PVC %s/%s changed from uid %s to %s while the snapshot was being admitted, retry later",
+				pvc.Namespace, pvc.Name, a.pvc.UID, pvc.UID)
+		}
+		if err := a.check(ctx, pvc); err != nil {
+			return k8s.PVCAnnotationPatch{}, err
+		}
+		if _, ok := pvc.Annotations[a.markerKey]; ok {
+			return k8s.PVCAnnotationPatch{}, nil
+		}
+		return k8s.PVCAnnotationPatch{Set: map[string]string{a.markerKey: ""}}, nil
+	}
+	pvc, err := k8s.ConditionallyPatchPVCAnnotations(ctx, k8sClient, a.pvc.Namespace, a.pvc.Name, check)
+	if err != nil {
+		// Errors from the check already carry a gRPC code.
+		if _, isStatus := status.FromError(err); isStatus {
+			return err
+		}
+		if apierrors.IsConflict(err) {
+			return logger.LogNewErrorCodef(log, codes.Aborted,
+				"PVC %s/%s kept changing while the snapshot was being admitted, retry later: %v",
+				a.pvc.Namespace, a.pvc.Name, err)
+		}
+		return logger.LogNewErrorCodef(log, codes.Unavailable,
+			"failed to write the snapshot marker %q on PVC %s/%s: %v", a.markerKey, a.pvc.Namespace, a.pvc.Name, err)
+	}
+	log.Infof("Snapshot of volume %q is admitted: marker %q is on PVC %s/%s at resourceVersion %s",
+		a.volumeID, a.markerKey, pvc.Namespace, pvc.Name, pvc.ResourceVersion)
+	return nil
 }
