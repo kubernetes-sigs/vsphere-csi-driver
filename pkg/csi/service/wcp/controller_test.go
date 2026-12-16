@@ -3993,8 +3993,9 @@ func TestWCPExpandFileVolumeGate(t *testing.T) {
 	assert.Equal(t, codes.Unimplemented, status.Code(err))
 	assert.Contains(t, err.Error(), gateMsg)
 
-	// Gate on: a legacy file volume gets past the FSS gate. The simulator is vCenter 7.0.3, so it is
-	// then stopped by the vCenter version gate, not by the FSS gate.
+	// Gate on: a legacy file volume gets past the FSS gate. Pin the vCenter to 7.0.3, whatever
+	// getControllerTest connected to, so it is then stopped by the vCenter version gate, not by the FSS gate.
+	setVCenterVersion(t, ct.vcenter, "7.0.3")
 	_, err = ct.controller.ControllerExpandVolume(ctx, expandReq("file:"+uuid.New().String()))
 	assert.Error(t, err)
 	assert.NotContains(t, err.Error(), gateMsg)
