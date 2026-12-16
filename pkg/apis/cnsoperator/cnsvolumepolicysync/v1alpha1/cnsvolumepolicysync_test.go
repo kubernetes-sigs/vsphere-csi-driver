@@ -215,6 +215,9 @@ func TestParsePolicySyncHintKeepsSweepUIDOnError(t *testing.T) {
 		"no targetVAC":     `{"version":1,"sweepUID":"u"}`,
 		"wrong field type": " \n" + `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
 		"changed schema":   `{"version":2,"sweepUID":"u","targetVAC":{"name":"v"}}`,
+		// time fails in metav1.Time's own unmarshaler with a *time.ParseError, not a type error.
+		"unparsable time": `{"version":1,"sweepUID":"u","targetVAC":"v","time":"2026-12-09"}`,
+		"numeric time":    `{"version":1,"sweepUID":"u","targetVAC":"v","time":5}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, err := ParsePolicySyncHint(value)

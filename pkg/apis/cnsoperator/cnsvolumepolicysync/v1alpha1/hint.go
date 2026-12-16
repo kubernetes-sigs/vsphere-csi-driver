@@ -118,15 +118,15 @@ func ParsePolicySyncHint(value string) (*PolicySyncHint, error) {
 	if !strings.HasPrefix(strings.TrimLeft(value, " \t\r\n"), "{") {
 		return nil, errors.New("invalid policy sync hint: expected a JSON object")
 	}
+	if !json.Valid([]byte(value)) {
+		return nil, errors.New("invalid policy sync hint: malformed JSON")
+	}
 	h := &PolicySyncHint{}
 	if err := json.Unmarshal([]byte(value), h); err != nil {
-		// A field of the wrong type (a newer schema, say) does not stop the other fields from
-		// decoding, so the sweepUID can still be reported.
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			return h, fmt.Errorf("invalid policy sync hint: %w", err)
-		}
-		return nil, fmt.Errorf("invalid policy sync hint: %w", err)
+		// The value is a well-formed JSON object, so a field that does not decode (a wrong type,
+		// or a value such as time that its own unmarshaler rejects) still leaves a partial hint
+		// whose sweepUID can be reported.
+		return h, fmt.Errorf("invalid policy sync hint: %w", err)
 	}
 	if h.Version != PolicySyncPayloadVersion {
 		return h, fmt.Errorf("unsupported policy sync hint version %d", h.Version)

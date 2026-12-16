@@ -141,7 +141,9 @@ var (
 	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
 	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
 	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
-	// restarts the syncer, which then reads it as true.
+	// restarts the syncer, which then reads it as true. On the Supervisor, manager.InitCnsOperator
+	// sets it, before it creates the CRDs and registers the controller that it gates; on a Guest,
+	// InitMetadataSyncer sets it.
 	IsCNSBatchRelocatePolicySyncEnabled bool
 	// IsCSITransactionSupportEnabled is true when csi-transaction-support FSS is enabled.
 	IsCSITransactionSupportEnabled bool
@@ -495,12 +497,6 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsPerNamespaceNetworkProviders) {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.SupportsPerNamespaceNetworkProviders, "", "")
-		}
-		IsCNSBatchRelocatePolicySyncEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-			common.CNSBatchRelocatePolicySync)
-		if !IsCNSBatchRelocatePolicySyncEnabled {
-			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
-				common.CNSBatchRelocatePolicySync, "", "")
 		}
 		if IsVsanFileVolumeServiceEnabled {
 			fvsScheme := runtime.NewScheme()
