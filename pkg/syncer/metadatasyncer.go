@@ -36,7 +36,7 @@ import (
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/go-logr/zapr"
+	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	cr_log "sigs.k8s.io/controller-runtime/pkg/log"
 	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	storagepolicyv1alpha2 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha2"
@@ -69,6 +70,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/intreevsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco/k8sorchestrator"
@@ -2101,7 +2103,7 @@ func getExpectedReservedCapacityForSPR(ctx context.Context,
 		// Get storage policy ID from StorageClass
 		if storagePolicyID, ok := scToStoragePolicyIDMap[storageClassName]; ok {
 			// Create storage policy ID to capacity map
-			capacity := expectedReservedCapacity.DeepCopy()
+			capacity := expectedReservedCapacity
 			storagePolicyExpectedReservedMap[storagePolicyID] = &capacity
 		} else {
 			log.Errorf("Couldn't find storage policy ID for StorageClass %s in the map, continuing for "+
@@ -2177,7 +2179,7 @@ func calculateExpectedReservedCapacity(ctx context.Context, requestedMap,
 		}
 
 		// Calculate the difference
-		extraCapacity := requestedCapacity.DeepCopy()
+		extraCapacity := requestedCapacity
 		extraCapacity.Sub(approvedCapacity)
 
 		// Only include positive differences (extra reserved quota)
@@ -2533,7 +2535,6 @@ func cnsvolumeoperationrequestCRAdded(obj interface{}) {
 // before the reservation patch reaches the API server. PVC Used is initialized to zero when absent.
 func initializeStoragePolicyUsageReservation(spu *storagepolicyv1alpha3.StoragePolicyUsage,
 	reserved resource.Quantity, isSnapshot bool) {
-	reserved = reserved.DeepCopy()
 	if spu.Status.ResourceTypeLevelQuotaUsage == nil {
 		spu.Status.ResourceTypeLevelQuotaUsage = &storagepolicyv1alpha3.QuotaUsageDetails{}
 	}
@@ -2562,7 +2563,7 @@ func storagePolicyUsageUsed(spu *storagepolicyv1alpha3.StoragePolicyUsage) *reso
 // addToQuotaUsage adds delta to the quantity pointed to by field, initializing it to delta when absent.
 func addToQuotaUsage(field **resource.Quantity, delta resource.Quantity) {
 	if *field == nil {
-		qty := delta.DeepCopy()
+		qty := delta
 		*field = &qty
 		return
 	}
@@ -3498,7 +3499,7 @@ func pvcUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer
 
 	// Verify if csi migration is ON and check if there is any label update or
 	// migrated-to annotation was received for the PVC.
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
 		if len(metadataSyncer.configInfo.GetCfg().VirtualCenter) > 1 {
@@ -3628,7 +3629,7 @@ func pvcDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		return
 	}
 
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
 		if len(metadataSyncer.configInfo.GetCfg().VirtualCenter) > 1 {
@@ -3728,7 +3729,7 @@ func pvUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer)
 			newPv.Name, newPv.Status.Phase)
 		return
 	}
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && newPv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(newPv) != nil {
 
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
@@ -3813,7 +3814,7 @@ func pvDeleted(obj interface{}, metadataSyncer *metadataSyncInformer) {
 	}
 	log.Debugf("PVDeleted: PV: %+v", pv)
 
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 
 		// If it is a multi VC setup, then skip this volume as we do not support vSphere to CSI migrated volumes
 		// on a multi VC deployment.
@@ -3877,17 +3878,17 @@ func podAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 		}
 		for _, volume := range pod.Spec.Volumes {
 			// Migrated in-line in-tree vSphere volumes
-			if volume.VsphereVolume != nil {
-				log.Infof("Registering in-tree vSphere inline volume: %q", volume.VsphereVolume.VolumePath)
+			if intreevsphere.FromVolume(&volume) != nil {
+				log.Infof("Registering in-tree vSphere inline volume: %q", intreevsphere.FromVolume(&volume).VolumePath)
 				volumeHandle, err := volumeMigrationService.GetVolumeID(ctx,
-					&migration.VolumeSpec{VolumePath: volume.VsphereVolume.VolumePath}, true)
+					&migration.VolumeSpec{VolumePath: intreevsphere.FromVolume(&volume).VolumePath}, true)
 				if err != nil {
 					log.Warnf("podAdded: Failed to get VolumeID from "+
-						"volumeMigrationService for volumePath: %q with error %+v", volume.VsphereVolume.VolumePath, err)
+						"volumeMigrationService for volumePath: %q with error %+v", intreevsphere.FromVolume(&volume).VolumePath, err)
 					continue
 				}
 				log.Infof("Successfully registered in-tree vSphere inline volume: %q with "+
-					"volume Id: %q", volume.VsphereVolume.VolumePath, volumeHandle)
+					"volume Id: %q", intreevsphere.FromVolume(&volume).VolumePath, volumeHandle)
 			}
 			// Migrated in-tree static vSphere volumes
 			if volume.PersistentVolumeClaim != nil {
@@ -3903,22 +3904,22 @@ func podAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 					log.Errorf("Error getting Persistent Volume for PVC %s in volume %s with err: %v", pvc.Name, volume.Name, err)
 					continue
 				}
-				if pv.Spec.VsphereVolume != nil {
+				if intreevsphere.FromPV(pv) != nil {
 					_, ok := pv.Annotations[common.AnnDynamicallyProvisioned]
 					if !ok {
 						// in-tree statically created vSphere volume
 						log.Infof("Registering in-tree Static vSphere PV: %q, Volume Path: %q",
-							pv.Name, pv.Spec.VsphereVolume.VolumePath)
+							pv.Name, intreevsphere.FromPV(pv).VolumePath)
 						volumeHandle, err := volumeMigrationService.GetVolumeID(ctx,
-							&migration.VolumeSpec{VolumePath: pv.Spec.VsphereVolume.VolumePath}, true)
+							&migration.VolumeSpec{VolumePath: intreevsphere.FromPV(pv).VolumePath}, true)
 						if err != nil {
 							log.Warnf("podAdded: Failed to get VolumeID from "+
 								"volumeMigrationService for static PV: %q volumePath: %q with error %+v",
-								pv.Name, pv.Spec.VsphereVolume.VolumePath, err)
+								pv.Name, intreevsphere.FromPV(pv).VolumePath, err)
 							continue
 						}
 						log.Infof("Successfully registered in-tree vSphere inline volume: %q with "+
-							"volume Id: %q", pv.Spec.VsphereVolume.VolumePath, volumeHandle)
+							"volume Id: %q", intreevsphere.FromPV(pv).VolumePath, volumeHandle)
 					}
 				}
 			}
@@ -3987,15 +3988,15 @@ func csiPVCUpdated(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 		vcHost       commontypes.FQDN
 		cnsVolumeMgr volumes.Manager
 	)
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
 			log.Errorf("PVC Updated: Failed to get migration service. Err: %v", err)
 			return
 		}
-		migrationVolumeSpec := &migration.VolumeSpec{VolumePath: pv.Spec.VsphereVolume.VolumePath,
-			StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+		migrationVolumeSpec := &migration.VolumeSpec{VolumePath: intreevsphere.FromPV(pv).VolumePath,
+			StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 		volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 		if err != nil {
 			log.Errorf("PVC Updated: Failed to get VolumeID from volumeMigrationService for migration VolumeSpec: %v "+
@@ -4111,15 +4112,15 @@ func csiPVCDeleted(ctx context.Context, pvc *v1.PersistentVolumeClaim,
 
 	var volumeHandle string
 	var err error
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
 			log.Errorf("PVC Deleted: Failed to get migration service. Err: %v", err)
 			return
 		}
-		migrationVolumeSpec := &migration.VolumeSpec{VolumePath: pv.Spec.VsphereVolume.VolumePath,
-			StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+		migrationVolumeSpec := &migration.VolumeSpec{VolumePath: intreevsphere.FromPV(pv).VolumePath,
+			StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 		volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 		if err != nil {
 			log.Errorf("PVC Deleted: Failed to get VolumeID from volumeMigrationService for migration VolumeSpec: %v "+
@@ -4180,7 +4181,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 		cnsVolumeMgr     volumes.Manager
 		vcHost           commontypes.FQDN
 	)
-	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && newPv.Spec.VsphereVolume != nil {
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(newPv) != nil {
 		// In case if feature state switch is enabled after syncer is deployed,
 		// we need to initialize the volumeMigrationService.
 		if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
@@ -4188,11 +4189,11 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			return
 		}
 		volumeHandle, err = volumeMigrationService.GetVolumeID(ctx,
-			&migration.VolumeSpec{VolumePath: newPv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: newPv.Spec.VsphereVolume.StoragePolicyName}, true)
+			&migration.VolumeSpec{VolumePath: intreevsphere.FromPV(newPv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(newPv).StoragePolicyName}, true)
 		if err != nil {
 			log.Errorf("PVUpdated: Failed to get VolumeID from volumeMigrationService for volumePath: %s with error %+v",
-				newPv.Spec.VsphereVolume.VolumePath, err)
+				intreevsphere.FromPV(newPv).VolumePath, err)
 			return
 		}
 	} else {
@@ -4553,15 +4554,15 @@ func csiPVDeleted(ctx context.Context, pv *v1.PersistentVolume, metadataSyncer *
 			cnsVolumeMgr volumes.Manager
 		)
 
-		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 			// In case if feature state switch is enabled after syncer is deployed,
 			// we need to initialize the volumeMigrationService.
 			if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
 				log.Errorf("PVDeleted: Failed to get migration service. Err: %v", err)
 				return
 			}
-			migrationVolumeSpec := &migration.VolumeSpec{VolumePath: pv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+			migrationVolumeSpec := &migration.VolumeSpec{VolumePath: intreevsphere.FromPV(pv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 			volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 			if err != nil {
 				log.Errorf("PVDeleted: Failed to get VolumeID from volumeMigrationService for migration VolumeSpec: %v "+
@@ -4597,7 +4598,7 @@ func csiPVDeleted(ctx context.Context, pv *v1.PersistentVolume, metadataSyncer *
 				log.Errorf("PVDeleted: Failed to delete disk %s with error %+v", volumeHandle, err)
 			}
 		}
-		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+		if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 			// Delete the cnsvspherevolumemigration crd instance when PV is deleted.
 			err = volumeMigrationService.DeleteVolumeInfo(ctx, volumeHandle)
 			if err != nil {
@@ -4665,15 +4666,15 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 						clusterIDforVolumeMetadata, nil)
 				}
 				metadataList = append(metadataList, cnstypes.BaseCnsEntityMetadata(podMetadata))
-				if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && pv.Spec.VsphereVolume != nil {
+				if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla && intreevsphere.FromPV(pv) != nil {
 					// In case if feature state switch is enabled after syncer is
 					// deployed, we need to initialize the volumeMigrationService.
 					if err = initVolumeMigrationService(ctx, metadataSyncer); err != nil {
 						log.Errorf("PodUpdated: Failed to get migration service. Err: %v", err)
 						return
 					}
-					migrationVolumeSpec := &migration.VolumeSpec{VolumePath: pv.Spec.VsphereVolume.VolumePath,
-						StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+					migrationVolumeSpec := &migration.VolumeSpec{VolumePath: intreevsphere.FromPV(pv).VolumePath,
+						StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 					volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 					if err != nil {
 						log.Errorf("Failed to get VolumeID from volumeMigrationService for migration VolumeSpec: %v "+
@@ -4695,7 +4696,7 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 		} else {
 			// Inline migrated volumes with no PVC.
 			if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
-				if volume.VsphereVolume != nil {
+				if intreevsphere.FromVolume(&volume) != nil {
 					// No entity reference is supplied for inline volumes.
 					podMetadata = cnsvsphere.GetCnsKubernetesEntityMetaData(pod.Name, nil, deleteFlag,
 						string(cnstypes.CnsKubernetesEntityTypePOD), pod.Namespace,
@@ -4708,7 +4709,7 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 						log.Errorf("PodUpdated: Failed to get migration service. Err: %v", err)
 						return
 					}
-					migrationVolumeSpec := &migration.VolumeSpec{VolumePath: volume.VsphereVolume.VolumePath}
+					migrationVolumeSpec := &migration.VolumeSpec{VolumePath: intreevsphere.FromVolume(&volume).VolumePath}
 					volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 					if err != nil {
 						log.Warnf("Failed to get VolumeID from volumeMigrationService for migration VolumeSpec: %v "+
@@ -4722,7 +4723,7 @@ func csiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSync
 			} else {
 				// For vSphere volumes we need to log the message that CSI
 				// migration feature state is disabled.
-				if volume.VsphereVolume != nil {
+				if intreevsphere.FromVolume(&volume) != nil {
 					log.Debug("CSI migration feature state is disabled")
 					continue
 				}
@@ -5581,7 +5582,7 @@ func syncStoragePolicyUsageUsedValues(ctx context.Context, cnsOperatorClient cli
 					// Compare the expected total used capacity vs the actual used capacity value in storagePolicyUsage CR
 					currentUsedCapacity = resource.Quantity{}
 					if used := patchedStoragePolicyUsage.Status.ResourceTypeLevelQuotaUsage.Used; used != nil {
-						currentUsedCapacity = used.DeepCopy()
+						currentUsedCapacity = *used
 					}
 					patched = currentUsedCapacity.Value() != totalUsedQty.Value()
 					if !patched {

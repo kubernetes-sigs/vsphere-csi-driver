@@ -1068,7 +1068,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 	var pvCapacity resource.Quantity
 	if pvc != nil && pvc.Spec.DataSourceRef != nil && pvc.Spec.Resources.Requests != nil {
 		if requestStorage, ok := pvc.Spec.Resources.Requests[v1.ResourceStorage]; ok {
-			pvCapacity = requestStorage.DeepCopy()
+			pvCapacity = requestStorage
 			log.Infof("Using PVC requested size %s for PV capacity as DataSourceRef is set on PVC", requestStorage.String())
 			log.Infof("PVC %s/%s size in MB: %v", pvc.Namespace, pvc.Name, common.RoundUpSize(pvCapacity.Value(), 1024*1024))
 			log.Infof("FCD size in MB: %v", capacityInMb)

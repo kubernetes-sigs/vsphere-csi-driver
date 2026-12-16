@@ -148,8 +148,8 @@ func NewVolumeHealthReconciler(
 	svcPVCInformer := svcInformerFactory.Core().V1().PersistentVolumeClaims()
 	tkgPVInformer := tkgInformerFactory.Core().V1().PersistentVolumes()
 
-	svcClaimQueue := workqueue.NewNamedRateLimitingQueue(
-		svcPVCRateLimiter, "volume-health-pvc")
+	svcClaimQueue := workqueue.NewTypedRateLimitingQueueWithConfig(
+		svcPVCRateLimiter, workqueue.TypedRateLimitingQueueConfig[any]{Name: "volume-health-pvc"})
 
 	rc := &volumeHealthReconciler{
 		tkgKubeClient: tkgKubeClient,

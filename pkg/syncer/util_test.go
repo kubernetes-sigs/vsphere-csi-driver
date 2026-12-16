@@ -75,9 +75,13 @@ func init() {
 		Name: "vcppvProvisionedByCSI",
 	},
 		Spec: corev1.PersistentVolumeSpec{
-			PersistentVolumeSource: corev1.PersistentVolumeSource{VsphereVolume: &corev1.VsphereVirtualDiskVolumeSource{
-				VolumePath: "[vsanDatastore] 80f3bf62-3d22-5158-e245-020049aca941/e7dcb90169ff44a4871712e809e9e86e.vmdk",
-			}},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				// The fixture is an in-tree vSphere PV on purpose, to test its migration to CSI.
+				//lint:ignore SA1019 in-tree vSphere volumes must still be recognized in order to migrate them to CSI.
+				VsphereVolume: &corev1.VsphereVirtualDiskVolumeSource{ //nolint:staticcheck // SA1019
+					VolumePath: "[vsanDatastore] 80f3bf62-3d22-5158-e245-020049aca941/e7dcb90169ff44a4871712e809e9e86e.vmdk",
+				},
+			},
 		},
 	}
 	invalidMigratedPVCMetadata = metav1.ObjectMeta{

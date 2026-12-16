@@ -26,9 +26,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/validation"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -435,7 +435,7 @@ func (r *Reconciler) buildSyncItem(
 		policysyncv1alpha1.LabelSyncUID: string(syncCR.UID),
 		policysyncv1alpha1.LabelState:   string(res.state),
 	}
-	if res.guestCluster != "" && len(validation.IsValidLabelValue(res.guestCluster)) == 0 {
+	if res.guestCluster != "" && len(content.IsLabelValue(res.guestCluster)) == 0 {
 		itemLabels[policysyncv1alpha1.LabelGuestCluster] = res.guestCluster
 	}
 

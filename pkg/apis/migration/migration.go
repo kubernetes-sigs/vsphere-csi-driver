@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/intreevsphere"
 
 	migrationconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/migration/config"
 
@@ -644,12 +645,12 @@ func (volumeMigration *volumeMigration) cleanupStaleCRDInstances() {
 				// Check if a PV exists for the given volumePath in CnsVSphereVolumeMigration CR
 				pvFound := false
 				for _, pv := range pvList.Items {
-					if pv.Spec.VsphereVolume != nil &&
-						pv.Spec.VsphereVolume.VolumePath == volumeMigrationResource.Spec.VolumePath {
+					if intreevsphere.FromPV(&pv) != nil &&
+						intreevsphere.FromPV(&pv).VolumePath == volumeMigrationResource.Spec.VolumePath {
 						pvFound = true
 						log.Infof("PV %s with VolumePath %s is found in k8s, but CNS does not have an entry."+
 							"Skipping the %s CR deletion.",
-							pv.Name, pv.Spec.VsphereVolume.VolumePath, volumeMigrationResource.Name)
+							pv.Name, intreevsphere.FromPV(&pv).VolumePath, volumeMigrationResource.Name)
 						break
 					}
 				}

@@ -2250,7 +2250,7 @@ func TestHandleVACChangeForVolumeInfo(t *testing.T) {
 			// Seed the old SPU with the full quota and the new SPU with zero,
 			// so we can read back: old.Used should decrement by pvcCap,
 			// new.Used should increment by pvcCap.
-			oldSPU := mkSPU(tc.expectedOldSPU, pvcCap.DeepCopy())
+			oldSPU := mkSPU(tc.expectedOldSPU, pvcCap)
 			newSPUStartUsed := resource.MustParse("0")
 			newSPU := mkSPU(tc.expectedNewSPU, newSPUStartUsed)
 
@@ -2263,7 +2263,7 @@ func TestHandleVACChangeForVolumeInfo(t *testing.T) {
 				if tc.oldVAC != "" {
 					oldSnapName = "vac-" + tc.oldVAC + "-" + storagepolicyv1alpha3.NameSuffixForSnapshot
 				}
-				oldSnapSPU = mkSPU(oldSnapName, snapCap.DeepCopy())
+				oldSnapSPU = mkSPU(oldSnapName, snapCap)
 				zero := resource.MustParse("0")
 				newSnapSPU = mkSPU(newSnapName, zero)
 				objs = append(objs, oldSnapSPU, newSnapSPU)
@@ -3085,7 +3085,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 
 	t.Run("orphaned namespace: SPU is reset to 0 when its namespace has no Bound PVs left", func(t *testing.T) {
 		cap10Gi := resource.MustParse("10Gi")
-		spu := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
+		spu := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi)
 		fakeClient := newFakeClient(t, spu)
 
 		// namespaceToK8sVolumesMap has no entry for "test-ns" at all - simulating that the
@@ -3102,7 +3102,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 	t.Run("unsynced CNSVolumeInfo cache: Bound PVs exist but cnsVolumeInfoMap is "+
 		"empty -> Used is left untouched", func(t *testing.T) {
 		cap10Gi := resource.MustParse("10Gi")
-		spu := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
+		spu := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi)
 		fakeClient := newFakeClient(t, spu)
 
 		// The volume is still Bound (namespaceToK8sVolumesMap has an entry for it), but its
@@ -3123,8 +3123,8 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 
 	t.Run("cluster-wide empty state: every SPU is reset to 0, not silently skipped", func(t *testing.T) {
 		cap5Gi := resource.MustParse("5Gi")
-		scSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap5Gi.DeepCopy())
-		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap5Gi.DeepCopy())
+		scSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap5Gi)
+		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap5Gi)
 		fakeClient := newFakeClient(t, scSPU, vacSPU)
 
 		// No PVs, no CNSVolumeInfo CRs anywhere in the cluster (the previous guard used to skip
@@ -3142,7 +3142,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 
 	t.Run("VAC-keyed SPU: matching Bound PV keeps Used at its correct total", func(t *testing.T) {
 		cap10Gi := resource.MustParse("10Gi")
-		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
+		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi)
 		fakeClient := newFakeClient(t, vacSPU)
 
 		pv := mkPV("pv-1", namespace, "csi-handle-1")
@@ -3158,7 +3158,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 
 	t.Run("VAC-keyed SPU: other volumes in the same namespace do not affect its Used", func(t *testing.T) {
 		cap10Gi := resource.MustParse("10Gi")
-		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
+		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi)
 		fakeClient := newFakeClient(t, vacSPU)
 
 		// pv-1 belongs to a different StorageClass (no VAC) and must not be counted towards
@@ -3182,8 +3182,8 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 		t.Cleanup(func() { IsVMPVCStoragePolicyMutabilityEnabled = origFSS })
 
 		cap10Gi := resource.MustParse("10Gi")
-		scSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
-		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi.DeepCopy())
+		scSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap10Gi)
+		vacSPU := mkSPU("vac-vac-gold-pvc-usage", "", "vac-gold", "policy-uuid", ResourceKindPVC, cap10Gi)
 		fakeClient := newFakeClient(t, scSPU, vacSPU)
 
 		pv := mkPV("pv-1", namespace, "csi-handle-1")
@@ -3234,7 +3234,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 		}()
 
 		cap3Gi := resource.MustParse("3Gi")
-		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi.DeepCopy())
+		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi)
 		fakeClient := newFakeClient(t, snapSPU)
 
 		syncStoragePolicyUsageUsedValues(context.Background(), fakeClient,
@@ -3259,8 +3259,8 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 		})
 
 		cap3Gi := resource.MustParse("3Gi")
-		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi.DeepCopy())
-		pvcSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap3Gi.DeepCopy())
+		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi)
+		pvcSPU := mkSPU("sc-old-pvc-usage", "sc-old", "", "policy-uuid", ResourceKindPVC, cap3Gi)
 		fakeClient := newFakeClient(t, snapSPU, pvcSPU)
 		syncStoragePolicyUsageUsedValues(context.Background(), fakeClient,
 			&storagepolicyv1alpha3.StoragePolicyUsageList{Items: []storagepolicyv1alpha3.StoragePolicyUsage{*snapSPU, *pvcSPU}},
@@ -3282,7 +3282,7 @@ func TestSyncStoragePolicyUsageUsedValues(t *testing.T) {
 		})
 
 		cap3Gi := resource.MustParse("3Gi")
-		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi.DeepCopy())
+		snapSPU := mkSPU("sc-old-snapshot-usage", "sc-old", "", "policy-uuid", ResourceKindSnapshot, cap3Gi)
 		foreignSPU := snapSPU.DeepCopy()
 		foreignSPU.Name = "other-snapshot-usage"
 		foreignSPU.Spec.ResourceExtensionName = "other-snapshot-controller"

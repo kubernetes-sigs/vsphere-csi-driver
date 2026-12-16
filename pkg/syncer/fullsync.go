@@ -54,6 +54,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/intreevsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	commoncotypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco/types"
@@ -211,13 +212,13 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 		// k8sPVs contains valid CSI volumes or migrated vSphere volumes
 		if pv.Spec.CSI != nil {
 			k8sPVMap[common.CanonicalVolumeID(pv.Spec.CSI.VolumeHandle)] = ""
-		} else if migrationFeatureStateForFullSync && pv.Spec.VsphereVolume != nil {
+		} else if migrationFeatureStateForFullSync && intreevsphere.FromPV(pv) != nil {
 			// For vSphere volumes, migration service will register volumes in CNS.
 			// Note that we can never reach here in case of a multi VC setup
 			// as we have already filtered out in-tree volumes.
 			migrationVolumeSpec := &migration.VolumeSpec{
-				VolumePath:        pv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+				VolumePath:        intreevsphere.FromPV(pv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 			var volumeHandle string
 			volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 			if err != nil {
@@ -1226,10 +1227,10 @@ func fullSyncCreateVolumes(ctx context.Context, createSpecArray []cnstypes.CnsVo
 	for _, pv := range currentK8sPV {
 		if pv.Spec.CSI != nil {
 			currentK8sPVMap[pv.Spec.CSI.VolumeHandle] = pv
-		} else if migrationFeatureStateForFullSync && pv.Spec.VsphereVolume != nil {
+		} else if migrationFeatureStateForFullSync && intreevsphere.FromPV(pv) != nil {
 			migrationVolumeSpec := &migration.VolumeSpec{
-				VolumePath:        pv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+				VolumePath:        intreevsphere.FromPV(pv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 			var volumeHandle string
 			volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 			if err != nil {
@@ -1438,11 +1439,11 @@ func fullSyncConstructVolumeMaps(ctx context.Context, pvList []*v1.PersistentVol
 		var volumeHandle string
 		if pv.Spec.CSI != nil {
 			volumeHandle = pv.Spec.CSI.VolumeHandle
-		} else if migrationFeatureStateForFullSync && pv.Spec.VsphereVolume != nil {
+		} else if migrationFeatureStateForFullSync && intreevsphere.FromPV(pv) != nil {
 			// For Multi VC setup, we should never reach here as in-tree volumes are already filtered out.
 			migrationVolumeSpec := &migration.VolumeSpec{
-				VolumePath:        pv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+				VolumePath:        intreevsphere.FromPV(pv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 			volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 			if err != nil {
 				log.Errorf("FullSync for VC %s: Failed to get VolumeID from volumeMigrationService for spec: %v. Err: %+v",
@@ -1533,11 +1534,11 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 	for _, pv := range pvList {
 		var operationType string
 		var volumeHandle string
-		if pv.Spec.VsphereVolume != nil && migrationFeatureStateForFullSync {
+		if intreevsphere.FromPV(pv) != nil && migrationFeatureStateForFullSync {
 			var err error
 			migrationVolumeSpec := &migration.VolumeSpec{
-				VolumePath:        pv.Spec.VsphereVolume.VolumePath,
-				StoragePolicyName: pv.Spec.VsphereVolume.StoragePolicyName}
+				VolumePath:        intreevsphere.FromPV(pv).VolumePath,
+				StoragePolicyName: intreevsphere.FromPV(pv).StoragePolicyName}
 			volumeHandle, err = volumeMigrationService.GetVolumeID(ctx, migrationVolumeSpec, true)
 			if err != nil {
 				log.Warnf("FullSync for VC %s: Failed to get VolumeID from volumeMigrationService for spec: %v. Err: %+v",
