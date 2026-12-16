@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1025,5 +1026,20 @@ func TestGetVirtualMachineAPIVersion(t *testing.T) {
 	}
 	if retrievedVM.Spec.ImageName != "test-image" {
 		t.Errorf("Expected ImageName 'test-image', but got %s", retrievedVM.Spec.ImageName)
+	}
+}
+
+func TestGetVolumeDetailsIgnoresCase(t *testing.T) {
+	const volumeID = "70b8d205-f9c4-46ce-9dc1-6e81a5a52d7a"
+	details := &CnsVolumeDetails{VolumeID: volumeID, SizeInMB: 1024}
+	volumeDetailsMap := map[string]*CnsVolumeDetails{volumeID: details}
+	for _, id := range []string{volumeID, strings.ToUpper(volumeID), strings.ToUpper(volumeID[:18]) + volumeID[18:]} {
+		got, ok := GetVolumeDetails(volumeDetailsMap, id)
+		if !ok || got != details {
+			t.Errorf("GetVolumeDetails(%q) = %v, %v; want the entry for %q", id, got, ok, volumeID)
+		}
+	}
+	if _, ok := GetVolumeDetails(volumeDetailsMap, "80b8d205-f9c4-46ce-9dc1-6e81a5a52d7a"); ok {
+		t.Errorf("GetVolumeDetails found an entry for a different volume ID")
 	}
 }

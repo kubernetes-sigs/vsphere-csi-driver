@@ -649,11 +649,12 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"failed to retrieve volume details for ID %q. Error: %+v", cnsVolumeID, err)
 		}
-		if _, ok := cnsVolumeDetailsMap[cnsVolumeID]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, cnsVolumeID)
+		if !ok {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"CNS query volume failed to find the volume: %q", cnsVolumeID)
 		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[cnsVolumeID].SizeInMB
+		snapshotSizeInMB := volumeDetail.SizeInMB
 		snapshotSizeInBytes := snapshotSizeInMB * common.MbInBytes
 		if volSizeBytes != snapshotSizeInBytes {
 			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
@@ -661,7 +662,7 @@ func (c *controller) createBlockVolumeWithPlacementEngineForMultiVC(ctx context.
 				volSizeBytes, snapshotSizeInBytes)
 		}
 		// Store the datastoreURL of snapshot for future use.
-		snapshotDatastoreURL = cnsVolumeDetailsMap[cnsVolumeID].DatastoreUrl
+		snapshotDatastoreURL = volumeDetail.DatastoreUrl
 		// If DatastoreURL parameter is given in StorageClass, check if
 		// snapshot datastore URL is same as DatastoreURL.
 		if scParams.DatastoreURL != "" {
@@ -2562,16 +2563,17 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := cnsVolumeDetailsMap[volumeID]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, volumeID)
+		if !ok {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
 				"cns query volume did not return the volume: %s", volumeID)
 		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[volumeID].SizeInMB
-		datastoreUrl := cnsVolumeDetailsMap[volumeID].DatastoreUrl
-		if cnsVolumeDetailsMap[volumeID].VolumeType != common.BlockVolumeType {
+		snapshotSizeInMB := volumeDetail.SizeInMB
+		datastoreUrl := volumeDetail.DatastoreUrl
+		if volumeDetail.VolumeType != common.BlockVolumeType {
 			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"queried volume doesn't have the expected volume type. Expected VolumeType: %v. "+
-					"Queried VolumeType: %v", volumeType, cnsVolumeDetailsMap[volumeID].VolumeType)
+					"Queried VolumeType: %v", volumeType, volumeDetail.VolumeType)
 		}
 		// Check if snapshots number of this volume reaches the granular limit on VSAN/VVOL
 		maxSnapshotsPerBlockVolume = c.managers.CnsConfig.Snapshot.GlobalMaxSnapshotsPerBlockVolume
@@ -2975,10 +2977,11 @@ func queryAllVolumeSnapshotsForMultiVC(ctx context.Context, c *controller, token
 			common.VSphereCSISnapshotIdDelimiter + queryResult.Snapshot.SnapshotId.Id
 		// For every snapshot, find corresponding source volume details and fill the CSISnapshot response entry
 		for _, cnsVolumeDetailsMap := range CNSVolumeDetailsMap {
-			if _, ok := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id]; !ok {
+			volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, queryResult.Snapshot.VolumeId.Id)
+			if !ok {
 				continue
 			}
-			csiSnapshotSize := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id].SizeInMB * common.MbInBytes
+			csiSnapshotSize := volumeDetail.SizeInMB * common.MbInBytes
 			csiSnapshotInfo := &csi.Snapshot{
 				SnapshotId:     csiSnapshotId,
 				SourceVolumeId: queryResult.Snapshot.VolumeId.Id,

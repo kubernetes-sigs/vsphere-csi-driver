@@ -1265,11 +1265,12 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			log.Errorf("failed to retrieve the volume: %s details. err: %+v", cnsVolumeID, err)
 			return nil, csifault.CSIInternalFault, err
 		}
-		if _, ok := cnsVolumeDetailsMap[cnsVolumeID]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, cnsVolumeID)
+		if !ok {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"cns query volume did not return the volume: %s", cnsVolumeID)
 		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[cnsVolumeID].SizeInMB
+		snapshotSizeInMB := volumeDetail.SizeInMB
 		snapshotSizeInBytes := snapshotSizeInMB * common.MbInBytes
 		if volSizeBytes != snapshotSizeInBytes {
 			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
@@ -3087,16 +3088,17 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := cnsVolumeDetailsMap[volumeID]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, volumeID)
+		if !ok {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
 				"cns query volume did not return the volume: %s", volumeID)
 		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[volumeID].SizeInMB
+		snapshotSizeInMB := volumeDetail.SizeInMB
 
-		if cnsVolumeDetailsMap[volumeID].VolumeType != common.BlockVolumeType {
+		if volumeDetail.VolumeType != common.BlockVolumeType {
 			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"queried volume doesn't have the expected volume type. Expected VolumeType: %v. "+
-					"Queried VolumeType: %v", volumeType, cnsVolumeDetailsMap[volumeID].VolumeType)
+					"Queried VolumeType: %v", volumeType, volumeDetail.VolumeType)
 		}
 
 		// Extract namespace from request parameters
