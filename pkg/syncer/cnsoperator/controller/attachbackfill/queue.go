@@ -19,6 +19,7 @@ package attachbackfill
 import (
 	"container/list"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -54,7 +55,16 @@ type Queue struct {
 	processing map[types.NamespacedName]struct{}
 	// deferred holds the keys added while processing, with the highest tier requested.
 	deferred map[types.NamespacedName]queueTier
+	// delayed holds the keys that wait for a timer before they are queued, with the highest tier
+	// requested while waiting.
+	delayed  map[types.NamespacedName]*delayedItem
 	shutdown bool
+}
+
+// delayedItem is a key that is queued after a delay.
+type delayedItem struct {
+	tier  queueTier
+	timer *time.Timer
 }
 
 // NewQueue returns an empty Queue.
@@ -65,6 +75,7 @@ func NewQueue() *Queue {
 		waiting:    make(map[types.NamespacedName]*queueItem),
 		processing: make(map[types.NamespacedName]struct{}),
 		deferred:   make(map[types.NamespacedName]queueTier),
+		delayed:    make(map[types.NamespacedName]*delayedItem),
 	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
@@ -86,8 +97,19 @@ func (q *Queue) AddBackground(key types.NamespacedName) {
 func (q *Queue) add(key types.NamespacedName, tier queueTier) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.addLocked(key, tier)
+}
+
+// addLocked queues the key now. A pending delayed add of the same key is cancelled, because the key
+// is queued by this call. The caller holds q.mu.
+func (q *Queue) addLocked(key types.NamespacedName, tier queueTier) {
 	if q.shutdown {
 		return
+	}
+	if d, ok := q.delayed[key]; ok {
+		d.timer.Stop()
+		delete(q.delayed, key)
+		tier = max(tier, d.tier)
 	}
 	if _, busy := q.processing[key]; busy {
 		if cur, ok := q.deferred[key]; !ok || tier > cur {
@@ -96,6 +118,45 @@ func (q *Queue) add(key types.NamespacedName, tier queueTier) {
 		return
 	}
 	q.enqueueLocked(key, tier)
+}
+
+// AddAfter queues the key in the given tier once the delay has passed. A key has at most one
+// pending delayed add: a second call keeps the earlier timer and only raises its tier. An add that
+// happens before the timer fires queues the key at once and cancels the timer. If the key was added
+// again while a worker held it, Done queues it anyway, so no timer is started and only the tier of
+// that add is raised.
+func (q *Queue) AddAfter(key types.NamespacedName, tier queueTier, delay time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.shutdown {
+		return
+	}
+	if cur, ok := q.deferred[key]; ok {
+		q.deferred[key] = max(cur, tier)
+		return
+	}
+	if d, ok := q.delayed[key]; ok {
+		d.tier = max(d.tier, tier)
+		return
+	}
+	item := &delayedItem{tier: tier}
+	item.timer = time.AfterFunc(delay, func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		// The entry is gone when an explicit add or ShutDown took over this key.
+		if cur, ok := q.delayed[key]; !ok || cur != item {
+			return
+		}
+		delete(q.delayed, key)
+		if _, busy := q.processing[key]; busy {
+			if cur, ok := q.deferred[key]; !ok || item.tier > cur {
+				q.deferred[key] = item.tier
+			}
+			return
+		}
+		q.enqueueLocked(key, item.tier)
+	})
+	q.delayed[key] = item
 }
 
 // enqueueLocked puts the key in the given tier, promoting it when it waits in a lower tier.
@@ -120,9 +181,10 @@ func (q *Queue) enqueueLocked(key types.NamespacedName, tier queueTier) {
 	q.cond.Signal()
 }
 
-// Get blocks until a key is available and returns it, priority tier first. The caller must call
-// Done for the key. After ShutDown, Get returns shutdown=true once the queue is empty.
-func (q *Queue) Get() (key types.NamespacedName, shutdown bool) {
+// Get blocks until a key is available and returns it with the tier it was served from, priority
+// tier first. The caller must call Done for the key. After ShutDown, Get returns shutdown=true once
+// the queue is empty.
+func (q *Queue) Get() (key types.NamespacedName, tier queueTier, shutdown bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.priority.Len() == 0 && q.backgr.Len() == 0 && !q.shutdown {
@@ -133,16 +195,18 @@ func (q *Queue) Get() (key types.NamespacedName, shutdown bool) {
 	case q.priority.Len() > 0:
 		front = q.priority.Front()
 		q.priority.Remove(front)
+		tier = tierPriority
 	case q.backgr.Len() > 0:
 		front = q.backgr.Front()
 		q.backgr.Remove(front)
+		tier = tierBackground
 	default:
-		return types.NamespacedName{}, true
+		return types.NamespacedName{}, tierBackground, true
 	}
 	key = front.Value.(types.NamespacedName)
 	delete(q.waiting, key)
 	q.processing[key] = struct{}{}
-	return key, false
+	return key, tier, false
 }
 
 // Done marks the key as no longer being processed. If the key was added again while it was
@@ -166,11 +230,15 @@ func (q *Queue) Len() (priority, background int) {
 	return q.priority.Len(), q.backgr.Len()
 }
 
-// ShutDown stops the queue. New adds are ignored and blocked Get calls return once the queue is
-// empty.
+// ShutDown stops the queue. New adds are ignored, pending delayed adds are cancelled, and blocked
+// Get calls return once the queue is empty.
 func (q *Queue) ShutDown() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.shutdown = true
+	for key, d := range q.delayed {
+		d.timer.Stop()
+		delete(q.delayed, key)
+	}
 	q.cond.Broadcast()
 }
