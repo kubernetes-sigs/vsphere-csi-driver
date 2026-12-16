@@ -120,7 +120,7 @@ func collectScanCandidates(
 				continue
 			}
 			pvc, getErr := pvcLister.PersistentVolumeClaims(pv.Spec.ClaimRef.Namespace).Get(pv.Spec.ClaimRef.Name)
-			if getErr != nil || !isEligibleBoundPVC(pvc, pv.Name) {
+			if getErr != nil || !isBoundToPV(pvc, pv) {
 				unmatched = append(unmatched, id)
 				continue
 			}
@@ -153,7 +153,7 @@ func collectScanCandidates(
 		if !ok {
 			continue
 		}
-		if pv.Spec.ClaimRef.Namespace != pvc.Namespace || pv.Spec.ClaimRef.Name != pvc.Name {
+		if !isBoundToPV(pvc, pv) {
 			continue
 		}
 		candidates = append(candidates, scanCandidate{
@@ -184,11 +184,15 @@ func isEligibleBoundVSpherePV(pv *corev1.PersistentVolume) bool {
 	return pv.Spec.ClaimRef.Namespace != "" && pv.Spec.ClaimRef.Name != ""
 }
 
-func isEligibleBoundPVC(pvc *corev1.PersistentVolumeClaim, pvName string) bool {
+// isBoundToPV checks both ends of a binding. Names can be reused while the two caches catch up.
+// Callers check that the PV is an eligible vSphere PV first.
+func isBoundToPV(pvc *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume) bool {
 	if pvc == nil || pvc.DeletionTimestamp != nil {
 		return false
 	}
-	return pvc.Status.Phase == corev1.ClaimBound && pvc.Spec.VolumeName == pvName
+	ref := pv.Spec.ClaimRef
+	return pvc.Status.Phase == corev1.ClaimBound && pvc.Spec.VolumeName == pv.Name &&
+		ref.Namespace == pvc.Namespace && ref.Name == pvc.Name && ref.UID == pvc.UID
 }
 
 // queryCNSVolumes fetches the CNS truth for the scan: cluster-wide when allVolumes is true, or
@@ -326,6 +330,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 	}
 
 	var inSyncCount int32
+	guestVolumesByNamespace := make(map[string]map[string]struct{})
 	for _, c := range candidates {
 		if _, exists := existingByPVCUID[string(c.pvc.UID)]; exists {
 			continue
@@ -337,8 +342,18 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 				c.pvc.Namespace, c.pvc.Name, spcErr)
 		}
 
+		guestVolumes, loaded := guestVolumesByNamespace[c.pvc.Namespace]
+		if !loaded {
+			guestVolumes, err = listGuestVolumeNames(ctx, r.apiReader, c.pvc.Namespace)
+			if err != nil {
+				return err
+			}
+			guestVolumesByNamespace[c.pvc.Namespace] = guestVolumes
+		}
+		_, hasGuestMetadata := guestVolumes[c.pvc.Name]
 		res := classifyPVC(classifyInput{
 			pvc:              c.pvc,
+			hasGuestMetadata: hasGuestMetadata,
 			volumeID:         c.volumeID,
 			cnsVol:           cnsTruth[c.volumeID],
 			attached:         attachments.isAttached(c.pvc),

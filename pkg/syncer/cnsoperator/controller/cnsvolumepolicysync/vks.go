@@ -17,15 +17,37 @@ limitations under the License.
 package cnsvolumepolicysync
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	metadata "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
+
+// listGuestVolumeNames finds Supervisor PVCs already referenced by guest metadata.
+// Statically registered volumes may have metadata before pvCSI backfills the PVC's markers.
+func listGuestVolumeNames(ctx context.Context, reader client.Reader, namespace string) (map[string]struct{}, error) {
+	list := &metadata.CnsVolumeMetadataList{}
+	if err := reader.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list guest volume metadata in namespace %q: %w", namespace, err)
+	}
+	names := make(map[string]struct{})
+	for _, item := range list.Items {
+		if item.Spec.GuestClusterID != "" {
+			for _, name := range item.Spec.VolumeNames {
+				names[name] = struct{}{}
+			}
+		}
+	}
+	return names, nil
+}
 
 const (
 	maxGuestPVCNamespaceLen = 63

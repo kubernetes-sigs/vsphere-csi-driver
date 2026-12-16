@@ -158,15 +158,18 @@ func (im *InformerManager) AddCSINodeListener(ctx context.Context, add func(obj 
 func (im *InformerManager) AddPVCListener(ctx context.Context, add func(obj interface{}),
 	update func(oldObj, newObj interface{}), remove func(obj interface{})) error {
 	log := logger.GetLogger(ctx)
+	im.pvcMu.Lock()
 	if im.pvcInformer == nil {
 		im.pvcInformer = im.informerFactory.Core().V1().PersistentVolumeClaims().Informer()
 		if err := im.pvcInformer.SetTransform(TransformStripManagedFields); err != nil {
 			log.Warnf("failed to set managedFields-stripping transform on PVC informer: %v", err)
 		}
+		im.pvcSynced = im.pvcInformer.HasSynced
 	}
-	im.pvcSynced = im.pvcInformer.HasSynced
+	informer := im.pvcInformer
+	im.pvcMu.Unlock()
 
-	_, err := im.pvcInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    add,
 		UpdateFunc: update,
 		DeleteFunc: remove,
@@ -433,9 +436,12 @@ func (im *InformerManager) PVInformerSynced() cache.InformerSynced {
 // informers to get a cache-sync wait for the ones they do register.
 func (im *InformerManager) Listen() (stopCh <-chan struct{}) {
 	go im.informerFactory.Start(im.stopCh)
+	im.pvcMu.Lock()
+	pvcSynced := im.pvcSynced
+	im.pvcMu.Unlock()
 	var synced []cache.InformerSynced
 	for _, fn := range []cache.InformerSynced{
-		im.pvSynced, im.pvcSynced, im.podSynced, im.configMapSynced,
+		im.pvSynced, pvcSynced, im.podSynced, im.configMapSynced,
 		im.namespaceSynced, im.volumeAttachmentSynced,
 	} {
 		if fn != nil {

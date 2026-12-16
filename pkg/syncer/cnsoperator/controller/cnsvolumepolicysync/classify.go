@@ -38,6 +38,7 @@ type cnsVolumeTruth struct {
 // classifyInput holds all pre-collected inputs needed to classify one candidate PVC.
 type classifyInput struct {
 	pvc              *corev1.PersistentVolumeClaim
+	hasGuestMetadata bool
 	volumeID         string
 	cnsVol           *cnsVolumeTruth
 	attached         bool
@@ -79,6 +80,7 @@ func classifyPVC(in classifyInput) classifyResult {
 	}
 
 	vks := detectVKSBackedPVC(in.pvc)
+	vks.isVKS = vks.isVKS || in.hasGuestMetadata
 	setVKSFields := func() {
 		if !vks.isVKS {
 			return
@@ -175,6 +177,13 @@ func classifyPVC(in classifyInput) classifyResult {
 		return res
 	}
 	res.targetVAC = targetVAC
+
+	if in.policies.isHostLocalVACChange(in.pvc, targetVAC) {
+		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
+		res.reason = policysyncv1alpha1.ReasonHostLocalPolicy
+		res.message = hostLocalPolicySkipMessage
+		return res
+	}
 
 	// 10. Check that the CNS policy is assigned to the PVC's namespace via StoragePolicyQuota.
 	if !in.policies.isPolicyAssignedToNamespace(in.pvc.Namespace, in.cnsVol.policyID) {

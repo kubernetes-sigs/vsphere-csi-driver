@@ -19,6 +19,7 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -173,6 +174,18 @@ func (t *spcTracker) ensureStarted(ctx context.Context) (cache.Indexer, error) {
 func (t *spcTracker) lookupSPC(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (
 	spcName string, hasMigrationPair bool, err error,
 ) {
+	return t.lookupSPCWith(ctx, pvc, t.cachedSPCName)
+}
+
+func (t *spcTracker) lookupSPCFresh(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (
+	spcName string, hasMigrationPair bool, err error,
+) {
+	return t.lookupSPCWith(ctx, pvc, t.liveSPCName)
+}
+
+func (t *spcTracker) lookupSPCWith(ctx context.Context, pvc *corev1.PersistentVolumeClaim,
+	lookup func(context.Context, *corev1.PersistentVolumeClaim) (string, error),
+) (spcName string, hasMigrationPair bool, err error) {
 	if pvc == nil {
 		return "", false, nil
 	}
@@ -196,24 +209,20 @@ func (t *spcTracker) lookupSPC(ctx context.Context, pvc *corev1.PersistentVolume
 		}
 	}
 
-	// Case 2: check the dynamic SPC informer index (spec.volumes[].name).
-	if t == nil {
-		return "", hasMigrationPair, nil
-	}
+	// Case 2: match spec.volumes[].name.
+	spcName, err = lookup(ctx, pvc)
+	return spcName, hasMigrationPair, err
+}
+
+func (t *spcTracker) cachedSPCName(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (string, error) {
 	indexer, err := t.ensureStarted(ctx)
-	if err != nil {
-		return "", hasMigrationPair, err
-	}
-	if indexer == nil {
-		return "", hasMigrationPair, nil
+	if err != nil || indexer == nil {
+		return "", err
 	}
 	objs, err := indexer.ByIndex(spcByPVCIndex, pvcKey(pvc.Namespace, pvc.Name))
 	if err != nil {
-		return "", hasMigrationPair, fmt.Errorf("failed to query StoragePolicyChange index for %s/%s: %w",
+		return "", fmt.Errorf("failed to query StoragePolicyChange index for %s/%s: %w",
 			pvc.Namespace, pvc.Name, err)
-	}
-	if len(objs) == 0 {
-		return "", hasMigrationPair, nil
 	}
 	names := make([]string, 0, len(objs))
 	for _, obj := range objs {
@@ -222,10 +231,41 @@ func (t *spcTracker) lookupSPC(ctx context.Context, pvc *corev1.PersistentVolume
 		}
 	}
 	if len(names) == 0 {
-		return "", hasMigrationPair, nil
+		return "", nil
 	}
 	sort.Strings(names)
-	return names[0], hasMigrationPair, nil
+	return names[0], nil
+}
+
+// liveSPCName bypasses the informer and its negative discovery cache before a PVC write.
+func (t *spcTracker) liveSPCName(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (string, error) {
+	if t == nil || t.dynamicClient == nil {
+		return "", nil
+	}
+	gvr := apigate.StoragePolicyChangesGVR
+	list, err := t.dynamicClient.Resource(gvr).Namespace(pvc.Namespace).List(ctx, metav1.ListOptions{})
+	if apierrors.IsNotFound(err) && t.discoveryClient != nil {
+		served, discoveryErr := t.servedCheckFunc(ctx, t.discoveryClient, gvr)
+		if discoveryErr != nil {
+			return "", discoveryErr
+		}
+		if !served {
+			return "", nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	key := pvcKey(pvc.Namespace, pvc.Name)
+	var name string
+	for i := range list.Items {
+		spc := &list.Items[i]
+		keys, _ := indexSPCByPVC(spc)
+		if slices.Contains(keys, key) && (name == "" || spc.GetName() < name) {
+			name = spc.GetName()
+		}
+	}
+	return name, nil
 }
 
 func migrationGVRForKind(kind string) (schema.GroupVersionResource, bool) {

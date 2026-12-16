@@ -19,8 +19,8 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -168,7 +169,6 @@ func Add(
 		eventCh:              eventCh,
 		allowVKSPath:         false, // Enabled in PR 4 once the pvCSI hint watcher lands.
 		statusUpdateThrottle: defaultStatusUpdateThrottle,
-		patchRetryBackoff:    defaultPatchRetryBackoff,
 		nowFunc:              time.Now,
 		inFlightStarts:       make(map[apitypes.UID]map[string]struct{}),
 		lastStatusWrite:      make(map[apitypes.UID]time.Time),
@@ -254,8 +254,10 @@ type Reconciler struct {
 	// Injectable knobs for unit tests.
 	itemCreateLimiter    flowcontrol.RateLimiter
 	statusUpdateThrottle time.Duration
-	patchRetryBackoff    time.Duration
 	nowFunc              func() time.Time
+
+	// Only Reconcile accesses these retries, and the controller has one worker.
+	itemRecheckRetries map[apitypes.UID]map[string]itemRecheckRetry
 
 	mu                 sync.Mutex
 	inFlightStarts     map[apitypes.UID]map[string]struct{}
@@ -311,6 +313,7 @@ func (r *Reconciler) clearObservedInFlightStarts(
 }
 
 func (r *Reconciler) cleanupSyncMemory(syncUID apitypes.UID) {
+	delete(r.itemRecheckRetries, syncUID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.inFlightStarts, syncUID)
@@ -331,7 +334,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	log := logger.GetLogger(ctx).With("sync", req.Name)
 
 	syncCR := &policysyncv1alpha1.CnsVolumePolicySync{}
-	if err := r.client.Get(ctx, req.NamespacedName, syncCR); err != nil {
+	if err := r.apiReader.Get(ctx, req.NamespacedName, syncCR); err != nil {
 		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
@@ -431,12 +434,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if !syncCR.Spec.DryRun {
 		r.clearObservedInFlightStarts(syncCR.UID, items)
 		trackRequeue, err = r.trackInProgressItems(ctx, syncCR, items)
-		if err != nil {
-			return reconcile.Result{}, err
+		if errors.Is(err, errSweepStopped) {
+			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
 		}
-		if err := r.startPlannedItems(ctx, syncCR, items); err != nil {
-			return reconcile.Result{}, err
+		if ctx.Err() != nil {
+			return reconcile.Result{}, ctx.Err()
 		}
+		startRequeue, startErr := r.startPlannedItems(ctx, syncCR, items)
+		if errors.Is(startErr, errSweepStopped) {
+			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		if itemErrors := errors.Join(err, startErr); itemErrors != nil {
+			return reconcile.Result{}, itemErrors
+		}
+		trackRequeue = minPositiveDuration(trackRequeue, startRequeue)
 
 		// Refresh items so status reflects transitions made during this reconcile pass.
 		items, err = listItemsForSync(ctx, r.client, syncCR)
@@ -776,60 +787,61 @@ func syncNamesFromPVC(pvc *corev1.PersistentVolumeClaim) []string {
 // cleanupHintsForSweep removes any policy-sync hint, pending label, and matching result on
 // Supervisor PVCs written by syncCR (matching sweepUID) when the sweep is deleted.
 func (r *Reconciler) cleanupHintsForSweep(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
-	if r.pvcLister == nil || r.k8sClient == nil {
+	if r.k8sClient == nil {
 		return nil
 	}
 	selector := labels.SelectorFromSet(labels.Set{common.LabelPolicySyncPending: "true"})
-	pvcs, err := r.pvcLister.List(selector)
+	pvcs, err := r.k8sClient.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx,
+		metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
 		return fmt.Errorf("failed to list policy-sync-pending PVCs for cleanup: %w", err)
 	}
 	sweepUID := string(syncCR.UID)
-	sort.Slice(pvcs, func(i, j int) bool {
-		if pvcs[i].Namespace != pvcs[j].Namespace {
-			return pvcs[i].Namespace < pvcs[j].Namespace
-		}
-		return pvcs[i].Name < pvcs[j].Name
-	})
-
-	for _, pvc := range pvcs {
-		rawHint := pvc.Annotations[common.AnnPolicySyncTarget]
-		if rawHint == "" {
+	for i := range pvcs.Items {
+		pvc := &pvcs.Items[i]
+		if !hasPolicySyncHint(pvc, sweepUID) {
 			continue
 		}
-		hint, _ := policysyncv1alpha1.ParsePolicySyncHint(rawHint)
-		if hint == nil || hint.SweepUID != sweepUID {
-			continue
-		}
-		annotations := map[string]interface{}{
-			common.AnnPolicySyncTarget: nil,
-		}
-		if rawRes := pvc.Annotations[common.AnnPolicySyncResult]; rawRes != "" {
-			var res policysyncv1alpha1.PolicySyncResult
-			if json.Unmarshal([]byte(rawRes), &res) == nil && res.SweepUID == sweepUID {
-				annotations[common.AnnPolicySyncResult] = nil
+		claims := r.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace)
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			livePVC, err := claims.Get(ctx, pvc.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
 			}
-		}
-		patchBody := map[string]interface{}{
-			"metadata": map[string]interface{}{
-				"labels": map[string]interface{}{
-					common.LabelPolicySyncPending: nil,
+			if !hasPolicySyncHint(livePVC, sweepUID) {
+				return nil
+			}
+			annotations := map[string]interface{}{common.AnnPolicySyncTarget: nil}
+			if rawRes := livePVC.Annotations[common.AnnPolicySyncResult]; rawRes != "" {
+				var res policysyncv1alpha1.PolicySyncResult
+				if json.Unmarshal([]byte(rawRes), &res) == nil && res.SweepUID == sweepUID {
+					annotations[common.AnnPolicySyncResult] = nil
+				}
+			}
+			patch, err := json.Marshal(map[string]interface{}{
+				"metadata": map[string]interface{}{
+					"resourceVersion": livePVC.ResourceVersion,
+					"labels":          map[string]interface{}{common.LabelPolicySyncPending: nil},
+					"annotations":     annotations,
 				},
-				"annotations": annotations,
-			},
-		}
-		patchBytes, err := json.Marshal(patchBody)
-		if err != nil {
-			return err
-		}
-		if _, err := r.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
-			ctx, pvc.Name, apitypes.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
+			})
+			if err != nil {
+				return err
 			}
+			// ResourceVersion protects both the hint and the result from concurrent writes.
+			_, err = claims.Patch(ctx, pvc.Name, apitypes.MergePatchType, patch, metav1.PatchOptions{})
+			return err
+		})
+		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to remove policy-sync hint from PVC %s/%s: %w",
 				pvc.Namespace, pvc.Name, err)
 		}
 	}
 	return nil
+}
+
+func hasPolicySyncHint(pvc *corev1.PersistentVolumeClaim, sweepUID string) bool {
+	// The UID can still identify the owner of a hint whose payload is invalid.
+	hint, _ := policysyncv1alpha1.ParsePolicySyncHint(pvc.Annotations[common.AnnPolicySyncTarget])
+	return hint != nil && sweepUID != "" && hint.SweepUID == sweepUID
 }

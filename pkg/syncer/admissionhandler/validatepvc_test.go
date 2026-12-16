@@ -1616,7 +1616,7 @@ func useFakeK8sClient(t *testing.T, objects ...runtime.Object) *fake.Clientset {
 func testVAC(name string, hostLocal bool) *storagev1.VolumeAttributesClass {
 	vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if hostLocal {
-		vac.Annotations = map[string]string{hostLocalStorageClassAnn: "true"}
+		vac.Annotations = map[string]string{common.AnnHostLocalPolicy: "true"}
 	}
 	return vac
 }
@@ -1624,7 +1624,7 @@ func testVAC(name string, hostLocal bool) *storagev1.VolumeAttributesClass {
 func testSC(name string, hostLocal bool) *storagev1.StorageClass {
 	sc := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if hostLocal {
-		sc.Annotations = map[string]string{hostLocalStorageClassAnn: "true"}
+		sc.Annotations = map[string]string{common.AnnHostLocalPolicy: "true"}
 	}
 	return sc
 }

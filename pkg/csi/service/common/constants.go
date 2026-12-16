@@ -90,6 +90,10 @@ const (
 	// case-insensitive parameter names received in CreateVolumeRequest.
 	AttributeHostLocalPolicy = "hostlocalpolicy"
 
+	// AnnHostLocalPolicy is "true" on StorageClasses and VolumeAttributesClasses
+	// backed by a host-local storage policy.
+	AnnHostLocalPolicy = "cns.vmware.com/hostLocalPolicy"
+
 	// AttributePvName represents the name of the PV
 	AttributePvName = "csi.storage.k8s.io/pv/name"
 

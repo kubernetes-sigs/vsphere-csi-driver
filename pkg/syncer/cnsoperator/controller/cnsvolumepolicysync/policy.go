@@ -44,6 +44,7 @@ const (
 	encryptedStorageClassNamesConfigMap = "encrypted-storage-class-names"
 	storageClassKind                    = "StorageClass"
 	volumeAttributesClassKind           = "VolumeAttributesClass"
+	hostLocalPolicySkipMessage          = "VolumeAttributesClass changes to or from a host-local storage policy are unsupported"
 )
 
 // policySnapshot holds a point-in-time view of StorageClasses, VolumeAttributesClasses,
@@ -168,20 +169,28 @@ func loadPolicySnapshot(
 		}
 		seenNS[ns] = struct{}{}
 
-		spqList := &storagepolicyv1alpha3.StoragePolicyQuotaList{}
-		if err := reader.List(ctx, spqList, client.InNamespace(ns)); err != nil {
-			return nil, fmt.Errorf("failed to list StoragePolicyQuotas in namespace %q: %w", ns, err)
-		}
-		policySet := make(map[string]struct{}, len(spqList.Items))
-		for i := range spqList.Items {
-			if pid := canonicalPolicyID(spqList.Items[i].Spec.StoragePolicyId); pid != "" {
-				policySet[pid] = struct{}{}
-			}
+		policySet, err := loadNamespacePolicyAssignments(ctx, reader, ns)
+		if err != nil {
+			return nil, err
 		}
 		snap.spqsByNamespace[ns] = policySet
 	}
 
 	return snap, nil
+}
+
+func loadNamespacePolicyAssignments(ctx context.Context, reader client.Reader, namespace string) (map[string]struct{}, error) {
+	list := &storagepolicyv1alpha3.StoragePolicyQuotaList{}
+	if err := reader.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list StoragePolicyQuotas in namespace %q: %w", namespace, err)
+	}
+	policies := make(map[string]struct{}, len(list.Items))
+	for _, quota := range list.Items {
+		if id := canonicalPolicyID(quota.Spec.StoragePolicyId); id != "" && quota.DeletionTimestamp.IsZero() {
+			policies[id] = struct{}{}
+		}
+	}
+	return policies, nil
 }
 
 func populateEncryptedPolicyIDs(snap *policySnapshot, ownerRefs []metav1.OwnerReference) {
@@ -231,6 +240,19 @@ func (s *policySnapshot) effectivePolicyID(pvc *corev1.PersistentVolumeClaim) (s
 	}
 	pid := strings.TrimSpace(crypto.GetStoragePolicyID(sc))
 	return pid, pid != ""
+}
+
+// isHostLocalVACChange follows admission's precedence for the source policy.
+func (s *policySnapshot) isHostLocalVACChange(pvc *corev1.PersistentVolumeClaim, targetVAC string) bool {
+	if target := s.vacs[targetVAC]; target != nil && target.Annotations[common.AnnHostLocalPolicy] == "true" {
+		return true
+	}
+	if name := derefString(pvc.Spec.VolumeAttributesClassName); name != "" {
+		vac := s.vacs[name]
+		return vac != nil && vac.Annotations[common.AnnHostLocalPolicy] == "true"
+	}
+	sc := s.storageClasses[derefString(pvc.Spec.StorageClassName)]
+	return sc != nil && sc.Annotations[common.AnnHostLocalPolicy] == "true"
 }
 
 // selectTargetVAC picks the VAC for cnsPolicyID. Prefer the VAC whose name matches the policy's

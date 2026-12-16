@@ -18,6 +18,7 @@ package cnsvolumepolicysync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -59,14 +60,18 @@ func (r *Reconciler) trackInProgressItems(
 			continue
 		}
 		wait, trackErr := r.trackInProgressItem(ctx, syncCR, item)
-		if trackErr != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		if errors.Is(trackErr, errSweepStopped) {
 			return 0, trackErr
 		}
+		err = errors.Join(err, trackErr)
 		if wait > 0 && (nextRequeue == 0 || wait < nextRequeue) {
 			nextRequeue = wait
 		}
 	}
-	return nextRequeue, nil
+	return nextRequeue, err
 }
 
 func (r *Reconciler) trackInProgressItem(
@@ -74,6 +79,11 @@ func (r *Reconciler) trackInProgressItem(
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 ) (requeueAfter time.Duration, err error) {
+	waitDur := effectiveModifyWaitDuration(syncCR)
+	deadline := item.Status.LastTransitionTime.Time.Add(waitDur)
+	if item.Status.ModifyRequestedTime != nil && !item.Status.ModifyRequestedTime.IsZero() {
+		deadline = item.Status.ModifyRequestedTime.Time.Add(waitDur)
+	}
 	// The item update and PVC patch reach their informers independently. Read the live
 	// PVC before deciding whether the patch landed or the item can release its slot.
 	pvc, err := r.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace).Get(
@@ -85,6 +95,11 @@ func (r *Reconciler) trackInProgressItem(
 			"PVC was deleted while policy sync modification was in progress", nil)
 	}
 	if err != nil {
+		msg := fmt.Sprintf("failed to get PVC %s/%s for tracking: %v", item.Namespace, item.Spec.PVCName, err)
+		if !r.now().Before(deadline) && ctx.Err() == nil {
+			return 0, r.transitionItem(ctx, syncCR, item, nil, policysyncv1alpha1.VolumeSyncStateUnresolved,
+				policysyncv1alpha1.ReasonStillWaiting, msg, nil)
+		}
 		return 0, fmt.Errorf("failed to get PVC %s/%s for tracking: %w", item.Namespace, item.Spec.PVCName, err)
 	}
 	if string(pvc.UID) != item.Spec.PVCUID {
@@ -95,16 +110,35 @@ func (r *Reconciler) trackInProgressItem(
 				item.Spec.PVCUID, pvc.UID), nil)
 	}
 
-	// 1. Succeeded: current VAC matches target VAC and ModifyVolumeStatus is cleared.
-	if pvc.Status.CurrentVolumeAttributesClassName != nil &&
+	if pvc.DeletionTimestamp != nil {
+		return 0, r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateUnresolved,
+			policysyncv1alpha1.ReasonPVCDeleted, "PVC is being deleted while policy sync modification was in progress", nil)
+	}
+
+	// Overtaken: spec VAC is neither targetVAC nor previousVAC, OR (for a Supervisor PVC
+	// whose patch carries this sweep's UID) spec VAC was
+	// changed away from targetVAC (including a manual revert back to previousVAC).
+	// For VKS-backed items (Spec.GuestCluster != ""), or a crash-resumed Supervisor item whose
+	// patch never landed yet, specVAC == previousVAC is allowed and not treated as Overtaken.
+	specVAC := derefString(pvc.Spec.VolumeAttributesClassName)
+	patchAlreadyLanded := pvcPatchedBySweep(pvc, syncCR, item)
+	overtaken := (specVAC != item.Spec.TargetVAC && specVAC != item.Spec.PreviousVAC) ||
+		(patchAlreadyLanded && specVAC != item.Spec.TargetVAC)
+	if overtaken {
+		return 0, r.markItemOvertaken(ctx, syncCR, item, pvc)
+	}
+
+	// Succeeded: current VAC matches target VAC and ModifyVolumeStatus is cleared.
+	if specVAC == item.Spec.TargetVAC && pvc.Status.CurrentVolumeAttributesClassName != nil &&
 		*pvc.Status.CurrentVolumeAttributesClassName == item.Spec.TargetVAC &&
 		pvc.Status.ModifyVolumeStatus == nil {
 		return 0, r.transitionItem(ctx, syncCR, item, pvc,
 			policysyncv1alpha1.VolumeSyncStateSucceeded, "", "", nil)
 	}
 
-	// 2. Failed/Infeasible: csi-resizer reported the modification infeasible.
-	if pvc.Status.ModifyVolumeStatus != nil &&
+	// Failed/Infeasible: csi-resizer reported this target infeasible.
+	if specVAC == item.Spec.TargetVAC && pvc.Status.ModifyVolumeStatus != nil &&
+		pvc.Status.ModifyVolumeStatus.TargetVolumeAttributesClassName == item.Spec.TargetVAC &&
 		pvc.Status.ModifyVolumeStatus.Status == corev1.PersistentVolumeClaimModifyVolumeInfeasible {
 		msg := extractModifyVolumeErrorMessage(pvc)
 		if msg == "" {
@@ -116,35 +150,6 @@ func (r *Reconciler) trackInProgressItem(
 			msg, nil)
 	}
 
-	// 3. Overtaken (A1): spec VAC is neither targetVAC nor previousVAC, OR (for a Supervisor PVC
-	// whose patch carries this sweep's UID) spec VAC was
-	// changed away from targetVAC (including a manual revert back to previousVAC).
-	// For VKS-backed items (Spec.GuestCluster != ""), or a crash-resumed Supervisor item whose
-	// patch never landed yet, specVAC == previousVAC is allowed and not treated as Overtaken.
-	specVAC := derefString(pvc.Spec.VolumeAttributesClassName)
-	patchAlreadyLanded := item.Spec.GuestCluster == "" && pvc.Annotations[common.AnnVolumePolicySyncUID] == string(syncCR.UID)
-	overtaken := (specVAC != item.Spec.TargetVAC && specVAC != item.Spec.PreviousVAC) ||
-		(patchAlreadyLanded && specVAC != item.Spec.TargetVAC)
-	if overtaken {
-		spcName, _, _ := r.spcTracker.lookupSPC(ctx, pvc)
-		msg := fmt.Sprintf("PVC spec.volumeAttributesClassName was changed to %q while waiting for %q",
-			specVAC, item.Spec.TargetVAC)
-		if spcName != "" {
-			msg = fmt.Sprintf("%s (covered by StoragePolicyChange %s/%s)", msg, pvc.Namespace, spcName)
-		}
-		return 0, r.transitionItem(ctx, syncCR, item, pvc,
-			policysyncv1alpha1.VolumeSyncStateUnresolved,
-			policysyncv1alpha1.ReasonOvertaken,
-			msg, nil)
-	}
-
-	// 4. Bounded wait check (computed from modifyRequestedTime, falling back to lastTransitionTime).
-	waitDur := effectiveModifyWaitDuration(syncCR)
-	startTime := item.Status.LastTransitionTime.Time
-	if item.Status.ModifyRequestedTime != nil && !item.Status.ModifyRequestedTime.IsZero() {
-		startTime = item.Status.ModifyRequestedTime.Time
-	}
-	deadline := startTime.Add(waitDur)
 	now := r.now()
 	if !now.Before(deadline) {
 		msg := r.buildStillWaitingMessage(ctx, pvc, item, waitDur)
@@ -154,7 +159,7 @@ func (r *Reconciler) trackInProgressItem(
 			msg, nil)
 	}
 
-	// 5. Crash recovery: item was written InProgress before the PVC patch landed.
+	// Crash recovery: item was written InProgress before the PVC patch landed.
 	// A legacy name-only annotation cannot tell this sweep apart from a predecessor.
 	if specVAC == item.Spec.PreviousVAC && !patchAlreadyLanded {
 		consumedSlot, err := r.executeItemModify(ctx, syncCR, item, true)
@@ -164,6 +169,7 @@ func (r *Reconciler) trackInProgressItem(
 		if !consumedSlot {
 			return 0, nil
 		}
+		return minPositiveDuration(patchRecoveryPeriod, max(time.Second, deadline.Sub(r.now()))), nil
 	}
 
 	remaining := deadline.Sub(now)
@@ -171,6 +177,24 @@ func (r *Reconciler) trackInProgressItem(
 		remaining = time.Second
 	}
 	return remaining, nil
+}
+
+func pvcPatchedBySweep(pvc *corev1.PersistentVolumeClaim, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+) bool {
+	return item.Spec.GuestCluster == "" && pvc.Annotations[common.AnnVolumePolicySyncUID] == string(syncCR.UID)
+}
+
+func (r *Reconciler) markItemOvertaken(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	item *policysyncv1alpha1.CnsVolumePolicySyncItem, pvc *corev1.PersistentVolumeClaim,
+) error {
+	msg := fmt.Sprintf("PVC spec.volumeAttributesClassName was changed to %q while waiting for %q",
+		derefString(pvc.Spec.VolumeAttributesClassName), item.Spec.TargetVAC)
+	if spcName, _, _ := r.spcTracker.lookupSPC(ctx, pvc); spcName != "" {
+		msg = fmt.Sprintf("%s (covered by StoragePolicyChange %s/%s)", msg, pvc.Namespace, spcName)
+	}
+	return r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateUnresolved,
+		policysyncv1alpha1.ReasonOvertaken, msg, nil)
 }
 
 func extractModifyVolumeErrorMessage(pvc *corev1.PersistentVolumeClaim) string {

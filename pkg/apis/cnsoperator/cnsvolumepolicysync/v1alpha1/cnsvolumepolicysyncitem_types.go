@@ -106,6 +106,7 @@ const (
 	ReasonPolicyNotAssignedToNamespace = "PolicyNotAssignedToNamespace"
 	ReasonUnknownEffectivePolicy       = "UnknownEffectivePolicy"
 	ReasonEncryptionPolicyMismatch     = "EncryptionPolicyMismatch"
+	ReasonHostLocalPolicy              = "HostLocalPolicy"
 	ReasonGuestClusterUnavailable      = "GuestClusterUnavailable"
 	ReasonAlreadyInSync                = "AlreadyInSync"
 	ReasonPVCChanged                   = "PVCChanged"
@@ -116,6 +117,7 @@ const (
 	ReasonQuotaExceeded                = "QuotaExceeded"
 	ReasonWebhookDenied                = "WebhookDenied"
 	ReasonPatchFailed                  = "PatchFailed"
+	ReasonRecheckFailed                = "RecheckFailed"
 	ReasonInfeasible                   = "Infeasible"
 	ReasonGuestNotResponding           = "GuestNotResponding"
 	ReasonInvalidSupervisorHint        = "InvalidSupervisorHint"
@@ -147,7 +149,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		ReasonVolumeNotFoundInCNS, ReasonFileVolume, ReasonVKSNodeVolume, ReasonAttached,
 		ReasonManagedByStoragePolicyChange, ReasonModifyInProgress, ReasonNoVACForPolicy,
 		ReasonAmbiguousVAC, ReasonPolicyNotAssignedToNamespace, ReasonUnknownEffectivePolicy,
-		ReasonEncryptionPolicyMismatch, ReasonGuestClusterUnavailable,
+		ReasonEncryptionPolicyMismatch, ReasonHostLocalPolicy, ReasonGuestClusterUnavailable,
 		// At re-check, before the change is requested.
 		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged, ReasonTargetVACChanged,
 		// Any time before the change is requested.
@@ -156,7 +158,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 	VolumeSyncStateFailed: {
 		// QuotaExceeded, WebhookDenied and PatchFailed are rejections of the patch (or of the
 		// hint write) and come straight from Planned. Infeasible comes from InProgress.
-		ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed, ReasonInfeasible,
+		ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed, ReasonRecheckFailed, ReasonInfeasible,
 		// VKS-backed only: the Supervisor's own.
 		ReasonGuestNotResponding, ReasonInvalidGuestResult,
 		// VKS-backed only: what pvCSI reports (GuestFailureReasons).

@@ -74,7 +74,7 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 		},
 		Status: vmoperatortypes.VirtualMachineStatus{
 			Volumes: []vmoperatortypes.VirtualMachineVolumeStatus{
-				{Name: "pvc-vm-status-only", Attached: true},
+				{Name: "pvc-vm-status-only:detaching", Attached: true},
 			},
 		},
 	}

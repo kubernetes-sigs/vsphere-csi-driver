@@ -19,6 +19,7 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -150,8 +151,9 @@ func loadNamespaceAttachments(
 				}
 			}
 			for _, volStatus := range vm.Status.Volumes {
-				if volStatus.Name != "" {
-					dst[pvcKey(namespace, volStatus.Name)] = struct{}{}
+				// VM Operator keeps reporting a detaching volume until detach finishes.
+				if name := strings.TrimSuffix(volStatus.Name, ":detaching"); name != "" {
+					dst[pvcKey(namespace, name)] = struct{}{}
 				}
 			}
 		}
