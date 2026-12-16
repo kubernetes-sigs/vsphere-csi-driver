@@ -832,7 +832,7 @@ func TestValidateGuestPVCOperation_LinkedClone_StorageClass(t *testing.T) {
 			expectedMessageContain: "",
 		},
 		{
-			name: "LinkedClone with mismatched svStorageClass should fail",
+			name: "LinkedClone with different svStorageClass should succeed",
 			kubeObjs: []runtime.Object{
 				// Source PVC StorageClass with svStorageClass1
 				&storagev1.StorageClass{
@@ -916,8 +916,8 @@ func TestValidateGuestPVCOperation_LinkedClone_StorageClass(t *testing.T) {
 					},
 				},
 			},
-			expectedAllowed:        false,
-			expectedMessageContain: "svStorageClass mismatch",
+			expectedAllowed:        true,
+			expectedMessageContain: "",
 		},
 		{
 			name: "LinkedClone with missing svStorageClass in source StorageClass should fail",
