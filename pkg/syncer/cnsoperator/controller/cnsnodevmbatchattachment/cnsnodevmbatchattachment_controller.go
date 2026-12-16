@@ -36,6 +36,7 @@ import (
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/conditions"
 
+	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
@@ -173,16 +174,32 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		return err
 	}
 
+	// The snapshot client is needed only to tell whether a snapshot marker on a PVC is still live, which
+	// matters only when the capability is on. If the capability gets enabled at a later point, the
+	// container is restarted and the client is created then.
+	var snapshotClient snapclientset.Interface
+	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) {
+		snapshotClient, err = k8s.NewSnapshotterClient(ctx)
+		if err != nil {
+			log.Errorf("Creating snapshot client failed. Err: %v", err)
+			return err
+		}
+		log.Info("Created the VolumeSnapshotContent client for snapshot marker checks")
+	} else {
+		log.Infof("Not creating the VolumeSnapshotContent client as the %s capability is not enabled",
+			common.SupportsAttachedDiskSnapshotProtection)
+	}
+
 	recorder := eventBroadcaster.NewRecorder(mgr.GetScheme(), v1.EventSource{Component: cnsoperatorapis.GroupName})
 	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, cnsOperatorClient,
-		recorder, cbtClient, cryptoClient))
+		recorder, cbtClient, cryptoClient, snapshotClient))
 }
 
 func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 	volumeManager volumes.Manager, vmOperatorClient client.Client,
 	cnsOperatorClient client.Client,
 	recorder record.EventRecorder, cbtClient client.Client,
-	cryptoClient crypto.Client) reconcile.Reconciler {
+	cryptoClient crypto.Client, snapshotClient snapclientset.Interface) reconcile.Reconciler {
 	return &Reconciler{client: mgr.GetClient(),
 		scheme:     mgr.GetScheme(),
 		configInfo: configInfo, volumeManager: volumeManager,
@@ -191,6 +208,7 @@ func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 		recorder:          recorder,
 		cbtClient:         cbtClient,
 		cryptoClient:      cryptoClient,
+		snapshotClient:    snapshotClient,
 		instanceLock:      sync.Map{}}
 }
 
@@ -234,6 +252,10 @@ type Reconciler struct {
 	cbtClient client.Client
 	// cryptoClient is used to tell whether the storage policy backing a PVC's volume encrypts.
 	cryptoClient crypto.Client
+	// snapshotClient reads VolumeSnapshotContents to tell whether a snapshot marker on a PVC is still
+	// live. It is nil when the supports_attached_disk_snapshot_protection capability is off. The syncer
+	// restarts when the capability turns on, so the value never changes while the process runs.
+	snapshotClient snapclientset.Interface
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
 	instanceLock sync.Map
