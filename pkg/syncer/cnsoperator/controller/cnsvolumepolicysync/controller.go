@@ -119,6 +119,10 @@ func Add(
 		return err
 	}
 
+	// On the Supervisor, InitCommonModules initializes the Kubernetes orchestrator,
+	// which registers both PV and PVC listeners and calls Listen() to wait for their
+	// caches to sync before InitCnsOperator starts. These listers use the same shared
+	// informer manager.
 	informerMgr := k8s.NewInformer(ctx, k8sClient)
 	pvLister := informerMgr.GetPVLister()
 	pvcLister := informerMgr.GetPVCLister()
