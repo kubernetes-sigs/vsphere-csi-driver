@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -541,6 +542,23 @@ func TestParseCSISnapshotID(t *testing.T) {
 			expectedCnsVolumeID:   "",
 			expectedCnsSnapshotID: "",
 			expectedErr:           fmt.Errorf("unexpected format in csiSnapshotID: %v", sampleCnsVolumeID),
+		},
+		{
+			name: "UpperCaseCSISnapshotID",
+			args: args{ctx: context.TODO(),
+				csiSnapshotID: strings.ToUpper(sampleCnsVolumeID) + "+" + strings.ToUpper(sampleCnsSnapshotID)},
+			expectedCnsVolumeID:   sampleCnsVolumeID,
+			expectedCnsSnapshotID: sampleCnsSnapshotID,
+			expectedErr:           nil,
+		},
+		{
+			name: "MixedCaseCSISnapshotID",
+			args: args{ctx: context.TODO(),
+				csiSnapshotID: strings.ToUpper(sampleCnsVolumeID[:18]) + sampleCnsVolumeID[18:] + "+" +
+					sampleCnsSnapshotID[:18] + strings.ToUpper(sampleCnsSnapshotID[18:])},
+			expectedCnsVolumeID:   sampleCnsVolumeID,
+			expectedCnsSnapshotID: sampleCnsSnapshotID,
+			expectedErr:           nil,
 		},
 	}
 	for _, tt := range tests {
