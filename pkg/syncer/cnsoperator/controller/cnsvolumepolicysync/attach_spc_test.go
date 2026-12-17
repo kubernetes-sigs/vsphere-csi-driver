@@ -41,6 +41,7 @@ import (
 	cnsnodevmattachmentv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	cnsnodevmbatchattachmentv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
@@ -75,7 +76,9 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 		},
 		Status: vmoperatortypes.VirtualMachineStatus{
 			Volumes: []vmoperatortypes.VirtualMachineVolumeStatus{
-				{Name: "pvc-vm-status-only:detaching", Attached: true},
+				{Name: "disk-spec", Attached: true},
+				{Name: "data-disk:detaching", Attached: true},
+				{Name: "legacy-disk:detaching", Attached: true},
 			},
 		},
 	}
@@ -98,7 +101,7 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 		Status: cnsnodevmbatchattachmentv1alpha1.CnsNodeVMBatchAttachmentStatus{
 			VolumeStatus: []cnsnodevmbatchattachmentv1alpha1.VolumeStatus{
 				{
-					Name: "b-status",
+					Name: "data-disk:detaching",
 					PersistentVolumeClaim: cnsnodevmbatchattachmentv1alpha1.PersistentVolumeClaimStatus{
 						ClaimName: "pvc-batch-status",
 					},
@@ -106,8 +109,13 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 			},
 		},
 	}
+	now := metav1.Now()
 	legacyAtt := &cnsnodevmattachmentv1alpha1.CnsNodeVmAttachment{
-		ObjectMeta: metav1.ObjectMeta{Name: "legacy-1", Namespace: "ns-a"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "legacy-1", Namespace: "ns-a",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{cnsoperatortypes.CNSFinalizer},
+		},
 		Spec: cnsnodevmattachmentv1alpha1.CnsNodeVmAttachmentSpec{
 			VolumeName: "pvc-legacy",
 		},
@@ -144,21 +152,23 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "pvc-podvm", Namespace: "ns-a"},
 				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-podvm"},
 			}))
-			assert.True(t, snap.isAttached(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "pvc-vm-spec", Namespace: "ns-a"},
-			}))
-			assert.True(t, snap.isAttached(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "pvc-vm-status-only", Namespace: "ns-a"},
-			}))
-			assert.True(t, snap.isAttached(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "pvc-batch-spec", Namespace: "ns-a"},
-			}))
-			assert.True(t, snap.isAttached(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "pvc-batch-status", Namespace: "ns-a"},
-			}))
-			assert.True(t, snap.isAttached(&corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "pvc-legacy", Namespace: "ns-a"},
-			}))
+			// VM Service volume names can collide with unrelated PVCs. During detach
+			// only the batch status or deleting legacy attachment still names the claim.
+			for name, want := range map[string]bool{
+				"pvc-vm-spec":      true,
+				"pvc-batch-spec":   true,
+				"pvc-batch-status": true,
+				"pvc-legacy":       true,
+				"disk-spec":        false,
+				"data-disk":        false,
+				"legacy-disk":      false,
+			} {
+				pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns-a"}}
+				assert.Equal(t, want, snap.isAttached(pvc), "scan for %s", name)
+				fresh, err := isPVCAttachedFresh(ctx, pvc, k8sClient, cnsClient, vmClient)
+				require.NoError(t, err)
+				assert.Equal(t, want, fresh, "pre-patch check for %s", name)
+			}
 			assert.False(t, snap.isAttached(&corev1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "pvc-detached", Namespace: "ns-a"},
 				Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-detached"},

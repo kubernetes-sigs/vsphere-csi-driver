@@ -19,7 +19,6 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -37,7 +36,7 @@ import (
 )
 
 // attachmentSnapshot records every PV and PVC currently attached across all Supervisor attachment
-// sources: VolumeAttachments (PodVMs), VirtualMachine spec/status volumes (VKS node VMs and VM
+// sources: VolumeAttachments (PodVMs), VirtualMachine spec volumes (VKS node VMs and VM
 // Service VMs), CnsNodeVMBatchAttachments, and legacy CnsNodeVmAttachments.
 type attachmentSnapshot struct {
 	attachedPVs  map[string]struct{}
@@ -143,17 +142,14 @@ func loadNamespaceAttachments(
 		if err != nil {
 			return fmt.Errorf("failed to list VirtualMachines in namespace %q: %w", namespace, err)
 		}
+		// VM status reports the VM volume name, which can match an unrelated PVC.
+		// After removal from the VM spec, the batch status or legacy attachment
+		// below retains the claim name during detach.
 		for i := range vmList.Items {
 			vm := &vmList.Items[i]
 			for _, vol := range vm.Spec.Volumes {
 				if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName != "" {
 					dst[pvcKey(namespace, vol.PersistentVolumeClaim.ClaimName)] = struct{}{}
-				}
-			}
-			for _, volStatus := range vm.Status.Volumes {
-				// VM Operator keeps reporting a detaching volume until detach finishes.
-				if name := strings.TrimSuffix(volStatus.Name, ":detaching"); name != "" {
-					dst[pvcKey(namespace, name)] = struct{}{}
 				}
 			}
 		}
