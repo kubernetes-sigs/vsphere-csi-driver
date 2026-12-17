@@ -41,8 +41,10 @@ import (
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	v1a1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsunregistervolume/v1alpha1"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
+	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	commonconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fault"
+	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -285,6 +287,7 @@ func (r *Reconciler) reconcile(ctx context.Context,
 		return errors.New(msg)
 	}
 
+	params.vcHost = r.getVCHost(ctx)
 	faultType, err := unregisterVolume(ctx, r.volumeManager, request, params)
 	if err != nil {
 		log.Error("failed to unregister volume with error ", err)
@@ -344,6 +347,7 @@ func (r *Reconciler) reconcileDelete(ctx context.Context,
 	// consistent and the volume is not left in an unusable state.
 	// If unregistration fails, the instance will be re-queued for
 	// reconciliation.
+	params.vcHost = r.getVCHost(ctx)
 	faultType, err := unregisterVolume(ctx, r.volumeManager, request, params)
 	if err != nil {
 		if isTerminalFault(faultType) {
@@ -476,7 +480,12 @@ func _unregisterVolume(ctx context.Context, volMgr volumes.Manager, request reco
 
 	if params.volumeID != "" {
 		unregDisk := !params.retainFCD // If retainFCD is false, unregister the FCD too.
+		// Hold the lock the syncer updates CNS under, so that an update it built while the
+		// volume was registered cannot land after the unregistration and register it again.
+		// The PV is already deleted, so the syncer skips the volume once it gets the lock.
+		unlock := lockVolumeOperations(params.vcHost)
 		faultType, err = volMgr.UnregisterVolume(ctx, params.volumeID, unregDisk)
+		unlock()
 		if err != nil {
 			log.Error("failed to unregister CNS volume with error ", err)
 			return faultType, fmt.Errorf("failed to unregister associated volume %s", params.volumeID)
@@ -548,6 +557,8 @@ type params struct {
 	pvName    string
 	retainFCD bool
 	force     bool
+	// vcHost is the vCenter whose volume operations lock is held while unregistering.
+	vcHost commontypes.FQDN
 }
 
 func (p params) String() string {
@@ -571,6 +582,27 @@ func (p params) String() string {
 		parts = append(parts, fmt.Sprintf("pvName: %s", p.pvName))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// lockVolumeOperations is a variable so that tests can observe the lock.
+var lockVolumeOperations = syncer.LockVolumeOperations
+
+// getVCHost returns the vCenter host the metadata syncer keys its volume operations lock
+// by. It returns an empty host, for which no lock is taken, when the vCenter config cannot
+// be read.
+func (r *Reconciler) getVCHost(ctx context.Context) commontypes.FQDN {
+	log := logger.GetLogger(ctx)
+	if r.configInfo == nil || r.configInfo.GetCfg() == nil {
+		log.Warn("no vCenter config, unregistering without the volume operations lock")
+		return commontypes.FQDN{}
+	}
+	vcConfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, r.configInfo.GetCfg())
+	if err != nil {
+		log.With("error", err).Warn("failed to read the vCenter config, " +
+			"unregistering without the volume operations lock")
+		return commontypes.FQDN{}
+	}
+	return vcConfig.Host
 }
 
 var getParams = _getParams

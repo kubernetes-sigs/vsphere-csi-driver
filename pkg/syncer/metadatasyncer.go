@@ -591,7 +591,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	// Initialize cnsCreationMap used by Full Sync.
 	cnsCreationMap = make(map[commontypes.FQDN]map[string]bool)
 	// Initialize volumeOperationsLock map
+	volumeOperationsLockMapMu.Lock()
 	volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	volumeOperationsLockMapMu.Unlock()
 	// Initialize volumeInfoCrDeletionMap used by Full Sync.
 	volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 
@@ -3295,9 +3297,6 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if volumeInfoCrDeletionMap == nil {
 		volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 	}
-	if volumeOperationsLock == nil {
-		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
-	}
 	if _, ok := cnsDeletionMap[host]; !ok {
 		cnsDeletionMap[host] = make(map[string]bool)
 	}
@@ -3310,9 +3309,33 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if _, ok := volumeInfoCrDeletionMap[host]; !ok {
 		volumeInfoCrDeletionMap[host] = make(map[string]bool)
 	}
+	volumeOperationsLockMapMu.Lock()
+	defer volumeOperationsLockMapMu.Unlock()
+	if volumeOperationsLock == nil {
+		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	}
 	if _, ok := volumeOperationsLock[host]; !ok {
 		volumeOperationsLock[host] = &sync.Mutex{}
 	}
+}
+
+// LockVolumeOperations takes the volume operations lock of vCenter host and returns the
+// function that releases it. The metadata syncer and full sync update CNS under this lock.
+// A controller outside this package that removes a volume from CNS takes it around the
+// removal, so that an update built while the volume was still registered cannot reach
+// CNS after the removal and register the volume again.
+//
+// Until full sync state exists for host, nothing updates CNS under the lock, so there is
+// nothing to wait for and the returned function does nothing.
+func LockVolumeOperations(host commontypes.FQDN) (unlock func()) {
+	volumeOperationsLockMapMu.RLock()
+	lock := volumeOperationsLock[host]
+	volumeOperationsLockMapMu.RUnlock()
+	if lock == nil {
+		return func() {}
+	}
+	lock.Lock()
+	return lock.Unlock
 }
 
 // pvcAdded handles PVC add events. On Supervisor cluster, this clears the

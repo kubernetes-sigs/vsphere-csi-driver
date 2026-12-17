@@ -143,10 +143,14 @@ func getAffinityBackfillSpecs(cnsVolumeList []cnstypes.CnsVolume, k8sPVs []*v1.P
 //
 // The specs come from a snapshot taken at the start of the cycle, and in the Workload
 // flavor UpdateVolumeMetadata re-registers a volume CNS reports as not registered. So
-// each call holds volOpsLock, the lock PV deletion unregisters under, and first checks
-// through getPV that the volume's PV still exists and may be updated. A volume
-// unregistered since the snapshot is skipped and never re-registered. The lock is taken
-// per volume, so the pass never holds off PV deletion for long.
+// each call holds volOpsLock and first checks through getPV that the volume's PV still
+// exists and may be updated. Both paths that remove a volume from CNS hold the same
+// lock: PV deletion, and the CnsUnregisterVolume controller through
+// LockVolumeOperations. The controller deletes the PV before it unregisters, so either
+// getPV sees the PV gone or being deleted and the volume is skipped, or the controller
+// waits for the lock and unregisters after the update. getPV must read the API server,
+// not the informer cache, which can still hold a PV the controller has deleted. The
+// lock is taken per volume, so the pass never holds off an unregistration for long.
 func fullSyncApplyAffinity(ctx context.Context, specs []affinityBackfillSpec, volManager volumes.Manager,
 	vc commontypes.FQDN, volOpsLock *sync.Mutex,
 	getPV func(name string) (*v1.PersistentVolume, error)) (updated, failed, skipped int) {
