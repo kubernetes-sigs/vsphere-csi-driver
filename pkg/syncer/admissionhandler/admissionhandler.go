@@ -68,6 +68,8 @@ var (
 	featureIsVACPolicyMutabilityEnabled    bool
 	featureIsVsanFileVolumeServiceEnabled  bool
 	featureIsGuestNFSVolumeEnabled         bool
+
+	featureIsCNSBatchRelocatePolicySyncEnabled bool
 	// featureIsAttachedDiskSnapshotProtectionEnabled is read once at webhook startup; the
 	// webhook container restarts through late enablement when the capability turns on.
 	featureIsAttachedDiskSnapshotProtectionEnabled bool
@@ -175,6 +177,8 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 			&featureIsSharedDiskEnabled)
 		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.VMPVCStoragePolicyMutability,
 			&featureIsVACPolicyMutabilityEnabled)
+		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.CNSBatchRelocatePolicySync,
+			&featureIsCNSBatchRelocatePolicySyncEnabled)
 		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.VsanFileVolumeService,
 			&featureIsVsanFileVolumeServiceEnabled)
 		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.SupportsAttachedDiskSnapshotProtection,

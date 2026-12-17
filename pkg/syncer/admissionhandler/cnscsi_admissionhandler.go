@@ -260,6 +260,12 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 		if !resp.Allowed {
 			return
 		}
+		if featureIsCNSBatchRelocatePolicySyncEnabled {
+			resp = validatePVCMetadataForPolicySync(req)
+			if !resp.Allowed {
+				return
+			}
+		}
 		if featureIsVsanFileVolumeServiceEnabled {
 			resp = validatePVCLabelForFileStore(ctx, req)
 			if !resp.Allowed {
