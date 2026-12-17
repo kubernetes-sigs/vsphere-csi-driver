@@ -503,8 +503,11 @@ func ExtractFaultTypeFromVolumeResponseResult(ctx context.Context,
 	return ""
 }
 
-// invokeCNSCreateSnapshot invokes CreateSnapshot operation for that volume on CNS.
-func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+// invokeCNSCreateSnapshot is replaced in unit tests.
+var invokeCNSCreateSnapshot = callCNSCreateSnapshot
+
+// callCNSCreateSnapshot invokes CreateSnapshot operation for that volume on CNS.
+func callCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
 	volumeID string, snapshotName string, snapshotID string) (*object.Task, error) {
 	log := logger.GetLogger(ctx)
 	var cnsSnapshotCreateSpecList []cnstypes.CnsSnapshotCreateSpec
@@ -636,8 +639,14 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, vc *cnsvsph
 	return cnsvsphere.IsCnsSnapshotNotFoundError(soap.WrapVimFault(faultInQuerySnapshotResult))
 }
 
+// lookupCreatedSnapshot is replaced in unit tests.
+var lookupCreatedSnapshot = queryCreatedSnapshotByName
+
+// queryCreatedSnapshotByName looks for the snapshot named snapshotName on the volume. found is false only when
+// CNS answered and the snapshot is not there. A failed query returns an error, because then nothing is known
+// about the snapshot.
 func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter, volumeID string,
-	snapshotName string) (*cnstypes.CnsSnapshot, bool) {
+	snapshotName string) (snapshot *cnstypes.CnsSnapshot, found bool, err error) {
 	log := logger.GetLogger(ctx)
 
 	snapshotQuerySpec := cnstypes.CnsSnapshotQuerySpec{
@@ -655,23 +664,22 @@ func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsv
 
 	snapshotQueryResult, err := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if err != nil {
-		log.Errorf("querySnapshots failed for snapshotQueryFilter: %v. Err=%+v", snapshotQueryFilter, err)
-		return nil, false
+		return nil, false, fmt.Errorf("failed to query the snapshots of volume %q: %w", volumeID, err)
 	}
 	if snapshotQueryResult == nil {
 		log.Info("Observed empty SnapshotQueryResult")
-		return nil, false
+		return nil, false, nil
 	}
 	if len(snapshotQueryResult.Entries) == 0 {
 		log.Infof("QuerySnapshots retrieved no results for the spec: %+v", snapshotQuerySpec)
-		return nil, false
+		return nil, false, nil
 	}
 	for _, snapshotInfo := range snapshotQueryResult.Entries {
 		if snapshotInfo.Snapshot.Description == snapshotName {
-			return &snapshotInfo.Snapshot, true
+			return &snapshotInfo.Snapshot, true, nil
 		}
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // IsNotFoundFault returns true if a given faultType value is vim.fault.NotFound

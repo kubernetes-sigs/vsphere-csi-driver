@@ -18,6 +18,7 @@ package wcp
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
+	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -248,5 +250,89 @@ func (a *snapshotAdmission) admit(ctx context.Context, k8sClient clientset.Inter
 	}
 	log.Infof("Snapshot of volume %q is admitted: marker %q is on PVC %s/%s at resourceVersion %s",
 		a.volumeID, a.markerKey, pvc.Namespace, pvc.Name, pvc.ResourceVersion)
+	return nil
+}
+
+// isAlreadyAdmitted reports whether the PVC resolved for this request already carries this snapshot's marker,
+// which means the request is a retry of a snapshot that was admitted earlier.
+func (a *snapshotAdmission) isAlreadyAdmitted() bool {
+	_, ok := a.pvc.Annotations[a.markerKey]
+	return ok
+}
+
+// createSnapshotFailureCode returns the gRPC code for a failed CNS CreateSnapshot call.
+//
+// With protection off it is codes.Internal, as it always was. With protection on, the snapshot marker may be
+// on the PVC, and the external-snapshotter treats a final code as the end of the snapshot: it drops its
+// being-created annotation, which makes the marker look stale to the attach controller while the CNS task may
+// still be running. So only a CreateSnapshot task that is known to have failed gets a final code, and every
+// other failure gets the code of snapshotStepFailureCode.
+func createSnapshotFailureCode(ctx context.Context, protectionOn bool, err error) codes.Code {
+	if protectionOn && errors.Is(err, cnsvolume.ErrTaskFailed) {
+		logger.GetLogger(ctx).Infof("CreateSnapshot failure is final, the CNS CreateSnapshot task is known to "+
+			"have failed: %v", err)
+		return codes.Internal
+	}
+	return snapshotStepFailureCode(ctx, protectionOn, err)
+}
+
+// snapshotStepFailureCode returns the gRPC code for a failed CreateSnapshot step other than the CNS
+// CreateSnapshot call, such as a query or a CNSVolumeInfo update.
+//
+// With protection off it is codes.Internal, as it always was. With protection on it is never final, because the
+// marker of an earlier attempt may be on the PVC while its CNS task is still running. A failed CNS query task
+// carries cnsvolume.ErrTaskFailed too, but that says nothing about the snapshot, so it is not treated as final.
+// A deadline gets codes.DeadlineExceeded, and every other failure gets codes.Unavailable.
+func snapshotStepFailureCode(ctx context.Context, protectionOn bool, err error) codes.Code {
+	log := logger.GetLogger(ctx)
+	if !protectionOn {
+		return codes.Internal
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		log.Infof("CreateSnapshot failure is not final, the deadline was exceeded and the CNS task may still "+
+			"be running: %v", err)
+		return codes.DeadlineExceeded
+	}
+	log.Infof("CreateSnapshot failure is not final, the CNS task may still be running: %v", err)
+	return codes.Unavailable
+}
+
+// createSnapshotCallError logs and returns a gRPC error for a failed CNS CreateSnapshot call, with the code
+// chosen by createSnapshotFailureCode from cause. The message is built from format and args.
+func createSnapshotCallError(ctx context.Context, protectionOn bool, cause error, format string,
+	args ...interface{}) error {
+	return logger.LogNewErrorCodef(logger.GetLogger(ctx), createSnapshotFailureCode(ctx, protectionOn, cause),
+		format, args...)
+}
+
+// snapshotStepError logs and returns a gRPC error for a failed CreateSnapshot step other than the CNS
+// CreateSnapshot call, with the code chosen by snapshotStepFailureCode from cause.
+func snapshotStepError(ctx context.Context, protectionOn bool, cause error, format string,
+	args ...interface{}) error {
+	return logger.LogNewErrorCodef(logger.GetLogger(ctx), snapshotStepFailureCode(ctx, protectionOn, cause),
+		format, args...)
+}
+
+// checkSnapshotLimit rejects the snapshot when the volume already has as many snapshots as the namespace
+// allows. A failed query is not final while protection is on, because a retry of an admitted snapshot passes
+// through here.
+func (c *controller) checkSnapshotLimit(ctx context.Context, volumeID, namespace string, limit int,
+	protectionOn bool) error {
+	log := logger.GetLogger(ctx)
+	snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, c.manager.VolumeManager, volumeID,
+		common.QuerySnapshotLimit)
+	if err != nil {
+		return snapshotStepError(ctx, protectionOn, err,
+			"failed to query snapshots for volume %q: %v", volumeID, err)
+	}
+	currentSnapshotCount := len(snapshotList)
+	if currentSnapshotCount >= limit {
+		return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+			"the number of snapshots (%d) on the source volume %s has reached or exceeded "+
+				"the configured maximum (%d) for namespace %s",
+			currentSnapshotCount, volumeID, limit, namespace)
+	}
+	log.Infof("Current snapshot count for volume %q is %d, within limit of %d",
+		volumeID, currentSnapshotCount, limit)
 	return nil
 }

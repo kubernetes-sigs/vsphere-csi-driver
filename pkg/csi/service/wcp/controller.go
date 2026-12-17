@@ -3085,6 +3085,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		}
 		volumeID := req.GetSourceVolumeId()
 		volumeType = prometheus.PrometheusBlockVolumeType
+		protectionOn := isSnapshotProtectionOn(ctx)
 
 		// Extract namespace from request parameters
 		volumeSnapshotNamespace := req.Parameters[common.VolumeSnapshotNamespaceKey]
@@ -3096,7 +3097,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		// Get snapshot limit from namespace ConfigMap
 		snapshotLimit, err := getSnapshotLimitForNamespace(ctx, c.k8sClient, volumeSnapshotNamespace)
 		if err != nil {
-			return nil, logger.LogNewErrorCodef(log, codes.Internal,
+			return nil, snapshotStepError(ctx, protectionOn, err,
 				"failed to get snapshot limit for namespace %q: %v", volumeSnapshotNamespace, err)
 		}
 		log.Infof("Snapshot limit for namespace %q is set to %d", volumeSnapshotNamespace, snapshotLimit)
@@ -3108,7 +3109,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		// With attached-disk snapshot protection on, a snapshot that cannot be admitted is turned away here,
 		// before any CNS query. The marker that records the admission is written after the limit check.
 		var admission *snapshotAdmission
-		if isSnapshotProtectionOn(ctx) {
+		if protectionOn {
 			admission, err = c.beginSnapshotAdmission(ctx, req, volumeID)
 			if err != nil {
 				return nil, err
@@ -3119,6 +3120,11 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
 		cnsVolumeDetailsMap, err := utils.QueryVolumeDetailsUtil(ctx, c.manager.VolumeManager, volumeIds)
 		if err != nil {
+			if protectionOn {
+				// The marker of an admitted retry may already be on the PVC, so the failure must not be final.
+				return nil, snapshotStepError(ctx, protectionOn, err,
+					"failed to query the details of volume %q: %v", volumeID, err)
+			}
 			return nil, err
 		}
 		if _, ok := cnsVolumeDetailsMap[volumeID]; !ok {
@@ -3133,24 +3139,15 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 					"Queried VolumeType: %v", volumeType, cnsVolumeDetailsMap[volumeID].VolumeType)
 		}
 
-		// Query existing snapshots for this volume
-		snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, c.manager.VolumeManager, volumeID,
-			common.QuerySnapshotLimit)
-		if err != nil {
-			return nil, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query snapshots for volume %q: %v", volumeID, err)
+		// A retry of an admitted snapshot may already have its snapshot in CNS, and the limit check would count
+		// it and reject the retry.
+		if admission != nil && admission.isAlreadyAdmitted() {
+			log.Infof("Snapshot marker %q is already on the PVC of volume %q, skipping the snapshot limit check",
+				admission.markerKey, volumeID)
+		} else if err := c.checkSnapshotLimit(ctx, volumeID, volumeSnapshotNamespace, snapshotLimit,
+			protectionOn); err != nil {
+			return nil, err
 		}
-
-		// Check if the limit is exceeded
-		currentSnapshotCount := len(snapshotList)
-		if currentSnapshotCount >= snapshotLimit {
-			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"the number of snapshots (%d) on the source volume %s has reached or exceeded "+
-					"the configured maximum (%d) for namespace %s",
-				currentSnapshotCount, volumeID, snapshotLimit, volumeSnapshotNamespace)
-		}
-		log.Infof("Current snapshot count for volume %q is %d, within limit of %d",
-			volumeID, currentSnapshotCount, snapshotLimit)
 
 		if admission != nil {
 			if err := admission.admit(ctx, c.k8sClient); err != nil {
@@ -3172,7 +3169,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if isStorageQuotaM2FSSEnabled {
 			cnsVolumeInfo, err = volumeInfoService.GetVolumeInfoForVolumeID(ctx, volumeID)
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, snapshotStepError(ctx, protectionOn, err,
 					"failed to retrieve cnsVolumeInfo for volume: %s Error: %+v", volumeID, err)
 			}
 			// Reserve the snapshot against the VAC-keyed StoragePolicyUsage once the volume has one.
@@ -3191,12 +3188,17 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 					IsCSITransactionSupportEnabled: isFCDTransactionSupportEnabled,
 				})
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, createSnapshotCallError(ctx, protectionOn, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 			// cnsVolumeInfo was read before the snapshot was created, so its resourceVersion guards the write.
 			err = c.updateCNSVolumeInfoSnapshotDetails(ctx, volumeID, cnsVolumeInfo, cnsSnapshotInfo)
 			if err != nil {
+				if protectionOn {
+					// The snapshot exists, but its marker stays until the retry finishes the bookkeeping.
+					return nil, snapshotStepError(ctx, protectionOn, err,
+						"failed to record snapshot %q of volume %q, retry later: %v", snapshotID, volumeID, err)
+				}
 				return nil, err
 			}
 			log.Infof("successfully updated aggregated snapshot capacity for volume %q and snapshot %q",
@@ -3205,7 +3207,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			snapshotID, cnsSnapshotInfo, err = common.CreateSnapshotUtil(ctx, c.manager.VolumeManager,
 				volumeID, req.Name, nil)
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, createSnapshotCallError(ctx, protectionOn, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 		}

@@ -3026,6 +3026,22 @@ func (m *defaultManager) querySnapshots(ctx context.Context, vc *cnsvsphere.Virt
 	return resp, err
 }
 
+// terminalCreateSnapshotError logs msg and returns an error that wraps ErrTaskFailed. It marks a CNS
+// CreateSnapshot task that is known to have ended, so the caller may end the request with a final result.
+func terminalCreateSnapshotError(ctx context.Context, msg string) error {
+	err := fmt.Errorf("%w: %s", ErrTaskFailed, msg)
+	logger.GetLogger(ctx).Error(err)
+	return err
+}
+
+// wrapCreateSnapshotError logs and returns cause with context added. Unlike logger.LogNewErrorf it keeps cause
+// in the chain, so callers can still match ErrTaskMonitoring (the task may still run) and ErrTaskFailed.
+func wrapCreateSnapshotError(ctx context.Context, cause error, format string, args ...interface{}) error {
+	err := fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), cause)
+	logger.GetLogger(ctx).Error(err)
+	return err
+}
+
 // Helper function for create snapshot with different behaviors in the idempotency handling
 // depends on whether the improved idempotency FSS is enabled.
 func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.Context, vc *cnsvsphere.VirtualCenter,
@@ -3107,9 +3123,10 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 			// User will have to manually cleanup the snapshot that got created, but whose post-processing failed.
 			if volumeOperationDetails.OperationDetails.TaskStatus == taskInvocationStatusPartiallyFailed &&
 				volumeOperationDetails.VolumeID != "" && volumeOperationDetails.SnapshotID != "" {
-				return nil, logger.LogNewErrorf(log, "Snapshot with name %q and id %q on volume %q is created on "+
-					"CNS, but post-processing failed. You need to manually cleanup this snapshot.",
-					instanceName, volumeOperationDetails.SnapshotID, volumeOperationDetails.VolumeID)
+				return nil, terminalCreateSnapshotError(ctx, fmt.Sprintf("Snapshot with name %q and id %q on "+
+					"volume %q is created on CNS, but post-processing failed. You need to manually cleanup "+
+					"this snapshot.",
+					instanceName, volumeOperationDetails.SnapshotID, volumeOperationDetails.VolumeID))
 			}
 			// Validate if previous operation is pending.
 			if IsTaskPending(volumeOperationDetails) {
@@ -3204,7 +3221,14 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 			log.Infof("CreateSnapshot task %s not found in vCenter. Querying CNS "+
 				"to determine if the snapshot %s was successfully created.",
 				createSnapshotsTask.Reference().Value, instanceName)
-			queriedCnsSnapshot, ok := queryCreatedSnapshotByName(ctx, m, vc, volumeID, instanceName)
+			queriedCnsSnapshot, ok, queryErr := lookupCreatedSnapshot(ctx, m, vc, volumeID, instanceName)
+			if queryErr != nil {
+				// Whether the snapshot exists is unknown. The record stays InProgress, so a retry looks again.
+				// The query error is flattened: a failed query task must not read as a failed CreateSnapshot.
+				return nil, logger.LogNewErrorf(log, "CreateSnapshot task %s not found in vCenter and the "+
+					"snapshot %s on volume %q could not be looked up in CNS, retry later: %v",
+					createSnapshotsTask.Reference().Value, instanceName, volumeID, queryErr)
+			}
 			if ok {
 				log.Infof("CreateSnapshot: Snapshot with name %s on volume %q is confirmed to be created "+
 					"successfully with SnapshotID %q", instanceName, volumeID, queriedCnsSnapshot.SnapshotId.Id)
@@ -3248,11 +3272,12 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 				volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, quotaInfo,
 					volumeOperationDetails.OperationDetails.TaskInvocationTimestamp,
 					createSnapshotsTask.Reference().Value, "", "", taskInvocationStatusError, errMsg, "")
-				return nil, logger.LogNewError(log, errMsg)
+				return nil, terminalCreateSnapshotError(ctx, errMsg)
 			}
 		}
-		return nil, logger.LogNewErrorf(log, "Failed to get taskInfo for CreateSnapshots task "+
-			"from vCenter %q with err: %v", vc.Config.Host, err)
+		// The error keeps ErrTaskMonitoring or ErrTaskFailed, which tell the caller whether the task may still run.
+		return nil, wrapCreateSnapshotError(ctx, err, "Failed to get taskInfo for CreateSnapshots task "+
+			"from vCenter %q", vc.Config.Host)
 	}
 	log.Infof("CreateSnapshots: VolumeID: %q, opId: %q", volumeID, createSnapshotsTaskInfo.ActivationId)
 
@@ -3285,7 +3310,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 					volumeOperationDetails.OperationDetails.TaskInvocationTimestamp, createSnapshotsTask.Reference().Value,
 					"", createSnapshotsTaskInfo.ActivationId, taskInvocationStatusError, errMsg, "")
 			}
-			return nil, logger.LogNewError(log, errMsg)
+			return nil, terminalCreateSnapshotError(ctx, errMsg)
 		}
 		errMsg := fmt.Sprintf("failed to create snapshot %q on volume %q with fault: %q, opID: %q",
 			instanceName, volumeID, spew.Sdump(createSnapshotsOperationRes.Fault),
@@ -3302,7 +3327,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 				volumeOperationDetails = createRequestDetails(instanceName, volumeID, snapshotId, 0, nil,
 					volumeOperationDetails.OperationDetails.TaskInvocationTimestamp, createSnapshotsTask.Reference().Value,
 					"", createSnapshotsTaskInfo.ActivationId, taskInvocationStatusPartiallyFailed, errMsg, "")
-				return nil, logger.LogNewError(log, errMsg)
+				return nil, terminalCreateSnapshotError(ctx, errMsg)
 			}
 			volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, nil,
 				volumeOperationDetails.OperationDetails.TaskInvocationTimestamp, createSnapshotsTask.Reference().Value,
@@ -3322,7 +3347,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 			}()
 		}
 
-		return nil, logger.LogNewError(log, errMsg)
+		return nil, terminalCreateSnapshotError(ctx, errMsg)
 	}
 
 	snapshotCreateResult := interface{}(createSnapshotsTaskResult).(*cnstypes.CnsSnapshotCreateResult)
@@ -3480,8 +3505,8 @@ func (m *defaultManager) createSnapshotWithTransaction(ctx context.Context, vc *
 		volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, quotaInfo,
 			volumeOperationDetails.OperationDetails.TaskInvocationTimestamp, "", "", "",
 			taskInvocationStatusError, err.Error(), "")
-		return nil, faultType, logger.LogNewErrorf(log, "Failed to get taskInfo for CreateSnapshots task "+
-			"from vCenter %q with err: %v", vc.Config.Host, err)
+		return nil, faultType, wrapCreateSnapshotError(ctx, err, "Failed to get taskInfo for CreateSnapshots "+
+			"task from vCenter %q", vc.Config.Host)
 	}
 	log.Infof("CreateSnapshots: VolumeID: %q, opId: %q", volumeID, createSnapshotsTaskInfo.ActivationId)
 	createSnapshotsTaskResult, err := cns.GetTaskResult(ctx, createSnapshotsTaskInfo)
@@ -3505,12 +3530,13 @@ func (m *defaultManager) createSnapshotWithTransaction(ctx context.Context, vc *
 				log.Errorf("failed to re-register volume %q: %v", volumeID, err)
 			}
 			// Continue to return the fault so the operation can be retried
-			return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
+			return nil, csifault.CSIInternalFault, terminalCreateSnapshotError(ctx, fmt.Sprintf(
 				"failed to create snapshot %q on volume %q with fault: CnsNotRegisteredFault",
-				instanceName, volumeID)
+				instanceName, volumeID))
 		}
-		return nil, "", logger.LogNewErrorf(log, "failed to create snapshot %q on volume %q with fault: %+v",
-			instanceName, volumeID, snapshotCreateResult.Fault)
+		return nil, "", terminalCreateSnapshotError(ctx, fmt.Sprintf(
+			"failed to create snapshot %q on volume %q with fault: %+v",
+			instanceName, volumeID, snapshotCreateResult.Fault))
 	}
 	cnsSnapshotInfo := &CnsSnapshotInfo{
 		SnapshotID:                          snapshotCreateResult.Snapshot.SnapshotId.Id,
@@ -3581,7 +3607,7 @@ func (m *defaultManager) CreateSnapshot(
 						"Re-creating Snapshot without setting Snapshot ID in the spec")
 					return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotName, extraParams)
 				} else {
-					return nil, logger.LogNewErrorf(log, "failed to create snapshot. error :%+v", err)
+					return nil, wrapCreateSnapshotError(ctx, err, "failed to create snapshot")
 				}
 			}
 			return cnssnapshotInfo, nil
