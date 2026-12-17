@@ -56,7 +56,7 @@ type spcTracker struct {
 	stopCh          <-chan struct{}
 
 	mu              sync.Mutex
-	started         bool
+	informer        cache.SharedIndexInformer
 	notServedAt     time.Time
 	indexer         cache.Indexer
 	servedCheckFunc func(
@@ -126,7 +126,7 @@ func (t *spcTracker) ensureStarted(ctx context.Context) (cache.Indexer, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.started {
+	if t.indexer != nil {
 		return t.indexer, nil
 	}
 	if !t.notServedAt.IsZero() && time.Since(t.notServedAt) < spcNotServedTTL {
@@ -144,25 +144,29 @@ func (t *spcTracker) ensureStarted(ctx context.Context) (cache.Indexer, error) {
 		}
 	}
 
-	factory := dynamicinformer.NewDynamicSharedInformerFactory(t.dynamicClient, 0)
-	inf := factory.ForResource(apigate.StoragePolicyChangesGVR).Informer()
-	if err := inf.AddIndexers(cache.Indexers{spcByPVCIndex: indexSPCByPVC}); err != nil {
-		return nil, fmt.Errorf("failed to add StoragePolicyChange indexer: %w", err)
+	// The informer lives until controller shutdown. If a scan times out waiting
+	// for its initial list, the next scan waits on the same informer.
+	if t.informer == nil || t.informer.IsStopped() {
+		factory := dynamicinformer.NewDynamicSharedInformerFactory(t.dynamicClient, 0)
+		inf := factory.ForResource(apigate.StoragePolicyChangesGVR).Informer()
+		if err := inf.AddIndexers(cache.Indexers{spcByPVCIndex: indexSPCByPVC}); err != nil {
+			return nil, fmt.Errorf("failed to add StoragePolicyChange indexer: %w", err)
+		}
+		stopCh := t.stopCh
+		if stopCh == nil {
+			stopCh = ctx.Done()
+		}
+		t.informer = inf
+		factory.Start(stopCh)
 	}
-	stopCh := t.stopCh
-	if stopCh == nil {
-		stopCh = ctx.Done()
-	}
-	factory.Start(stopCh)
 
 	syncCtx, cancel := context.WithTimeout(ctx, spcCacheSyncTimeout)
 	defer cancel()
-	if !cache.WaitForCacheSync(syncCtx.Done(), inf.HasSynced) {
+	if !cache.WaitForCacheSync(syncCtx.Done(), t.informer.HasSynced) {
 		return nil, fmt.Errorf("timed out waiting for StoragePolicyChange informer cache sync")
 	}
 
-	t.indexer = inf.GetIndexer()
-	t.started = true
+	t.indexer = t.informer.GetIndexer()
 	t.notServedAt = time.Time{}
 	logger.GetLogger(ctx).Info("Started StoragePolicyChange dynamic informer for CnsVolumePolicySync")
 	return t.indexer, nil

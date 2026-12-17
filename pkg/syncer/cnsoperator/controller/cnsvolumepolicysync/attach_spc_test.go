@@ -33,6 +33,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apigate"
@@ -164,6 +165,38 @@ func TestLoadAttachmentSnapshotAllSources(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func TestSPCTrackerReusesInformerAfterInterruptedSync(t *testing.T) {
+	gvr := apigate.StoragePolicyChangesGVR
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gvr: "StoragePolicyChangeList"})
+	tracker := newSPCTracker(dyn, nil, t.Context().Done())
+
+	// Interrupt the wait while the informer's initial list is still in flight.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	releaseList := make(chan struct{})
+	dyn.PrependReactor("list", gvr.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		cancel()
+		<-releaseList
+		return false, nil, nil
+	})
+	indexer, err := tracker.ensureStarted(ctx)
+	close(releaseList)
+	require.Error(t, err)
+	require.Nil(t, indexer)
+
+	indexer, err = tracker.ensureStarted(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, indexer)
+	lists := 0
+	for _, action := range dyn.Actions() {
+		if action.Matches("list", gvr.Resource) {
+			lists++
+		}
+	}
+	assert.Equal(t, 1, lists)
 }
 
 func TestSPCTracker(t *testing.T) {
@@ -313,7 +346,7 @@ func TestSPCTracker(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, spc)
 		assert.False(t, hasPair)
-		assert.False(t, noSPCTracker.started)
+		assert.Nil(t, noSPCTracker.informer)
 
 		// Case 1 still works from the migration CR label.
 		spc, hasPair, err = noSPCTracker.lookupSPC(ctx, &corev1.PersistentVolumeClaim{

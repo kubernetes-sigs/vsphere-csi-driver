@@ -723,7 +723,6 @@ func TestRecheckRacesBeforePatch(t *testing.T) {
 					context.Background(), spc, metav1.CreateOptions{})
 				require.NoError(t, err)
 				// The SPC is committed but the informer has not received its event.
-				h.reconciler.spcTracker.started = true
 				h.reconciler.spcTracker.indexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc,
 					cache.Indexers{spcByPVCIndex: indexSPCByPVC})
 			},
@@ -1520,6 +1519,30 @@ func TestCacheLagCompletionGuard(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync(next.Name).Status.Phase)
 	})
+}
+
+func TestFindBlockingSweepWithStaleCache(t *testing.T) {
+	// Both sweeps have the same timestamp. The pending sweep wins the name
+	// tie-break only if we miss the other sweep's transition to Modifying.
+	created := metav1.NewTime(time.Now().Truncate(time.Second))
+	pending := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "a", UID: "uid-a", CreationTimestamp: created},
+	}
+	stale := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "z", UID: "uid-z", CreationTimestamp: created},
+		Status:     policysyncv1alpha1.CnsVolumePolicySyncStatus{Phase: policysyncv1alpha1.SyncPhasePending},
+	}
+	active := stale.DeepCopy()
+	active.Status.Phase = policysyncv1alpha1.SyncPhaseModifying
+	scheme := testScheme(t)
+	r := &Reconciler{
+		client:    fake.NewClientBuilder().WithScheme(scheme).WithObjects(stale).Build(),
+		apiReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(active).Build(),
+	}
+
+	blocker, err := r.findBlockingSweep(t.Context(), pending)
+	require.NoError(t, err)
+	assert.Equal(t, active.Name, blocker)
 }
 
 func TestSingletonQueueTTLAndFinalizerCleanup(t *testing.T) {

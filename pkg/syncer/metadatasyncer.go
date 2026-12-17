@@ -141,9 +141,9 @@ var (
 	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
 	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
 	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
-	// restarts the syncer, which then reads it as true. On the Supervisor, manager.InitCnsOperator
-	// sets it, before it creates the CRDs and registers the controller that it gates; on a Guest,
-	// InitMetadataSyncer sets it.
+	// restarts the syncer, which then reads it as true. On the Supervisor,
+	// InitWorkloadPolicySyncCapabilities sets it before the CNS operator starts.
+	// On a Guest, InitMetadataSyncer sets it.
 	IsCNSBatchRelocatePolicySyncEnabled bool
 	workloadPolicySyncCapsMu            sync.Mutex
 	workloadPolicySyncCapsLatched       bool

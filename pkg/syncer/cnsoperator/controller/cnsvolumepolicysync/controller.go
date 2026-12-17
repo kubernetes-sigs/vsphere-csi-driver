@@ -510,7 +510,8 @@ func (r *Reconciler) findBlockingSweep(
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) (string, error) {
 	list := &policysyncv1alpha1.CnsVolumePolicySyncList{}
-	if err := r.client.List(ctx, list); err != nil {
+	// The cache may still show a sweep as Pending after the previous reconcile started it.
+	if err := r.apiReader.List(ctx, list); err != nil {
 		return "", fmt.Errorf("failed to list CnsVolumePolicySync objects: %w", err)
 	}
 	var earlierPending *policysyncv1alpha1.CnsVolumePolicySync

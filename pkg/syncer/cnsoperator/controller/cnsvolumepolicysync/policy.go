@@ -44,7 +44,8 @@ const (
 	encryptedStorageClassNamesConfigMap = "encrypted-storage-class-names"
 	storageClassKind                    = "StorageClass"
 	volumeAttributesClassKind           = "VolumeAttributesClass"
-	hostLocalPolicySkipMessage          = "VolumeAttributesClass changes to or from a host-local storage policy are unsupported"
+	hostLocalPolicySkipMessage          = "VolumeAttributesClass changes to or from a host-local " +
+		"storage policy are unsupported"
 )
 
 // policySnapshot holds a point-in-time view of StorageClasses, VolumeAttributesClasses,
@@ -179,7 +180,9 @@ func loadPolicySnapshot(
 	return snap, nil
 }
 
-func loadNamespacePolicyAssignments(ctx context.Context, reader client.Reader, namespace string) (map[string]struct{}, error) {
+func loadNamespacePolicyAssignments(
+	ctx context.Context, reader client.Reader, namespace string,
+) (map[string]struct{}, error) {
 	list := &storagepolicyv1alpha3.StoragePolicyQuotaList{}
 	if err := reader.List(ctx, list, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("failed to list StoragePolicyQuotas in namespace %q: %w", namespace, err)

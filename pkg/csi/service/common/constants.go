@@ -801,7 +801,7 @@ const (
 	// Capabilities CR while the capability is false. The syncer, on the Supervisor and in pvCSI,
 	// reads it once at startup into syncer.IsCNSBatchRelocatePolicySyncEnabled and starts
 	// HandleLateEnablementOfCapability while it is false, so the syncer restarts when WCP turns it
-	// on. On the Supervisor manager.InitCnsOperator does this, before it creates the CRDs.
+	// on. On the Supervisor, InitWorkloadPolicySyncCapabilities does this before the CNS operator starts.
 	// Consumers read that cached value, never IsFSSEnabled per PVC: each check of a false value
 	// is a GET on the Capabilities CR.
 	CNSBatchRelocatePolicySync = "supports_CNS_batch_relocate_policy_sync"
