@@ -808,6 +808,8 @@ const (
 	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
 	// so a label selector on PVCs never matches it.
 	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
+	// AnnVolumePolicySyncUID identifies which sweep patched a Supervisor PVC, even if the name is reused.
+	AnnVolumePolicySyncUID = "cns.vmware.com/volume-policy-synced-by-uid"
 	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
 	// pvCSI applied a sweep's hint.
 	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"
@@ -819,8 +821,8 @@ const (
 	// PolicySyncHint). Only the Supervisor CSI service account may write it.
 	AnnPolicySyncTarget = "cns.vmware.com/policy-sync-target"
 	// AnnPolicySyncResult is the Supervisor PVC annotation that carries pvCSI's result for a hint
-	// (a JSON PolicySyncResult). Only the pvCSI service account of the owning VKS cluster, or the
-	// Supervisor CSI service account when it cleans up, may write it.
+	// (a JSON PolicySyncResult). The Supervisor CSI controller or a *-pvcsi service account in
+	// the PVC namespace may write it.
 	AnnPolicySyncResult = "cns.vmware.com/policy-sync-result"
 	// AnnPolicySyncOptOut opts a guest PVC, or a whole guest namespace, out of hints from the
 	// Supervisor when its value is PolicySyncOptOutDisabled.

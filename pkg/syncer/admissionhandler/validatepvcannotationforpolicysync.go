@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
-	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -16,9 +16,9 @@ import (
 const supervisorCSIControllerUsername = CSIServiceAccountPrefix + "vsphere-csi-controller"
 
 // validatePVCMetadataForPolicySync reserves the hint, pending label, and sweep
-// annotation for the Supervisor CSI controller. A pvCSI service account in the
-// PVC namespace may also report a result. Other PVC changes go through the
-// regular admission checks.
+// annotations for the Supervisor CSI controller. A pvCSI service account in the
+// PVC namespace may also report a result. Reserve these keys even while policy
+// sync is disabled, since the metadata persists across capability changes.
 func validatePVCMetadataForPolicySync(req admission.Request) admission.Response {
 	username := req.UserInfo.Username
 	if username == supervisorCSIControllerUsername ||
@@ -26,7 +26,7 @@ func validatePVCMetadataForPolicySync(req admission.Request) admission.Response 
 		return admission.Allowed("")
 	}
 
-	var oldPVC, newPVC corev1.PersistentVolumeClaim
+	var oldPVC, newPVC metav1.PartialObjectMetadata
 	if err := json.Unmarshal(req.Object.Raw, &newPVC); err != nil {
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode PVC: %w", err))
 	}
@@ -39,7 +39,7 @@ func validatePVCMetadataForPolicySync(req admission.Request) admission.Response 
 	denyChange := func(key string) admission.Response {
 		return admission.Denied(fmt.Sprintf("PVC policy sync metadata %q cannot be changed by user %q", key, username))
 	}
-	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync} {
+	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID} {
 		if policySyncMetadataChanged(oldPVC.Annotations, newPVC.Annotations, key) {
 			return denyChange(key)
 		}
