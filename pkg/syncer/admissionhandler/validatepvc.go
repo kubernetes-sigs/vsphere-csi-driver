@@ -52,9 +52,6 @@ const (
 		"compatibility check failed (host-local policy restrictions)"
 )
 
-// hostLocalStorageClassAnn is "true" on StorageClasses/VACs backed by a host local policy.
-const hostLocalStorageClassAnn = "cns.vmware.com/hostLocalPolicy"
-
 // vacAPIGroupVersion is the GA VolumeAttributesClass API version required for VAC-based
 // modification to be supported. VAC-based modification is only supported on Kubernetes 1.34+
 // guest clusters serving the GA API; pre-1.34 guests serving only the beta storage.k8s.io/v1beta1
@@ -445,11 +442,11 @@ func deniedResp(reason string) *admissionv1.AdmissionResponse {
 }
 
 func isVACHostLocal(vac *storagev1.VolumeAttributesClass) bool {
-	return vac.GetAnnotations()[hostLocalStorageClassAnn] == "true"
+	return vac.GetAnnotations()[common.AnnHostLocalPolicy] == "true"
 }
 
 func isStorageClassHostLocal(sc *storagev1.StorageClass) bool {
-	return sc.GetAnnotations()[hostLocalStorageClassAnn] == "true"
+	return sc.GetAnnotations()[common.AnnHostLocalPolicy] == "true"
 }
 
 // validateVACCompatibility returns true if the current VAC (or StorageClass, if there is no VAC)

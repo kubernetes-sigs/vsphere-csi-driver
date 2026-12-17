@@ -31,10 +31,13 @@ import (
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	restclient "k8s.io/client-go/rest"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -195,6 +198,37 @@ func InitCnsOperator(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavo
 	// TODO: Verify leader election for CNS Operator in multi-master mode
 	// Create CRD's for WCP flavor.
 	if clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+		syncer.InitWorkloadPolicySyncCapabilities(ctx)
+		if syncer.IsCNSBatchRelocatePolicySyncEnabled && syncer.IsVMPVCStoragePolicyMutabilityEnabled {
+			vacSupported, vacErr := volumeAttributesClassAPIAvailable(restConfig)
+			if vacErr != nil {
+				log.Errorf("failed to discover VolumeAttributesClass API for CnsVolumePolicySync CRDs. Err: %+v",
+					vacErr)
+				return vacErr
+			}
+			if vacSupported {
+				err = k8s.CreateOrUpdateCustomResourceDefinitionFromManifest(ctx,
+					cnsoperatorconfig.EmbedCnsVolumePolicySyncCRFile,
+					cnsoperatorconfig.EmbedCnsVolumePolicySyncCRFileName)
+				if err != nil {
+					crdName := cnsoperatorv1alpha1.CnsVolumePolicySyncPlural +
+						"." + cnsoperatorv1alpha1.SchemeGroupVersion.Group
+					log.Errorf("failed to create or update %q CRD. Err: %+v", crdName, err)
+					return err
+				}
+				err = k8s.CreateOrUpdateCustomResourceDefinitionFromManifest(ctx,
+					cnsoperatorconfig.EmbedCnsVolumePolicySyncItemCRFile,
+					cnsoperatorconfig.EmbedCnsVolumePolicySyncItemCRFileName)
+				if err != nil {
+					crdName := cnsoperatorv1alpha1.CnsVolumePolicySyncItemPlural +
+						"." + cnsoperatorv1alpha1.SchemeGroupVersion.Group
+					log.Errorf("failed to create or update %q CRD. Err: %+v", crdName, err)
+					return err
+				}
+			} else {
+				log.Infof("VolumeAttributesClass API not served on this cluster; skipping CnsVolumePolicySync CRDs")
+			}
+		}
 		if cnsOperator.coCommonInterface.IsFSSEnabled(ctx, common.SupportsExposingStoragePolicyAttributes) {
 			err = k8s.CreateCustomResourceDefinitionFromManifest(ctx, cnsoperatorconfig.EmbedClusterStoragePolicyInfoCRFile,
 				cnsoperatorconfig.EmbedClusterStoragePolicyInfoCRFileName)
@@ -226,17 +260,6 @@ func InitCnsOperator(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavo
 		}
 		syncer.IsPodVMOnStretchSupervisorFSSEnabled = cnsOperator.coCommonInterface.IsFSSEnabled(ctx,
 			common.PodVMOnStretchedSupervisor)
-		// Resolve the CNS batch relocate policy sync capability here, before the CRDs and the
-		// controller it gates are set up. InitMetadataSyncer runs after this, so it cannot be the
-		// one that sets the flag on the Supervisor. The capability is read once, because each check
-		// of a disabled late-enabled capability is a GET on the Capabilities CR; when WCP enables it
-		// later, the watcher restarts the syncer, which then reads it as true.
-		syncer.IsCNSBatchRelocatePolicySyncEnabled = cnsOperator.coCommonInterface.IsFSSEnabled(ctx,
-			common.CNSBatchRelocatePolicySync)
-		if !syncer.IsCNSBatchRelocatePolicySyncEnabled {
-			go cnsOperator.coCommonInterface.HandleLateEnablementOfCapability(ctx, clusterFlavor,
-				common.CNSBatchRelocatePolicySync, "", "")
-		}
 		// Create CnsNodeVmAttachment CRD
 		err = k8s.CreateCustomResourceDefinitionFromManifest(ctx, cnsoperatorconfig.EmbedCnsNodeVmAttachmentCRFile,
 			cnsoperatorconfig.EmbedCnsNodeVmAttachmentCRFileName)
@@ -642,4 +665,26 @@ func reloadConfiguration(ctx context.Context, cnsOperator *cnsOperatorInfo) erro
 	log.Infof("Reloaded the value for CnsRegisterVolumesCleanupIntervalInMin to %d",
 		cnsOperator.configInfo.GetCfg().Global.CnsRegisterVolumesCleanupIntervalInMin)
 	return nil
+}
+
+// volumeAttributesClassAPIAvailable reports whether the API server serves storage.k8s.io/v1
+// VolumeAttributesClass (K8s 1.34+). It queries discovery for storage.k8s.io/v1 only.
+func volumeAttributesClassAPIAvailable(cfg *restclient.Config) (bool, error) {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		return false, err
+	}
+	resources, err := dc.ServerResourcesForGroupVersion(storagev1.SchemeGroupVersion.String())
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for i := range resources.APIResources {
+		if resources.APIResources[i].Name == common.VolumeAttributesClassResourceName {
+			return true, nil
+		}
+	}
+	return false, nil
 }

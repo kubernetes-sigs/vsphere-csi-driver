@@ -97,9 +97,9 @@ func TestAllowedReasons(t *testing.T) {
 		assert.False(t, IsAllowedReason(VolumeSyncState(""), r), "empty state with %q", r)
 	}
 
-	// A PVC deleted or replaced before the change was requested is Skipped; after it, Unresolved.
-	// Never Failed: deleting a PVC is not a failure of the change.
-	for _, r := range []string{ReasonPVCDeleted, ReasonPVCReplaced} {
+	// Losing the PVC or aborting the sweep leaves the change skipped before a request
+	// and unresolved afterwards. Neither tells us that the change failed.
+	for _, r := range []string{ReasonPVCDeleted, ReasonPVCReplaced, ReasonSweepAborted} {
 		assert.True(t, IsAllowedReason(VolumeSyncStateSkipped, r), r)
 		assert.True(t, IsAllowedReason(VolumeSyncStateUnresolved, r), r)
 		assert.False(t, IsAllowedReason(VolumeSyncStateFailed, r), r)

@@ -292,3 +292,26 @@ func TestInformerSyncedAccessorsReportTheSharedInformers(t *testing.T) {
 	assert.True(t, im.PVCInformerSynced()())
 	assert.True(t, im.PVInformerSynced()())
 }
+
+func TestConcurrentPVCListenerRegistration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	k8sClient := testclient.NewSimpleClientset()
+	im := NewInformerFromFactory(ctx, k8sClient, k8sinformers.NewSharedInformerFactory(k8sClient, 0))
+	if err := im.AddPVCListener(ctx, func(interface{}) {}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	im.Listen()
+
+	// The CNS operator and metadata syncer add listeners to the running informer.
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if err := im.AddPVCListener(ctx, nil, func(_, _ interface{}) {}, nil); err != nil {
+				t.Error(err)
+			}
+			im.Listen()
+		})
+	}
+	wg.Wait()
+}

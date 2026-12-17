@@ -148,7 +148,7 @@ func TestRestoreRequestedTopology_InvalidJSON(t *testing.T) {
 
 func TestIsTargetPVCHostLocal(t *testing.T) {
 	ctx := context.Background()
-	hostLocal := map[string]string{hostLocalStorageClassAnn: "true"}
+	hostLocal := map[string]string{common.AnnHostLocalPolicy: "true"}
 	client := k8sfake.NewClientset(
 		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "hl-sc", Annotations: hostLocal}},
 		&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "shared-sc"}},

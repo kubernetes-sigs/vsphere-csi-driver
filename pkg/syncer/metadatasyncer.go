@@ -141,10 +141,12 @@ var (
 	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
 	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
 	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
-	// restarts the syncer, which then reads it as true. On the Supervisor, manager.InitCnsOperator
-	// sets it, before it creates the CRDs and registers the controller that it gates; on a Guest,
-	// InitMetadataSyncer sets it.
+	// restarts the syncer, which then reads it as true. On the Supervisor,
+	// InitWorkloadPolicySyncCapabilities sets it before the CNS operator starts.
+	// On a Guest, InitMetadataSyncer sets it.
 	IsCNSBatchRelocatePolicySyncEnabled bool
+	workloadPolicySyncCapsMu            sync.Mutex
+	workloadPolicySyncCapsLatched       bool
 	// IsCSITransactionSupportEnabled is true when csi-transaction-support FSS is enabled.
 	IsCSITransactionSupportEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled
@@ -198,6 +200,32 @@ const (
 // newInformer returns uninitialized metadataSyncInformer.
 func newInformer() *metadataSyncInformer {
 	return &metadataSyncInformer{}
+}
+
+// InitWorkloadPolicySyncCapabilities latches the Workload capabilities that gate the
+// CnsVolumePolicySync controller and VAC mutability once at startup and starts a
+// HandleLateEnablementOfCapability watcher for whichever is currently disabled. Calling it before
+// launching InitCnsOperator and InitMetadataSyncer ensures both goroutines see identical values
+// instead of re-reading late-enabled capabilities independently.
+func InitWorkloadPolicySyncCapabilities(ctx context.Context) {
+	workloadPolicySyncCapsMu.Lock()
+	defer workloadPolicySyncCapsMu.Unlock()
+	if workloadPolicySyncCapsLatched {
+		return
+	}
+	IsVMPVCStoragePolicyMutabilityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.VMPVCStoragePolicyMutability)
+	if !IsVMPVCStoragePolicyMutabilityEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+			cnstypes.CnsClusterFlavorWorkload, common.VMPVCStoragePolicyMutability, "", "")
+	}
+	IsCNSBatchRelocatePolicySyncEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.CNSBatchRelocatePolicySync)
+	if !IsCNSBatchRelocatePolicySyncEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+			cnstypes.CnsClusterFlavorWorkload, common.CNSBatchRelocatePolicySync, "", "")
+	}
+	workloadPolicySyncCapsLatched = true
 }
 
 // getFullSyncIntervalInMin returns the FullSyncInterval.
@@ -492,12 +520,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.VsanFileVolumeService, "", "")
 		}
-		IsVMPVCStoragePolicyMutabilityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-			common.VMPVCStoragePolicyMutability)
-		if !IsVMPVCStoragePolicyMutabilityEnabled {
-			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
-				common.VMPVCStoragePolicyMutability, "", "")
-		}
+		InitWorkloadPolicySyncCapabilities(ctx)
 		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsExposingStoragePolicyAttributes) {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.SupportsExposingStoragePolicyAttributes, "", "")

@@ -124,6 +124,9 @@ var (
 	// VolumeMigrationsGVR is the VolumeMigration resource.
 	VolumeMigrationsGVR = schema.GroupVersionResource{
 		Group: groupMobility, Version: "v1alpha4", Resource: "volumemigrations"}
+	// StoragePolicyChangesGVR is the StoragePolicyChange resource.
+	StoragePolicyChangesGVR = schema.GroupVersionResource{
+		Group: groupMobility, Version: "v1alpha4", Resource: "storagepolicychanges"}
 )
 
 // Resources whose CRD is registered only when a capability is enabled. The code

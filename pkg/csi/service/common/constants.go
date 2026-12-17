@@ -90,6 +90,10 @@ const (
 	// case-insensitive parameter names received in CreateVolumeRequest.
 	AttributeHostLocalPolicy = "hostlocalpolicy"
 
+	// AnnHostLocalPolicy is "true" on StorageClasses and VolumeAttributesClasses
+	// backed by a host-local storage policy.
+	AnnHostLocalPolicy = "cns.vmware.com/hostLocalPolicy"
+
 	// AttributePvName represents the name of the PV
 	AttributePvName = "csi.storage.k8s.io/pv/name"
 
@@ -784,6 +788,9 @@ const (
 	// MigrationCRKindVolume is the value of AnnMigrationCRKind for detached PVCs.
 	// The Mobility Operator handles detached PVCs via the VolumeMigration CR.
 	MigrationCRKindVolume = "VolumeMigration"
+	// LabelManagedBySPC is set by the Mobility Operator on a migration CR managed by a
+	// StoragePolicyChange, with the SPC name as the label value.
+	LabelManagedBySPC = "mobility-operator.vmware.com/managed-by-spc"
 
 	// CNSBatchRelocatePolicySync is the WCP capability of a Supervisor that supports syncing the
 	// Kubernetes view of a volume's storage policy after a CNS batch relocate: the
@@ -794,7 +801,7 @@ const (
 	// Capabilities CR while the capability is false. The syncer, on the Supervisor and in pvCSI,
 	// reads it once at startup into syncer.IsCNSBatchRelocatePolicySyncEnabled and starts
 	// HandleLateEnablementOfCapability while it is false, so the syncer restarts when WCP turns it
-	// on. On the Supervisor manager.InitCnsOperator does this, before it creates the CRDs.
+	// on. On the Supervisor, InitWorkloadPolicySyncCapabilities does this before the CNS operator starts.
 	// Consumers read that cached value, never IsFSSEnabled per PVC: each check of a false value
 	// is a GET on the Capabilities CR.
 	CNSBatchRelocatePolicySync = "supports_CNS_batch_relocate_policy_sync"
@@ -808,6 +815,8 @@ const (
 	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
 	// so a label selector on PVCs never matches it.
 	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
+	// AnnVolumePolicySyncUID identifies which sweep patched a Supervisor PVC, even if the name is reused.
+	AnnVolumePolicySyncUID = "cns.vmware.com/volume-policy-synced-by-uid"
 	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
 	// pvCSI applied a sweep's hint.
 	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"

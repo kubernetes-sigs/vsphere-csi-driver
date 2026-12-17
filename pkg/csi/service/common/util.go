@@ -767,3 +767,13 @@ func GetStoragePolicyIDFromParams(params map[string]string) string {
 func IsLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
 	return pvc != nil && pvc.Annotations[AnnKeyLinkedCloneFallback] == "true"
 }
+
+// IsStorageQuotaWebhookDenial reports whether err is a Forbidden error returned by the supervisor
+// storage quota admission webhooks (validate-quota-on-create.k8s.io / validate-quota-on-update.k8s.io).
+func IsStorageQuotaWebhookDenial(err error) bool {
+	if err == nil || !apierrors.IsForbidden(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "validate-quota-on-") && strings.Contains(msg, "denied the request")
+}
