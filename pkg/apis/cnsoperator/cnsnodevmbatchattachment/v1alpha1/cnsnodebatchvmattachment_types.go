@@ -52,6 +52,10 @@ const (
 	// ReasonDetachFailed reflects that the volume failed to get detached.
 	// In case of successful detach, the volume's entry is removed from the CR.
 	ReasonDetachFailed = "DetachFailed"
+	// ReasonWaitingForSnapshot reflects that the volume is not attached yet because a snapshot of its
+	// disk is still being taken, and the requested disk mode would conflict with it. The attach is
+	// retried and goes ahead once the snapshot has a final result.
+	ReasonWaitingForSnapshot = "WaitingForSnapshot"
 	// ReasonDetachFailedTerminal reflects that the volume failed to get detached with a fault
 	// which cannot be resolved by retrying right away, so the detach is retried only after
 	// the longest reconciler backoff.

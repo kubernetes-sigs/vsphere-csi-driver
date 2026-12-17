@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 
+	snapv1client "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned/typed/volumesnapshot/v1"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	cnsopv1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -68,6 +70,12 @@ var (
 
 	// reservePvcForAttachFn is a variable so tests can fake the reservation of a PVC before attach.
 	reservePvcForAttachFn = reservePvcForAttach
+
+	// reservePvcWithAttachIntentFn is a variable so tests can fake the reservation of a PVC with the
+	// disk mode of the attach.
+	reservePvcWithAttachIntentFn = reservePvcWithAttachIntent
+	// lowerAttachIntentFn is a variable so tests can fake the lowering of a PVC's used-by value.
+	lowerAttachIntentFn = lowerAttachIntent
 
 	// listAttachedFcdsForVMFn is a variable so tests can fake the disks attached to a VM without
 	// a vCenter.
@@ -1773,6 +1781,268 @@ func findOrphanPvcDisk(ctx context.Context, k8sClient kubernetes.Interface, pvc 
 	return pv.Spec.CSI.VolumeHandle, true, nil
 }
 
+// waitingForSnapshotError is returned when a volume is not attached because a snapshot of its disk is
+// still being taken and the disk mode of the attach would conflict with it.
+type waitingForSnapshotError struct {
+	namespace string
+	pvcName   string
+	// vscNames are the VolumeSnapshotContents whose snapshots are still being taken.
+	vscNames []string
+}
+
+func (e *waitingForSnapshotError) Error() string {
+	return fmt.Sprintf("not attaching the disk of PVC %s/%s yet: waiting for the snapshot of "+
+		"VolumeSnapshotContent %s to finish", e.namespace, e.pvcName, strings.Join(e.vscNames, ", "))
+}
+
+// attachIntentPatch is the change that a PVC needs before its disk is attached, when the attach records
+// its disk mode.
+type attachIntentPatch struct {
+	// setValue tells whether value is written under the VM's used-by annotation key.
+	setValue bool
+	value    string
+	// removeMarkers are the snapshot marker keys to remove.
+	removeMarkers []string
+	// addFinalizer tells whether the CNS PVC protection finalizer is added.
+	addFinalizer bool
+}
+
+func (p attachIntentPatch) isEmpty() bool {
+	return !p.setValue && len(p.removeMarkers) == 0 && !p.addFinalizer
+}
+
+// attachIntentReservationPatch returns the change that a PVC needs before its disk is attached to the VM
+// whose used-by annotation key is key, when the attach records its disk mode. desiredValue is the value
+// that key must hold for this attach. isMarkerStale tells whether the snapshot marker of the named
+// VolumeSnapshotContent no longer protects a running snapshot.
+//
+// The CNS PVC protection finalizer is added if it is missing. If key already holds desiredValue, nothing
+// else changes: the snapshot check was done when the value was written. If key holds a value that blocks
+// snapshots and desiredValue does not, the value is kept (see keepsStricterAttachIntent). Otherwise the
+// value is written, replacing an absent, empty or different one. A value that blocks snapshots is written
+// only if no snapshot of the disk is running, because such a snapshot would conflict with the attach. In
+// that case the stale snapshot markers are removed in the same patch, and if any marker is live, nothing
+// is written and the names of the VolumeSnapshotContents are returned. Values that do not block snapshots
+// do not look at the markers.
+//
+// A PVC that is being deleted is not reserved, and errPvcBeingDeleted is returned.
+func attachIntentReservationPatch(pvc *v1.PersistentVolumeClaim, key, desiredValue string,
+	isMarkerStale func(vscName string) bool) (attachIntentPatch, []string, error) {
+	if pvc.DeletionTimestamp != nil {
+		return attachIntentPatch{}, nil, fmt.Errorf("not attaching PVC %s in namespace %s: %w",
+			pvc.Name, pvc.Namespace, errPvcBeingDeleted)
+	}
+	patch := attachIntentPatch{
+		addFinalizer: !controllerutil.ContainsFinalizer(pvc, cnsoperatortypes.CNSPvcFinalizer),
+	}
+	if value, ok := pvc.Annotations[key]; ok && (value == desiredValue || keepsStricterAttachIntent(value,
+		desiredValue)) {
+		return patch, nil, nil
+	}
+
+	var staleMarkers, liveVSCs []string
+	if attachintent.IsBlocking(desiredValue) {
+		for _, annotationKey := range slices.Sorted(maps.Keys(pvc.Annotations)) {
+			vscName, isMarker := attachintent.VSCNameFromSnapshottingKey(annotationKey)
+			if !isMarker {
+				continue
+			}
+			if isMarkerStale(vscName) {
+				staleMarkers = append(staleMarkers, annotationKey)
+			} else {
+				liveVSCs = append(liveVSCs, vscName)
+			}
+		}
+	}
+	if len(liveVSCs) > 0 {
+		return attachIntentPatch{}, liveVSCs, nil
+	}
+	patch.setValue = true
+	patch.value = desiredValue
+	patch.removeMarkers = staleMarkers
+	return patch, nil, nil
+}
+
+// attachIntentMergePatch returns the merge patch that applies patch to pvc under the used-by annotation
+// key, conditional on the resourceVersion of pvc. Snapshot markers are removed by setting them to null.
+func attachIntentMergePatch(pvc *v1.PersistentVolumeClaim, key string, patch attachIntentPatch) ([]byte, error) {
+	annotations := make(map[string]interface{}, len(patch.removeMarkers)+1)
+	if patch.setValue {
+		annotations[key] = patch.value
+	}
+	for _, marker := range patch.removeMarkers {
+		annotations[marker] = nil
+	}
+	metadata := map[string]interface{}{"resourceVersion": pvc.ResourceVersion}
+	if len(annotations) > 0 {
+		metadata["annotations"] = annotations
+	}
+	if patch.addFinalizer {
+		metadata["finalizers"] = append(slices.Clone(pvc.Finalizers), cnsoperatortypes.CNSPvcFinalizer)
+	}
+	return json.Marshal(map[string]interface{}{"metadata": metadata})
+}
+
+// keepsStricterAttachIntent returns true if the used-by value stored on the PVC blocks snapshots and the
+// value of the attach does not. The stored value is then kept until the disk is seen attached with the
+// new disk mode (see lowerAttachIntent): an earlier attach with the stored mode may still be running, for
+// example when CNS returned no result for it, and lowering the value now would let a snapshot overlap it.
+func keepsStricterAttachIntent(storedValue, desiredValue string) bool {
+	return attachintent.IsBlocking(storedValue) && !attachintent.IsBlocking(desiredValue)
+}
+
+// reservePvcWithAttachIntent is reservePvcForAttach for the case where the attach records its disk mode:
+// it reserves the PVC for the VM with vmInstanceUUID by writing desiredValue in the VM's used-by
+// annotation and adding the CNS PVC protection finalizer, in a single patch (see
+// attachIntentReservationPatch). If a snapshot of the disk is running and desiredValue blocks snapshots,
+// nothing is written and a *waitingForSnapshotError is returned, so the disk is not attached yet.
+//
+// Like reservePvcForAttach, it does not reserve a PVC that is being deleted (errPvcBeingDeleted), or
+// one that is no longer the claim the attach request was built for (errPvcChanged).
+//
+// keptStricter is true if the PVC keeps a value that blocks snapshots while desiredValue does not. The
+// caller lowers it with lowerAttachIntent once the disk is attached with the new disk mode.
+//
+// It holds the PVC lock, reads the PVC from the API server and patches it conditionally on the
+// resourceVersion it read. On a conflict it reads the PVC again and repeats the snapshot check, so a
+// snapshot that starts in between is always seen. It is idempotent: a PVC that is already reserved
+// with desiredValue is not written.
+func reservePvcWithAttachIntent(ctx context.Context, k8sClient kubernetes.Interface,
+	vscGetter snapv1client.VolumeSnapshotContentsGetter, pvcName string, namespace string,
+	vmInstanceUUID string, want pvcIdentity, desiredValue string) (keptStricter bool, err error) {
+	log := logger.GetLogger(ctx)
+
+	key, err := attachintent.UsedByVMKey(vmInstanceUUID)
+	if err != nil {
+		return false, fmt.Errorf("failed to build the used-by annotation key for VM %s: %w", vmInstanceUUID, err)
+	}
+	isMarkerStale := func(vscName string) bool {
+		return attachintent.IsSnapshotMarkerStale(ctx, vscGetter, vscName)
+	}
+
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
+
+	log.Infof("Reserving PVC %s/%s (annotation %s=%q and finalizer %s) before attaching its disk to VM %s",
+		namespace, pvcName, key, desiredValue, cnsoperatortypes.CNSPvcFinalizer, vmInstanceUUID)
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		keptStricter = false
+		pvc, err := k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to get PVC %s in namespace %s: %w", pvcName, namespace, err)
+		}
+		if pvc.DeletionTimestamp == nil {
+			if err := verifyPvcIdentity(ctx, pvc, want); err != nil {
+				return err
+			}
+		}
+		patch, liveVSCs, err := attachIntentReservationPatch(pvc, key, desiredValue, isMarkerStale)
+		if err != nil {
+			return err
+		}
+		if len(liveVSCs) > 0 {
+			log.Infof("PVC %s/%s has snapshots in progress (VolumeSnapshotContents %v) and the value %q "+
+				"for VM %s would conflict with them. Not reserving it, the attach waits.",
+				namespace, pvcName, liveVSCs, desiredValue, vmInstanceUUID)
+			return &waitingForSnapshotError{namespace: namespace, pvcName: pvcName, vscNames: liveVSCs}
+		}
+		storedValue, hasKey := pvc.Annotations[key]
+		keptStricter = hasKey && keepsStricterAttachIntent(storedValue, desiredValue)
+		if keptStricter {
+			log.Infof("PVC %s/%s keeps the value %q for VM %s instead of %q until its disk is attached with "+
+				"the new disk mode, as an earlier attach with the stored mode may still be running",
+				namespace, pvcName, storedValue, vmInstanceUUID, desiredValue)
+		}
+		if patch.isEmpty() {
+			log.Infof("PVC %s/%s is already reserved for VM %s (annotation %s=%q and finalizer %s)",
+				namespace, pvcName, vmInstanceUUID, key, pvc.Annotations[key], cnsoperatortypes.CNSPvcFinalizer)
+			return nil
+		}
+		patchBytes, err := attachIntentMergePatch(pvc, key, patch)
+		if err != nil {
+			return fmt.Errorf("failed to marshal patch for PVC %s: %w", pvcName, err)
+		}
+		_, err = k8sClient.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, pvcName,
+			types.MergePatchType, patchBytes, metav1.PatchOptions{})
+		if err != nil {
+			// A conflict is returned as is, so that RetryOnConflict reads the PVC again and repeats the check.
+			if apierrors.IsConflict(err) {
+				return err
+			}
+			return fmt.Errorf("failed to reserve PVC %s in namespace %s for VM %s with value %q: %w",
+				pvcName, namespace, vmInstanceUUID, desiredValue, err)
+		}
+		if len(patch.removeMarkers) > 0 {
+			log.Infof("Removed stale snapshot markers %v from PVC %s/%s with the reservation for VM %s",
+				patch.removeMarkers, namespace, pvcName, vmInstanceUUID)
+		}
+		reservedValue := pvc.Annotations[key]
+		if patch.setValue {
+			reservedValue = desiredValue
+		}
+		log.Infof("PVC %s/%s is reserved for VM %s with value %q", namespace, pvcName, vmInstanceUUID,
+			reservedValue)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return keptStricter, nil
+}
+
+// attachIntentLoweringPatch returns the change that lowers the used-by value under key to desiredValue
+// once the disk is attached with the disk mode of desiredValue: only a stored value that blocks
+// snapshots is replaced, and only by a value that does not. Any other case returns an empty patch. A
+// missing key is not added, as the PVC is reserved only before an attach.
+func attachIntentLoweringPatch(pvc *v1.PersistentVolumeClaim, key, desiredValue string) k8s.PVCAnnotationPatch {
+	var patch k8s.PVCAnnotationPatch
+	if value, ok := pvc.Annotations[key]; ok && keepsStricterAttachIntent(value, desiredValue) {
+		patch.Set = map[string]string{key: desiredValue}
+	}
+	return patch
+}
+
+// lowerAttachIntent replaces a used-by value that blocks snapshots with desiredValue, which does not, on
+// the PVC for the VM with vmInstanceUUID. It must be called only once the disk is known to be attached
+// with the disk mode of desiredValue, so that no attach with the stricter mode can still be running.
+// Lowering never needs the snapshot check, as it only allows more snapshots.
+//
+// It holds the PVC lock, reads the PVC from the API server and patches it conditionally on the
+// resourceVersion it read, retrying on a conflict. A PVC that does not need the change is not written.
+func lowerAttachIntent(ctx context.Context, k8sClient kubernetes.Interface, pvcName string, namespace string,
+	vmInstanceUUID string, desiredValue string) error {
+	log := logger.GetLogger(ctx)
+
+	key, err := attachintent.UsedByVMKey(vmInstanceUUID)
+	if err != nil {
+		return fmt.Errorf("failed to build the used-by annotation key for VM %s: %w", vmInstanceUUID, err)
+	}
+
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
+
+	_, err = k8s.ConditionallyPatchPVCAnnotations(ctx, k8sClient, namespace, pvcName,
+		func(ctx context.Context, pvc *v1.PersistentVolumeClaim) (k8s.PVCAnnotationPatch, error) {
+			patch := attachIntentLoweringPatch(pvc, key, desiredValue)
+			if !patch.IsEmpty() {
+				log.Infof("Lowering the value of annotation %s on PVC %s/%s from %q to %q, as its disk is attached "+
+					"to VM %s with the new disk mode", key, namespace, pvcName, pvc.Annotations[key], desiredValue,
+					vmInstanceUUID)
+			}
+			return patch, nil
+		})
+	if apierrors.IsNotFound(err) {
+		log.Infof("PVC %s/%s not found while lowering its used-by value for VM %s", namespace, pvcName,
+			vmInstanceUUID)
+		return nil
+	}
+	if err != nil {
+		log.Errorf("failed to lower the used-by value of PVC %s/%s for VM %s to %q. Err: %s",
+			namespace, pvcName, vmInstanceUUID, desiredValue, err)
+		return fmt.Errorf("failed to lower the used-by value of PVC %s/%s for VM %s to %q: %w",
+			namespace, pvcName, vmInstanceUUID, desiredValue, err)
+	}
+	return nil
+}
+
 // removePvcFinalizer removes the given VM's used-by annotation from the PVC and, if no one else
 // uses the PVC, also the CNS PVC protection finalizer, in a single patch.
 func removePvcFinalizer(ctx context.Context,
@@ -2095,23 +2365,32 @@ func updateInstanceVolumeStatus(
 // which is significant under high thread counts with many VMs per namespace.
 func isVmInSameNamespace(ctx context.Context, vmOperatorClient client.Client,
 	vmName string, instanceUUID string, namespace string) (bool, error) {
+	vm, err := getVmInSameNamespace(ctx, vmOperatorClient, vmName, instanceUUID, namespace)
+	return vm != nil, err
+}
+
+// getVmInSameNamespace returns the VirtualMachine with the given name in the given namespace, if its
+// instance UUID is instanceUUID. It returns nil, and no error, when the VM does not exist or has a
+// different instance UUID, so that a VM that is not this attachment's VM is never used.
+func getVmInSameNamespace(ctx context.Context, vmOperatorClient client.Client,
+	vmName string, instanceUUID string, namespace string) (*vmoperatortypes.VirtualMachine, error) {
 	log := logger.GetLogger(ctx)
 	vm := &vmoperatortypes.VirtualMachine{}
 	err := vmOperatorClient.Get(ctx, types.NamespacedName{Name: vmName, Namespace: namespace}, vm)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Infof("VM CR %s not found in namespace %s", vmName, namespace)
-			return false, nil
+			return nil, nil
 		}
 		log.Errorf("failed to get VM CR %s in namespace %s: %+v", vmName, namespace, err)
-		return false, err
+		return nil, err
 	}
 	// UUID text is case insensitive; isVmCrPresent compares it the same way.
 	if !strings.EqualFold(strings.TrimSpace(vm.Status.InstanceUUID), strings.TrimSpace(instanceUUID)) {
 		log.Infof("VM CR %s found in namespace %s but InstanceUUID %s does not match expected %s",
 			vmName, namespace, vm.Status.InstanceUUID, instanceUUID)
-		return false, nil
+		return nil, nil
 	}
 	log.Infof("VM CR %s with instance UUID %s found in namespace %s", vmName, instanceUUID, namespace)
-	return true, nil
+	return vm, nil
 }
