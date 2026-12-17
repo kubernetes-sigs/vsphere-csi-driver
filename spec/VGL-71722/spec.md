@@ -89,6 +89,7 @@ CSI then decides from the PVC alone (section 7).
 **Finding the VM for the flag:**
 - **Batch:** the batch CR has the VM's name (`CNSBatchAttachmentNameForVM`) and is in the same namespace. GET that `VirtualMachine`. The VM's `status.instanceUUID` must equal the CR's `spec.instanceUUID`. The backfill also reads the attached disk mode from this VM (section 5.3).
 - **Legacy:** GET the `VirtualMachine` named by the legacy CR's controller owner reference (vm-operator always sets it, `createCNSAttachment`). The VM's `status.biosUUID` must equal the CR's `spec.nodeuuid`. `isVmCrPresent` is not used, because it lists every VM of the namespace on each call.
+- **VM found but its status has no UUID yet** (`instanceUUID` for batch, `biosUUID` for legacy), for a dependent persistent mode: requeue. The state is transient, and a value written now is never revisited.
 - **VM NotFound, UUID not matched, or a legacy CR with no controller owner:** no flag. That keeps snapshots blocked, which is the safe side.
 - **Any other error:** requeue. The value must be right before it is written.
 
@@ -558,17 +559,30 @@ It already refuses new attaches when batch attach is enabled, so it only detache
 
 ## 7. Snapshot (CSI `CreateSnapshot`)
 
-1. **Read the PVC from the API server, and confirm it is this volume's.** CSI maps the volume ID to a PVC name with an in-memory map. That map can still hold a deleted PVC whose name has been reused, so CSI checks that the PVC's PV has this volumeHandle. The read also gives a current resourceVersion for step 4. A cached copy would only lead to conflicts and retries.
+1. **Read the PVC from the API server, and confirm it is this volume's.** CSI maps the volume ID to a PVC name with an in-memory map. That map can still hold a deleted PVC whose name has been reused, so CSI checks that the PVC's PV has this volumeHandle and names this PVC (namespace, name and UID) as its claim. If there is no PVC for the volume yet, or any of these checks fails, CSI returns `Unavailable` and writes nothing. The read also gives a current resourceVersion for step 4. A cached copy would only lead to conflicts and retries.
 2. **Already admitted?** If this snapshot's `snapshotting-<VSC>` marker is present, go to step 5. The marker exists only if the check passed when it was written.
 3. **Check:**
    - any `usedby-vm-*` or `usedby-legacy-*` has a dependent mode (`dependent_persistent` or `dependent_nonpersistent`) **without** `vks-node`: reject with `FailedPrecondition`, and **write nothing**;
    - any `usedby-vm-*` has an empty value: return `Unavailable`;
    - the backfill is not done, and the PVC has no `attach-state-synced`: return `Unavailable`.
-4. **Write this snapshot's marker** with a merge patch carrying the resourceVersion from step 1. On a 409 conflict, go back to step 1 a bounded number of times, then return `Aborted`.
-5. **Call CNS** with the snapshot ID derived from the CSI request name, passing the request context through. Check that CNS returns that same ID.
+4. **Write this snapshot's marker** with a merge patch carrying the resourceVersion from step 1, after the existing snapshot-limit check, so a snapshot rejected by the limit never leaves a marker. On a 409 conflict, read the PVC again, confirm its UID is still the one from step 1 (otherwise return `Unavailable`), and run step 3 again, a bounded number of times, then return `Aborted`. The PV is not read again: a bound PVC's `spec.volumeName` cannot change, so a PVC with the same UID is still bound to the same PV.
+
+Steps 2 and 3 also run once, read-only, on the PVC from step 1 before the snapshot-limit check, so a snapshot that cannot be admitted never costs a CNS query.
+5. **Call CNS** with the snapshot ID derived from the CSI request name, passing the request context through.
 6. **Remove the marker.** Return a final result only after the removal succeeds. Until then, return a non-final code, so the external-snapshotter retries.
 
 CSI never returns a final gRPC code while its CNS task may still run. It returns `DeadlineExceeded`, `Unavailable` or `Aborted` instead, and the retry finds the same snapshot by its ID.
+
+While protection is on, the code follows what CSI knows about the CNS CreateSnapshot task. Only a CreateSnapshot task known to have failed returns `Internal` (final); the marker is removed first (step 6). If that removal fails, CSI returns `Unavailable`. The marker stays, so the retry is admitted again and calls CNS again, as any retry of a failed snapshot does, while the marker still blocks attaches. A request deadline returns `DeadlineExceeded`. Every other failure returns `Unavailable`:
+- a lost task wait, a failed CNS invoke, an operation-store or CNSVolumeInfo error;
+- a failed CNS query: the volume details, the snapshot count for the limit check, or the lookup described below. A query task that fails is reported by cns-lib as a failed task too, but it says nothing about the snapshot. On a retry, the marker of an earlier attempt can be on the PVC while that attempt's CNS task is still running, so a failed query is never final;
+- a failed read of the limit ConfigMap, because a retry can reach `CreateSnapshot` before the marker is known.
+
+Without FCD transaction support, a retry resumes the CNS task recorded by an earlier attempt. If vCenter no longer has that task, CSI looks the snapshot up in CNS by name. Only a lookup that succeeds and does not find the snapshot counts as a failed task. A lookup that fails leaves the operation pending and returns `Unavailable`, so the retry looks again instead of starting a second CNS task. With FCD transaction support, every attempt calls CNS again with the same snapshot ID, and there is no lookup.
+
+On a retry whose marker is already on the PVC, the snapshot-limit check is skipped, so the retry is not rejected by the snapshot it is retrying. CSI does not compare the ID CNS returns with the derived ID: the two cannot differ, so there is no check.
+
+A retry whose snapshot already exists skips the snapshot-limit check too. This is the retry of a snapshot whose marker was removed but whose result never reached the external-snapshotter: the API server applied the removal but its reply to CSI was lost, or the external-snapshotter's deadline expired just as CSI returned. With FCD transaction support, the snapshot-limit query already returns the snapshot under its derived ID, so CSI recognises it without another query. Without FCD transaction support, CNS picks the ID, so the retry is checked as before. This applies with protection off too, where the same lost result was rejected by the limit.
 
 **Why CSI writes its own marker** instead of relying on the external-snapshotter's PVC finalizer `snapshot.storage.kubernetes.io/pvc-as-source-protection`: the external-snapshotter removes that finalizer as soon as an in-flight `VolumeSnapshot` is deleted, while CNS may still be taking the snapshot. With no webhook to block that delete, an attach could then pass its check during the snapshot. Only CSI removes its marker, and only once its CNS task cannot still be running.
 
@@ -797,6 +811,7 @@ sequenceDiagram
 
 ## 9. Rollout
 
+- **Needs batch attach.** The feature counts as on only when `SharedDiskFss` is also on: the `CnsNodeVMBatchAttachment` CRD, and with it the attach-state indexes and the refusal of new legacy attaches, exist only then.
 - **One feature state, on by default:** `attached-volume-snapshot-protection` turns on both snapshot protection and the VKS mode policy with the Supervisor upgrade.
 - **Release note:** VM Service VM disks lose online snapshots unless the user detaches the disk or picks an independent mode. VKS node PVCs keep them.
 
@@ -811,6 +826,7 @@ sequenceDiagram
 - **The attached mode can be unknown to the backfill.** When the VM is not found, or its status has no entry or no `diskMode` for the volume (vm-operator has not read the disk yet, or an older vm-operator does not fill it in), the backfill writes the spec mode. If the spec is ahead of the disk at that moment, a snapshot can be admitted while the disk is still attached as dependent. The window ends when the batch controller detaches and attaches the disk again. It applies only to PVCs that the backfill resolves, not to the steady state.
 - **The VM status can lag behind the disk.** If the status still shows the earlier mode after the disk was attached again, the backfill writes the stricter earlier mode, and snapshots stay blocked until the next detach and attach. This only blocks too much, never too little. It happens only when the backfill resolves the PVC before the new attach writes its own key.
 - **A batch CR and a legacy CR that name the same PVC for the same VM:** the batch CR wins and the legacy key is dropped (section 5.3). If the batch spec says independent while the legacy attachment is still on the VM as dependent persistent, a snapshot can be admitted. The backfill does not combine the two modes.
+- **A retry after the marker is removed is checked again.** If the result of a finished snapshot is lost after its marker is removed (section 7), the retry has no marker and runs step 3 again. If a VM attached the disk in a dependent mode in between, the retry is rejected with `FailedPrecondition`, and it succeeds once the disk is detached. It never snapshots the attached disk. Without FCD transaction support, for example when vCenter falls back to the API without an ID because the hosts are not upgraded yet, the limit check also counts the existing snapshot, as it did before this feature.
 - **Changing the mode of an attached disk** goes through detach and attach. The batch controller detaches the disk, which removes `usedby-vm`, and the new attach writes the new value, with or without the flag, before `CnsAttach`.
 
 ## 11. Open items
@@ -818,6 +834,5 @@ sequenceDiagram
 - Confirm that the shipped external-snapshotter honours the `volumesnapshot-being-created` contract.
 - Confirm the mode CNS uses when `CnsAttach` gets no disk mode. If it is always independent persistent, the backfill writes `independent_persistent` for legacy attachments, and the limit on snapshotting them goes away.
 - The annotation patches add PVC writes. Several syncer paths update PVCs with `Update()` and can cause 409 conflicts. The bounded retries cover this, but those writers should move to patches.
-- CSI must check that CNS returns the derived snapshot ID. On mixed-version clusters, CNS can fall back to an API that does not take an ID.
 - A spike on attaching disks with snapshots as independent persistent (8.5).
 - Quota reserved by the quota webhook for a snapshot that CSI then rejects.
