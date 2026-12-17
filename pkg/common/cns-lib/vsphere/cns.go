@@ -24,6 +24,7 @@ import (
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/cns"
 	"github.com/vmware/govmomi/vim25"
+	"golang.org/x/sync/singleflight"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
 
@@ -51,9 +52,11 @@ func NewCnsClient(ctx context.Context, c *vim25.Client) (*cns.Client, error) {
 //
 // Performance: in the common case this takes ClientMutex once, the same hold Connect takes, and
 // reads the CNS client in it. Building a CNS client is an HTTP request to vCenter
-// (cns.NewClient fetches the vSAN service version), so it is never done under ClientMutex: it
-// happens outside the lock, and only when there is no CNS client yet, that is on the first call
-// and after a disconnect. Do not move it under the lock.
+// (cns.NewClient fetches the vSAN service version), so this path never builds it under
+// ClientMutex: it builds outside the lock, and only when there is no CNS client yet, that is on
+// the first call and after a disconnect. Concurrent callers that find no client share one build
+// (see cnsClientBuilds). Do not move the build under the lock. (connect() does rebuild an
+// existing CNS client under ClientMutex, in updateDependentClients, when it logs in again.)
 func (vc *VirtualCenter) ConnectCnsClient(ctx context.Context) (*cns.Client, error) {
 	_, cnsClient, err := vc.ConnectCnsClients(ctx)
 	return cnsClient, err
@@ -87,7 +90,7 @@ func (vc *VirtualCenter) connectCnsClientsOnce(ctx context.Context) (*govmomi.Cl
 	}
 
 	// Built outside ClientMutex: this is an HTTP request to vCenter.
-	built, err := NewCnsClient(ctx, vimClient.Client)
+	built, err := buildCnsClient(ctx, vimClient)
 	if err != nil {
 		logger.GetLogger(ctx).Errorf("failed to create CNS client on vCenter host %q with err: %v", vc.Config.Host, err)
 		return nil, nil, err
@@ -105,6 +108,31 @@ func (vc *VirtualCenter) connectCnsClientsOnce(ctx context.Context) (*govmomi.Cl
 	}
 	vc.CnsClient = built
 	return vimClient, built, nil
+}
+
+// cnsClientBuilds collapses concurrent CNS client builds for one vim client into one request to
+// vCenter. After a reload, every in-flight operation finds no CNS client at once; without this,
+// each would fetch the vSAN service version and all but one result would be dropped.
+//
+// It is keyed by the vim client's address. A caller holds that client for the whole build, so the
+// address cannot be reused by another client while a build for it is in flight. Sharing a result
+// across callers is safe with respect to their contexts: cns.NewClient does not use its context.
+var cnsClientBuilds singleflight.Group
+
+// newCnsClientForConnect builds the CNS client for ConnectCnsClient. Tests replace it to count
+// builds.
+var newCnsClientForConnect = NewCnsClient
+
+// buildCnsClient builds a CNS client on vimClient, sharing the build with concurrent callers for
+// the same vim client. The caller must not hold ClientMutex.
+func buildCnsClient(ctx context.Context, vimClient *govmomi.Client) (*cns.Client, error) {
+	v, err, _ := cnsClientBuilds.Do(fmt.Sprintf("%p", vimClient), func() (interface{}, error) {
+		return newCnsClientForConnect(ctx, vimClient.Client)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*cns.Client), nil
 }
 
 // connectAndReadCnsClient runs Connect and, in the same ClientMutex hold, reads the vim client it

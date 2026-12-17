@@ -125,7 +125,10 @@ func GetCreateVolumeTaskResult(ctx context.Context, virtualCenter *cnsvsphere.Vi
 	defer cancel()
 	log := logger.GetLogger(ctx)
 
-	if err := virtualCenter.Connect(ctx); err != nil {
+	// The vim client comes from the same ClientMutex hold as Connect: Disconnect can set
+	// virtualCenter.Client to nil at any time, so the field is not read again.
+	vimClient, err := virtualCenter.ConnectVimClient(ctx)
+	if err != nil {
 		// Cannot reach vCenter, so nothing can be concluded about the task.
 		log.Errorf("failed to connect to vCenter while polling CreateVolume task %q: %v",
 			taskMoRef.Value, err)
@@ -133,7 +136,7 @@ func GetCreateVolumeTaskResult(ctx context.Context, virtualCenter *cnsvsphere.Vi
 	}
 
 	var taskObj mo.Task
-	err := property.DefaultCollector(virtualCenter.Client.Client).
+	err = property.DefaultCollector(vimClient).
 		RetrieveOne(ctx, taskMoRef, []string{"info"}, &taskObj)
 	if err != nil {
 		// Includes ManagedObjectNotFound when the task has aged out of vCenter.

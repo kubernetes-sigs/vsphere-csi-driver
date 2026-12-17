@@ -736,7 +736,12 @@ func (m *defaultManager) createVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return nil, csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			}
 		}
 	case !apierrors.IsNotFound(finalErr):
@@ -1158,7 +1163,12 @@ func (m *defaultManager) createVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	} else {
 		// Create new task object with latest vCenter Client to avoid
 		// NotAuthenticated fault for cached tasks objects.
-		task = object.NewTask(vc.Client.Client, task.Reference())
+		resumed, taskErr := newTaskOnCurrentClient(vc, task.Reference())
+		if taskErr != nil {
+			log.Error(taskErr)
+			return nil, csifault.CSIInternalFault, taskErr
+		}
+		task = resumed
 	}
 
 	var taskInfo *vim25types.TaskInfo
@@ -1804,7 +1814,12 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			} else if IsTaskPending(volumeOperationDetails) && hasRetriedAfterReregister {
 				log.Infof("Retrying after re-registration: ignoring old pending task %s and will create a new task",
 					volumeOperationDetails.OperationDetails.TaskID)
@@ -1951,6 +1966,12 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 				return faultType, logger.LogNewErrorf(log, "failed to re-register volume %q: %v", volumeID, err)
 			}
 			log.Infof("Successfully re-registered volume %q. Retrying deleteVolumeWithImprovedIdempotency", volumeID)
+			// Fetch the CNS client again: reRegisterVolume connects on its own, and a reload in
+			// between leaves cnsClient on a session that has been logged out.
+			cnsClient, err = vc.ConnectCnsClient(ctx)
+			if err != nil {
+				return ExtractFaultTypeFromErr(ctx, err), err
+			}
 			// Retry the operation after successful re-registration
 			return m.deleteVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, deleteDisk, true)
 		}
@@ -1989,16 +2010,16 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 		if err != nil {
 			return err
 		}
-		// Set up the VC connection.
-		var cnsClient *cns.Client
-		cnsClient, err = vc.ConnectCnsClient(ctx)
+		// Set up the VC connection. Both clients come from one ClientMutex hold: Disconnect can
+		// set vc.Client and vc.CnsClient to nil at any time, so neither field is read again.
+		vimClient, cnsClient, err := vc.ConnectCnsClients(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
 		}
 		// If the VSphereUser in the VolumeMetadataUpdateSpec is different from
 		// session user, update the VolumeMetadataUpdateSpec.
-		s, err := vc.Client.SessionManager.UserSession(ctx)
+		s, err := vimClient.SessionManager.UserSession(ctx)
 		if err != nil {
 			log.Errorf("failed to get usersession with err: %v", err)
 			return err
@@ -2366,7 +2387,12 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			} else if IsTaskPending(volumeOperationDetails) && hasRetriedAfterReregister {
 				log.Infof("Retrying after re-registration: ignoring old pending task %s and will create a new task",
 					volumeOperationDetails.OperationDetails.TaskID)
@@ -2543,6 +2569,12 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 				return faultType, logger.LogNewErrorf(log, "failed to re-register volume %q: %v", volumeID, err)
 			}
 			log.Infof("Successfully re-registered volume %q. Retrying expandVolumeWithImprovedIdempotency", volumeID)
+			// Fetch the CNS client again, as in deleteVolumeWithImprovedIdempotency.
+			var connectErr error
+			cnsClient, connectErr = vc.ConnectCnsClient(ctx)
+			if connectErr != nil {
+				return ExtractFaultTypeFromErr(ctx, connectErr), connectErr
+			}
 			// Retry the operation after successful re-registration
 			return m.expandVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, size, extraParams, true)
 		}
@@ -3159,7 +3191,12 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				createSnapshotsTask = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return nil, taskErr
+				}
+				createSnapshotsTask = resumed
 			}
 		case apierrors.IsNotFound(err):
 			// Instance doesn't exist. This is likely the first attempt to create the snapshot.
@@ -3739,7 +3776,12 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 						Type:  "Task",
 						Value: volumeOperationDetails.OperationDetails.TaskID,
 					}
-					deleteSnapshotTask = object.NewTask(vc.Client.Client, taskMoRef)
+					resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+					if taskErr != nil {
+						log.Error(taskErr)
+						return nil, taskErr
+					}
+					deleteSnapshotTask = resumed
 				}
 			}
 		case apierrors.IsNotFound(err):
@@ -4972,4 +5014,18 @@ func TranslateVslmError(ctx context.Context, err error) error {
 	}
 
 	return logger.LogNewErrorCodef(log, codes.Internal, "failed with error: %v", err)
+}
+
+// newTaskOnCurrentClient returns a Task for taskMoRef on vc's current vim client, which it reads
+// under ClientMutex: Disconnect, which runs on a configuration reload, can set vc.Client to nil at
+// any time. Only the paths that resume a recorded task or re-wrap a cached one call this, so the
+// extra ClientMutex hold, a pointer read, stays off the common path.
+func newTaskOnCurrentClient(vc *cnsvsphere.VirtualCenter,
+	taskMoRef vim25types.ManagedObjectReference) (*object.Task, error) {
+	vimClient := vc.VimClient()
+	if vimClient == nil {
+		return nil, fmt.Errorf("vCenter %q has no active client, cannot resume task %q",
+			vc.Config.Host, taskMoRef.Value)
+	}
+	return object.NewTask(vimClient, taskMoRef), nil
 }

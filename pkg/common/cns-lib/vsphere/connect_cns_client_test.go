@@ -26,7 +26,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/govmomi/cns"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/vim25"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 )
@@ -92,6 +94,67 @@ func TestConnectCnsClientBuildsANewClientAfterDisconnect(t *testing.T) {
 	assert.NoError(t, err, "the new client works")
 }
 
+// countCnsClientBuilds replaces the CNS client build for the test, counting builds and holding each
+// one for delay, to stand in for a slow vCenter.
+func countCnsClientBuilds(t *testing.T, delay time.Duration) *atomic.Int64 {
+	t.Helper()
+	builds := &atomic.Int64{}
+	saved := newCnsClientForConnect
+	newCnsClientForConnect = func(ctx context.Context, c *vim25.Client) (*cns.Client, error) {
+		builds.Add(1)
+		time.Sleep(delay)
+		return NewCnsClient(ctx, c)
+	}
+	t.Cleanup(func() { newCnsClientForConnect = saved })
+	return builds
+}
+
+// TestConnectCnsClientConcurrentCallersShareOneBuild covers the first operations after a reload.
+// They all find no CNS client at once; they must share one build, which is one request to vCenter,
+// rather than each sending its own and dropping all but one result.
+func TestConnectCnsClientConcurrentCallersShareOneBuild(t *testing.T) {
+	ctx, vc := connectedCnsVC(t)
+	require.NoError(t, vc.Disconnect(ctx))
+	require.NoError(t, vc.Connect(ctx), "a new session, with no CNS client yet")
+	require.Nil(t, vc.CnsClient)
+	builds := countCnsClientBuilds(t, 200*time.Millisecond)
+
+	const callers = 50
+	clients := make([]*cns.Client, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			c, err := vc.ConnectCnsClient(ctx)
+			assert.NoError(t, err)
+			clients[i] = c
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	assert.EqualValues(t, 1, builds.Load(), "concurrent callers share one CNS client build")
+	for i := range clients {
+		assert.Same(t, vc.CnsClient, clients[i], "every caller gets the installed client")
+	}
+}
+
+// TestConnectVimClientReturnsTheVerifiedClient checks ConnectVimClient returns the client Connect
+// verified, which stays usable after a Disconnect clears the field.
+func TestConnectVimClientReturnsTheVerifiedClient(t *testing.T) {
+	ctx, vc := connectedCnsVC(t)
+	vimClient, err := vc.ConnectVimClient(ctx)
+	require.NoError(t, err)
+	require.Same(t, vc.Client.Client, vimClient)
+
+	require.NoError(t, vc.Disconnect(ctx))
+	require.Nil(t, vc.Client)
+	require.NotPanics(t, func() { _ = vimClient.ServiceContent.About.Version })
+}
+
 // TestConnectCnsClientFastPathMakesNoVCenterCalls guards the throughput from the Connect
 // session-trust change. Building a CNS client is an HTTP request to vCenter (cns.NewClient fetches
 // the vSAN service version). Once a client exists and the session is trusted, ConnectCnsClient must
@@ -101,6 +164,7 @@ func TestConnectCnsClientFastPathMakesNoVCenterCalls(t *testing.T) {
 	ctx, vc := connectedCnsVC(t)
 	first, err := vc.ConnectCnsClient(ctx)
 	require.NoError(t, err)
+	builds := countCnsClientBuilds(t, 0)
 
 	counter := &countingTransport{next: vc.Client.Client.Client.Transport}
 	if counter.next == nil {
@@ -113,7 +177,8 @@ func TestConnectCnsClientFastPathMakesNoVCenterCalls(t *testing.T) {
 		require.NoError(t, err)
 		require.Same(t, first, got, "every caller shares the one installed client")
 	}
-	assert.Zero(t, counter.requests.Load(), "the fast path must not call vCenter")
+	assert.Zero(t, counter.requests.Load(), "the fast path must not check the session with vCenter")
+	assert.Zero(t, builds.Load(), "the fast path must not build a CNS client, which is a vCenter request")
 }
 
 // TestConnectCnsClientRacesWithDisconnect runs operations while configuration reloads keep

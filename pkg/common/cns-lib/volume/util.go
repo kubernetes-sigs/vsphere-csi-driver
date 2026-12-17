@@ -423,7 +423,16 @@ func getCnsVolumeInfoFromTaskResult(ctx context.Context, virtualCenter *cnsvsphe
 				} else {
 					datastoreMoRef = &placementResult.Datastore
 					var dsMo mo.Datastore
-					pc := property.DefaultCollector(virtualCenter.Client.Client)
+					// Read under ClientMutex: Disconnect can set virtualCenter.Client to nil at any
+					// time. The extra hold is a pointer read, next to a vCenter round trip.
+					vimClient := virtualCenter.VimClient()
+					if vimClient == nil {
+						err := fmt.Errorf("vCenter %q has no active client to read the datastore of volume %q",
+							virtualCenter.Config.Host, volumeID.Id)
+						log.Error(err)
+						return nil, csifault.CSIInternalFault, err
+					}
+					pc := property.DefaultCollector(vimClient)
 					err := pc.RetrieveOne(ctx, *datastoreMoRef, []string{"summary"}, &dsMo)
 					faultType := ""
 					if err != nil {

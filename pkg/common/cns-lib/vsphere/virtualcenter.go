@@ -659,6 +659,21 @@ func (vc *VirtualCenter) Connect(ctx context.Context) error {
 	return vc.connectLocked(ctx)
 }
 
+// ConnectVimClient runs Connect and returns the vim25 client it verified, read in the same
+// ClientMutex hold. Use it rather than reading vc.Client after Connect: Disconnect, which runs on
+// a configuration reload, can set vc.Client to nil in between. It costs the same as Connect.
+func (vc *VirtualCenter) ConnectVimClient(ctx context.Context) (*vim25.Client, error) {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	if err := vc.connectLocked(ctx); err != nil {
+		return nil, err
+	}
+	if vc.Client == nil {
+		return nil, fmt.Errorf("vCenter %q has no client after connecting", vc.Config.Host)
+	}
+	return vc.Client.Client, nil
+}
+
 // connectLocked is Connect's body. The caller must hold ClientMutex. It exists so that a caller can
 // read the clients Connect verified in the same hold, without taking ClientMutex a second time;
 // see ConnectCnsClient.
