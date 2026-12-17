@@ -55,8 +55,9 @@ func NewCnsClient(ctx context.Context, c *vim25.Client) (*cns.Client, error) {
 // (cns.NewClient fetches the vSAN service version), so this path never builds it under
 // ClientMutex: it builds outside the lock, and only when there is no CNS client yet, that is on
 // the first call and after a disconnect. Concurrent callers that find no client share one build
-// (see cnsClientBuilds). Do not move the build under the lock. (connect() does rebuild an
-// existing CNS client under ClientMutex, in updateDependentClients, when it logs in again.)
+// (see cnsClientBuilds). Do not move the build under the lock. When connect() logs in again,
+// updateDependentClients drops the CNS client rather than rebuilding it under the lock, so the
+// next call builds it here.
 func (vc *VirtualCenter) ConnectCnsClient(ctx context.Context) (*cns.Client, error) {
 	_, cnsClient, err := vc.ConnectCnsClients(ctx)
 	return cnsClient, err

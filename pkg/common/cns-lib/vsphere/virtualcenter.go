@@ -888,14 +888,12 @@ func (vc *VirtualCenter) updateDependentClients(ctx context.Context) error {
 		}
 		vc.PbmClient.RoundTripper = &MetricRoundTripper{clientName: "pbm", roundTripper: vc.PbmClient.RoundTripper}
 	}
-	// Recreate CNSClient if created using timed out VC Client.
-	if vc.CnsClient != nil {
-		if vc.CnsClient, err = NewCnsClient(ctx, vc.Client.Client); err != nil {
-			log.Errorf("failed to create CNS client on vCenter host %v with err: %v",
-				vc.Config.Host, err)
-			return err
-		}
-	}
+	// Drop the CNS client built on the old vim client instead of rebuilding it here. Building
+	// one is a request to vCenter (cns.NewClient fetches the vSAN service version), and this
+	// runs under ClientMutex, which every Connect waits on. ConnectCnsClient builds a new one
+	// outside the lock on the next CNS call, with one build shared by concurrent callers. Every
+	// caller gets the CNS client through ConnectCnsClient, so none reads the nil field.
+	vc.CnsClient = nil
 	// Recreate VslmClient if created using timed out VC Client.
 	if vc.VslmClient != nil {
 		if vc.VslmClient, err = NewVslmClient(ctx, vc.Client.Client); err != nil {
