@@ -635,6 +635,7 @@ func (m *defaultManager) monitorCreateVolumeTask(ctx context.Context, vc *cnsvsp
 // interface to persist CNS task information. It uses this persisted information
 // to handle idempotency of CreateVolume callbacks to CNS for the same volume.
 func (m *defaultManager) createVolumeWithImprovedIdempotency(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	spec *cnstypes.CnsVolumeCreateSpec, extraParams interface{}) (resp *CnsVolumeInfo, faultType string,
 	finalErr error) {
 	log := logger.GetLogger(ctx)
@@ -735,7 +736,12 @@ func (m *defaultManager) createVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return nil, csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			}
 		}
 	case !apierrors.IsNotFound(finalErr):
@@ -786,7 +792,7 @@ func (m *defaultManager) createVolumeWithImprovedIdempotency(ctx context.Context
 			// Don't return if CreateVolume details can't be stored.
 			log.Warnf("failed to store CreateVolume details with error: %v", err)
 		}
-		task, finalErr = invokeCNSCreateVolume(ctx, vc, spec)
+		task, finalErr = invokeCNSCreateVolume(ctx, vc, cnsClient, spec)
 		if finalErr != nil {
 			log.Errorf("failed to create volume with error: %v", finalErr)
 			volumeOperationDetails = createRequestDetails(volNameFromInputSpec, "", "", 0,
@@ -818,6 +824,7 @@ func (m *defaultManager) createVolumeWithImprovedIdempotency(ctx context.Context
 // for how a retry with different placement candidates is detected and
 // recovered from.
 func (m *defaultManager) createVolumeWithTransaction(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	spec *cnstypes.CnsVolumeCreateSpec, extraParams interface{}) (resp *CnsVolumeInfo, faultType string,
 	finalErr error) {
 	log := logger.GetLogger(ctx)
@@ -926,7 +933,7 @@ func (m *defaultManager) createVolumeWithTransaction(ctx context.Context, vc *cn
 		// Don't return if CreateVolume details can't be stored.
 		log.Warnf("failed to store CreateVolume details with error: %v", err)
 	}
-	task, finalErr = invokeCNSCreateVolume(ctx, vc, spec)
+	task, finalErr = invokeCNSCreateVolume(ctx, vc, cnsClient, spec)
 	if finalErr != nil {
 		log.Errorf("failed to create volume with error: %v", finalErr)
 		volumeOperationDetails = createRequestDetails(volNameFromInputSpec, "", "", 0,
@@ -1122,6 +1129,7 @@ func (m *defaultManager) initListView(ctx context.Context) error {
 // in-memory map to handle idempotency of CreateVolume calls for the same
 // volume.
 func (m *defaultManager) createVolume(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	spec *cnstypes.CnsVolumeCreateSpec) (*CnsVolumeInfo, string, error) {
 	log := logger.GetLogger(ctx)
 	var (
@@ -1135,7 +1143,7 @@ func (m *defaultManager) createVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	var faultType string
 	task = getPendingCreateVolumeTaskFromMap(ctx, volNameFromInputSpec)
 	if task == nil {
-		task, err = invokeCNSCreateVolume(ctx, vc, spec)
+		task, err = invokeCNSCreateVolume(ctx, vc, cnsClient, spec)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			return nil, faultType, err
@@ -1155,7 +1163,12 @@ func (m *defaultManager) createVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	} else {
 		// Create new task object with latest vCenter Client to avoid
 		// NotAuthenticated fault for cached tasks objects.
-		task = object.NewTask(vc.Client.Client, task.Reference())
+		resumed, taskErr := newTaskOnCurrentClient(vc, task.Reference())
+		if taskErr != nil {
+			log.Error(taskErr)
+			return nil, csifault.CSIInternalFault, taskErr
+		}
+		task = resumed
 	}
 
 	var taskInfo *vim25types.TaskInfo
@@ -1241,7 +1254,8 @@ func (m *defaultManager) CreateVolume(ctx context.Context, spec *cnstypes.CnsVol
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			return nil, faultType, err
 		}
-		err = setupConnection(ctx, vc, spec)
+		var cnsClient *cns.Client
+		cnsClient, err = setupConnection(ctx, vc, spec)
 		if err != nil {
 			log.Errorf("failed to setup connection to CNS with error: %v", err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -1251,7 +1265,7 @@ func (m *defaultManager) CreateVolume(ctx context.Context, spec *cnstypes.CnsVol
 		if m.idempotencyHandlingEnabled {
 			if spec.VolumeId != nil && spec.VolumeId.Id != "" {
 				var cnsVolumeInfo *CnsVolumeInfo
-				cnsVolumeInfo, faultType, err = m.createVolumeWithTransaction(ctx, vc, spec, extraParams)
+				cnsVolumeInfo, faultType, err = m.createVolumeWithTransaction(ctx, vc, cnsClient, spec, extraParams)
 				if err != nil {
 					if IsCnsLinkedCloneNotSupportedFault(ctx, faultType) {
 						// Not an error: the caller creates a full clone instead, or fails the request when it is not
@@ -1277,23 +1291,23 @@ func (m *defaultManager) CreateVolume(ctx context.Context, spec *cnstypes.CnsVol
 						// and the recreate lands the volume within the scope this request
 						// actually asked for.
 						log.Infof("Observed volume with Id: %q is already Exists. Deleting Volume.", spec.VolumeId.Id)
-						deleteFaultType, deleteError := m.deleteVolume(ctx, vc, spec.VolumeId.Id, true)
+						deleteFaultType, deleteError := m.deleteVolume(ctx, vc, cnsClient, spec.VolumeId.Id, true)
 						if deleteError != nil {
 							log.Errorf("failed to delete volume: %q to handle CnsVolumeAlreadyExistsFault , err :%v", spec.VolumeId.Id, err)
 							return nil, deleteFaultType, deleteError
 						}
 						log.Infof("Attempt to re-create volume with Id: %q", spec.VolumeId.Id)
-						cnsVolumeInfo, faultType, err = m.createVolumeWithTransaction(ctx, vc, spec, extraParams)
+						cnsVolumeInfo, faultType, err = m.createVolumeWithTransaction(ctx, vc, cnsClient, spec, extraParams)
 						return cnsVolumeInfo, faultType, err
 					}
 					return nil, faultType, err
 				}
 				return cnsVolumeInfo, faultType, err
 			} else {
-				return m.createVolumeWithImprovedIdempotency(ctx, vc, spec, extraParams)
+				return m.createVolumeWithImprovedIdempotency(ctx, vc, cnsClient, spec, extraParams)
 			}
 		}
-		return m.createVolume(ctx, vc, spec)
+		return m.createVolume(ctx, vc, cnsClient, spec)
 	}
 	start := time.Now()
 	resp, faultType, err := internalCreateVolume()
@@ -1338,7 +1352,8 @@ func (m *defaultManager) AttachVolume(ctx context.Context,
 			return "", faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -1354,7 +1369,7 @@ func (m *defaultManager) AttachVolume(ctx context.Context,
 		}
 		cnsAttachSpecList = append(cnsAttachSpecList, cnsAttachSpec)
 		// Call the CNS AttachVolume.
-		task, err := vc.CnsClient.AttachVolume(ctx, cnsAttachSpecList)
+		task, err := cnsClient.AttachVolume(ctx, cnsAttachSpecList)
 		if err != nil {
 			log.Errorf("CNS AttachVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -1498,7 +1513,8 @@ func (m *defaultManager) DetachVolume(ctx context.Context, vm *cnsvsphere.Virtua
 			return faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -1514,7 +1530,7 @@ func (m *defaultManager) DetachVolume(ctx context.Context, vm *cnsvsphere.Virtua
 		}
 		cnsDetachSpecList = append(cnsDetachSpecList, cnsDetachSpec)
 		// Call the CNS DetachVolume.
-		task, err := vc.CnsClient.DetachVolume(ctx, cnsDetachSpecList)
+		task, err := cnsClient.DetachVolume(ctx, cnsDetachSpecList)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			if cnsvsphere.IsManagedObjectNotFound(err, cnsDetachSpec.Vm) {
@@ -1662,16 +1678,17 @@ func (m *defaultManager) DeleteVolume(ctx context.Context, volumeID string, dele
 			return faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return faultType, err
 		}
 		if m.idempotencyHandlingEnabled {
-			return m.deleteVolumeWithImprovedIdempotency(ctx, vc, volumeID, deleteDisk, false)
+			return m.deleteVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, deleteDisk, false)
 		}
-		return m.deleteVolume(ctx, vc, volumeID, deleteDisk)
+		return m.deleteVolume(ctx, vc, cnsClient, volumeID, deleteDisk)
 	}
 	start := time.Now()
 	faultType, err := internalDeleteVolume()
@@ -1690,6 +1707,7 @@ func (m *defaultManager) DeleteVolume(ctx context.Context, volumeID string, dele
 // deleteVolume attempts to delete the volume on CNS. CNS task information
 // is not persisted.
 func (m *defaultManager) deleteVolume(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, deleteDisk bool) (string, error) {
 	log := logger.GetLogger(ctx)
 	// Construct the CNS VolumeId list.
@@ -1699,7 +1717,7 @@ func (m *defaultManager) deleteVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	}
 	// Call the CNS DeleteVolume.
 	cnsVolumeIDList = append(cnsVolumeIDList, cnsVolumeID)
-	task, err := vc.CnsClient.DeleteVolume(ctx, cnsVolumeIDList, deleteDisk)
+	task, err := cnsClient.DeleteVolume(ctx, cnsVolumeIDList, deleteDisk)
 	var faultType string
 	if err != nil {
 		faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -1758,6 +1776,7 @@ func (m *defaultManager) deleteVolume(ctx context.Context, vc *cnsvsphere.Virtua
 // CNS task information is persisted by leveraging the VolumeOperationRequest
 // interface.
 func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, deleteDisk bool, hasRetriedAfterReregister bool) (string, error) {
 	log := logger.GetLogger(ctx)
 	var (
@@ -1795,7 +1814,12 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			} else if IsTaskPending(volumeOperationDetails) && hasRetriedAfterReregister {
 				log.Infof("Retrying after re-registration: ignoring old pending task %s and will create a new task",
 					volumeOperationDetails.OperationDetails.TaskID)
@@ -1833,7 +1857,7 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 		}
 		// Call the CNS DeleteVolume.
 		cnsVolumeIDList = append(cnsVolumeIDList, cnsVolumeID)
-		task, err = vc.CnsClient.DeleteVolume(ctx, cnsVolumeIDList, deleteDisk)
+		task, err = cnsClient.DeleteVolume(ctx, cnsVolumeIDList, deleteDisk)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			if cnsvsphere.IsNotFoundError(err) {
@@ -1942,8 +1966,14 @@ func (m *defaultManager) deleteVolumeWithImprovedIdempotency(ctx context.Context
 				return faultType, logger.LogNewErrorf(log, "failed to re-register volume %q: %v", volumeID, err)
 			}
 			log.Infof("Successfully re-registered volume %q. Retrying deleteVolumeWithImprovedIdempotency", volumeID)
+			// Fetch the CNS client again: reRegisterVolume connects on its own, and a reload in
+			// between leaves cnsClient on a session that has been logged out.
+			cnsClient, err = vc.ConnectCnsClient(ctx)
+			if err != nil {
+				return ExtractFaultTypeFromErr(ctx, err), err
+			}
 			// Retry the operation after successful re-registration
-			return m.deleteVolumeWithImprovedIdempotency(ctx, vc, volumeID, deleteDisk, true)
+			return m.deleteVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, deleteDisk, true)
 		}
 
 		// If volume is not found on host, but is present in CNS DB, we will get vim.fault.NotFound fault.
@@ -1980,15 +2010,16 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 		if err != nil {
 			return err
 		}
-		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		// Set up the VC connection. Both clients come from one ClientMutex hold: Disconnect can
+		// set vc.Client and vc.CnsClient to nil at any time, so neither field is read again.
+		vimClient, cnsClient, err := vc.ConnectCnsClients(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
 		}
 		// If the VSphereUser in the VolumeMetadataUpdateSpec is different from
 		// session user, update the VolumeMetadataUpdateSpec.
-		s, err := vc.Client.SessionManager.UserSession(ctx)
+		s, err := vimClient.SessionManager.UserSession(ctx)
 		if err != nil {
 			log.Errorf("failed to get usersession with err: %v", err)
 			return err
@@ -2011,7 +2042,7 @@ func (m *defaultManager) UpdateVolumeMetadata(ctx context.Context, spec *cnstype
 			Metadata: spec.Metadata,
 		}
 		cnsUpdateSpecList = append(cnsUpdateSpecList, cnsUpdateSpec)
-		task, err := vc.CnsClient.UpdateVolumeMetadata(ctx, cnsUpdateSpecList)
+		task, err := cnsClient.UpdateVolumeMetadata(ctx, cnsUpdateSpecList)
 		if err != nil {
 			log.Errorf("CNS UpdateVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return err
@@ -2091,14 +2122,15 @@ func (m *defaultManager) UpdateVolumeCrypto(ctx context.Context, spec *cnstypes.
 			return err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
 		}
 
 		cnsUpdateSpecList := []cnstypes.CnsVolumeCryptoUpdateSpec{*spec}
-		task, err := vc.CnsClient.UpdateVolumeCrypto(ctx, cnsUpdateSpecList)
+		task, err := cnsClient.UpdateVolumeCrypto(ctx, cnsUpdateSpecList)
 		if err != nil {
 			log.Errorf("CNS UpdateVolumeCrypto failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return err
@@ -2181,14 +2213,15 @@ func (m *defaultManager) ExpandVolume(ctx context.Context, volumeID string, size
 			return faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			return faultType, err
 		}
 		if m.idempotencyHandlingEnabled {
-			return m.expandVolumeWithImprovedIdempotency(ctx, vc, volumeID, size, extraParams, false)
+			return m.expandVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, size, extraParams, false)
 		}
 		if isAlreadyAtRequestedSize(extraParams) {
 			// Nothing is persisted without the operation store, so there is nothing to reconcile, and
@@ -2196,7 +2229,7 @@ func (m *defaultManager) ExpandVolume(ctx context.Context, volumeID string, size
 			log.Infof("Volume %q is already at least %d Mb. Skipping ExtendVolume.", volumeID, size)
 			return "", nil
 		}
-		return m.expandVolume(ctx, vc, volumeID, size)
+		return m.expandVolume(ctx, vc, cnsClient, volumeID, size)
 
 	}
 	start := time.Now()
@@ -2215,6 +2248,7 @@ func (m *defaultManager) ExpandVolume(ctx context.Context, volumeID string, size
 
 // expandVolume invokes CNS ExpandVolume.
 func (m *defaultManager) expandVolume(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, size int64) (string, error) {
 	log := logger.GetLogger(ctx)
 	// Construct the CNS ExtendSpec list.
@@ -2230,7 +2264,7 @@ func (m *defaultManager) expandVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	log.Infof("Calling CnsClient.ExtendVolume: VolumeID [%q] Size [%d] cnsExtendSpecList [%#v]",
 		volumeID, size, cnsExtendSpecList)
 	var faultType string
-	task, err := vc.CnsClient.ExtendVolume(ctx, cnsExtendSpecList)
+	task, err := cnsClient.ExtendVolume(ctx, cnsExtendSpecList)
 	if err != nil {
 		faultType = ExtractFaultTypeFromErr(ctx, err)
 		if cnsvsphere.IsNotFoundError(err) {
@@ -2282,6 +2316,7 @@ func (m *defaultManager) expandVolume(ctx context.Context, vc *cnsvsphere.Virtua
 // interface to persist CNS task information. It uses this persisted information
 // to handle idempotency of ExpandVolume callbacks to CNS for the same volume.
 func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, size int64, extraParams interface{}, hasRetriedAfterReregister bool) (faultType string,
 	finalErr error) {
 	log := logger.GetLogger(ctx)
@@ -2352,7 +2387,12 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				task = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return csifault.CSIInternalFault, taskErr
+				}
+				task = resumed
 			} else if IsTaskPending(volumeOperationDetails) && hasRetriedAfterReregister {
 				log.Infof("Retrying after re-registration: ignoring old pending task %s and will create a new task",
 					volumeOperationDetails.OperationDetails.TaskID)
@@ -2433,7 +2473,7 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 		// Call the CNS ExtendVolume.
 		log.Infof("Calling CnsClient.ExtendVolume: VolumeID [%q] Size [%d] cnsExtendSpecList [%#v]",
 			volumeID, size, cnsExtendSpecList)
-		task, finalErr = vc.CnsClient.ExtendVolume(ctx, cnsExtendSpecList)
+		task, finalErr = cnsClient.ExtendVolume(ctx, cnsExtendSpecList)
 		if finalErr != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, finalErr)
 			if cnsvsphere.IsNotFoundError(finalErr) {
@@ -2529,8 +2569,14 @@ func (m *defaultManager) expandVolumeWithImprovedIdempotency(ctx context.Context
 				return faultType, logger.LogNewErrorf(log, "failed to re-register volume %q: %v", volumeID, err)
 			}
 			log.Infof("Successfully re-registered volume %q. Retrying expandVolumeWithImprovedIdempotency", volumeID)
+			// Fetch the CNS client again, as in deleteVolumeWithImprovedIdempotency.
+			var connectErr error
+			cnsClient, connectErr = vc.ConnectCnsClient(ctx)
+			if connectErr != nil {
+				return ExtractFaultTypeFromErr(ctx, connectErr), connectErr
+			}
 			// Retry the operation after successful re-registration
-			return m.expandVolumeWithImprovedIdempotency(ctx, vc, volumeID, size, extraParams, true)
+			return m.expandVolumeWithImprovedIdempotency(ctx, vc, cnsClient, volumeID, size, extraParams, true)
 		}
 		if _, ok := volumeOperationRes.Fault.Fault.(*cnstypes.CnsFault); ok {
 			log.Debugf("ExtendVolume task %s returned with CnsFault. Querying CNS to "+
@@ -2588,13 +2634,14 @@ func (m *defaultManager) queryVolume(ctx context.Context, vc *cnsvsphere.Virtual
 			return nil, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
 		// Call the CNS QueryVolume.
-		res, err := vc.CnsClient.QueryVolume(ctx, &queryFilter)
+		res, err := cnsClient.QueryVolume(ctx, &queryFilter)
 		if err != nil {
 			log.Errorf("CNS QueryVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return nil, err
@@ -2631,13 +2678,14 @@ func (m *defaultManager) queryAllVolume(ctx context.Context, vc *cnsvsphere.Virt
 			return nil, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
 		// Call the CNS QueryAllVolume.
-		res, err := vc.CnsClient.QueryAllVolume(ctx, queryFilter, querySelection)
+		res, err := cnsClient.QueryAllVolume(ctx, queryFilter, querySelection)
 		if err != nil {
 			log.Errorf("CNS QueryAllVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return nil, err
@@ -2670,13 +2718,14 @@ func (m *defaultManager) QueryVolumeInfo(ctx context.Context,
 			return nil, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
 		// Call the CNS QueryVolumeInfo.
-		queryVolumeInfoTask, err := vc.CnsClient.QueryVolumeInfo(ctx, volumeIDList)
+		queryVolumeInfoTask, err := cnsClient.QueryVolumeInfo(ctx, volumeIDList)
 		if err != nil {
 			log.Errorf("CNS QueryAllVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return nil, err
@@ -2739,12 +2788,13 @@ func (m *defaultManager) RelocateVolume(ctx context.Context,
 		}
 
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
-		res, err := vc.CnsClient.RelocateVolume(ctx, relocateSpecList...)
+		res, err := cnsClient.RelocateVolume(ctx, relocateSpecList...)
 		if err != nil {
 			log.Errorf("CNS RelocateVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return nil, err
@@ -2775,7 +2825,8 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 			return err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
@@ -2784,7 +2835,7 @@ func (m *defaultManager) ConfigureVolumeACLs(ctx context.Context, spec cnstypes.
 		var task *object.Task
 		var taskInfo *vim25types.TaskInfo
 
-		task, err = vc.CnsClient.ConfigureVolumeACLs(ctx, spec)
+		task, err = cnsClient.ConfigureVolumeACLs(ctx, spec)
 		if err != nil {
 			log.Errorf("CNS ConfigureVolumeACLs failed from vCenter %q with err: %v", vc.Config.Host, err)
 			return err
@@ -2918,26 +2969,27 @@ func (m *defaultManager) queryVolumeAsync(ctx context.Context, vc *cnsvsphere.Vi
 		return nil, err
 	}
 	// Set up the VC connection.
-	err = vc.ConnectCns(ctx)
+	vimClient, cnsClient, err := vc.ConnectCnsClients(ctx)
 	if err != nil {
 		log.Errorf("ConnectCns failed with err: %+v", err)
 		return nil, err
 	}
-	isvSphere70U3orAbove, err := cnsvsphere.IsvSphereVersion70U3orAbove(ctx, vc.Client.ServiceContent.About)
+	about := vimClient.ServiceContent.About
+	isvSphere70U3orAbove, err := cnsvsphere.IsvSphereVersion70U3orAbove(ctx, about)
 	if err != nil {
 		return nil, logger.LogNewErrorf(log,
 			"Error while checking the vSphere Version %q to invoke QueryVolumeAsync, Err= %+v",
-			vc.Client.ServiceContent.About.Version, err)
+			about.Version, err)
 	}
 	if !isvSphere70U3orAbove {
 		msg := fmt.Sprintf("QueryVolumeAsync is not supported in vSphere Version %q",
-			vc.Client.ServiceContent.About.Version)
+			about.Version)
 		log.Warnf(msg)
 		return nil, cnsvsphere.ErrNotSupported
 	}
 
 	// Call the CNS QueryVolumeAsync.
-	queryVolumeAsyncTask, err := vc.CnsClient.QueryVolumeAsync(ctx, queryFilter, querySelection)
+	queryVolumeAsyncTask, err := cnsClient.QueryVolumeAsync(ctx, queryFilter, querySelection)
 	if err != nil {
 		log.Errorf("CNS QueryVolumeAsync failed from vCenter %q with err: %v", vc.Config.Host, err)
 		return nil, err
@@ -2987,13 +3039,14 @@ func (m *defaultManager) querySnapshots(ctx context.Context, vc *cnsvsphere.Virt
 			return nil, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
 		// Call the CNS QuerySnapshots.
-		querySnapshotsTask, err := vc.CnsClient.QuerySnapshots(ctx, snapshotQueryFilter)
+		querySnapshotsTask, err := cnsClient.QuerySnapshots(ctx, snapshotQueryFilter)
 		if err != nil {
 			log.Errorf("Failed to get the task of CNS QuerySnapshots with err: %v", err)
 			return nil, err
@@ -3045,6 +3098,7 @@ func wrapCreateSnapshotError(ctx context.Context, cause error, format string, ar
 // Helper function for create snapshot with different behaviors in the idempotency handling
 // depends on whether the improved idempotency FSS is enabled.
 func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, snapshotName string, extraParams interface{}) (*CnsSnapshotInfo, error) {
 	log := logger.GetLogger(ctx)
 	var (
@@ -3137,7 +3191,12 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 					Type:  "Task",
 					Value: volumeOperationDetails.OperationDetails.TaskID,
 				}
-				createSnapshotsTask = object.NewTask(vc.Client.Client, taskMoRef)
+				resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+				if taskErr != nil {
+					log.Error(taskErr)
+					return nil, taskErr
+				}
+				createSnapshotsTask = resumed
 			}
 		case apierrors.IsNotFound(err):
 			// Instance doesn't exist. This is likely the first attempt to create the snapshot.
@@ -3175,7 +3234,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 	}()
 
 	if createSnapshotsTask == nil {
-		createSnapshotsTask, err = invokeCNSCreateSnapshot(ctx, vc, volumeID, instanceName, "")
+		createSnapshotsTask, err = invokeCNSCreateSnapshot(ctx, vc, cnsClient, volumeID, instanceName, "")
 		if err != nil {
 			if m.idempotencyHandlingEnabled {
 				volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, quotaInfo,
@@ -3398,6 +3457,7 @@ func (m *defaultManager) createSnapshotWithImprovedIdempotencyCheck(ctx context.
 // This function ensures that no orphaned snapshots are left behind on the vSphere backend
 // in case of failures during the snapshot creation process
 func (m *defaultManager) createSnapshotWithTransaction(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client,
 	volumeID string, snapshotName string, extraParams interface{}) (*CnsSnapshotInfo, string, error) {
 	log := logger.GetLogger(ctx)
 	var (
@@ -3475,7 +3535,7 @@ func (m *defaultManager) createSnapshotWithTransaction(ctx context.Context, vc *
 		// Don't return if CreateSnapshot details can't be stored.
 		log.Warnf("failed to store CreateSnapshot details with error: %v", err)
 	}
-	createSnapshotsTask, err = invokeCNSCreateSnapshot(ctx, vc, volumeID, instanceName, snapshotID)
+	createSnapshotsTask, err = invokeCNSCreateSnapshot(ctx, vc, cnsClient, volumeID, instanceName, snapshotID)
 	if err != nil {
 		volumeOperationDetails = createRequestDetails(instanceName, volumeID, "", 0, quotaInfo,
 			volumeOperationDetails.OperationDetails.TaskInvocationTimestamp, "", "", "",
@@ -3586,7 +3646,8 @@ func (m *defaultManager) CreateSnapshot(
 			return nil, err
 		}
 		// Set up the VC connection
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			return nil, logger.LogNewErrorf(log, "ConnectCns failed with err: %+v", err)
 		}
@@ -3599,13 +3660,13 @@ func (m *defaultManager) CreateSnapshot(
 			}
 		}
 		if createSnapParams != nil && createSnapParams.IsCSITransactionSupportEnabled {
-			cnssnapshotInfo, fault, err := m.createSnapshotWithTransaction(ctx, vc, volumeID,
+			cnssnapshotInfo, fault, err := m.createSnapshotWithTransaction(ctx, vc, cnsClient, volumeID,
 				snapshotName, extraParams)
 			if err != nil {
 				if IsNotSupportedFaultType(ctx, fault) {
 					log.Infof("Creating Snapshot with Transaction is not supported. " +
 						"Re-creating Snapshot without setting Snapshot ID in the spec")
-					return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotName, extraParams)
+					return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, cnsClient, volumeID, snapshotName, extraParams)
 				} else {
 					return nil, wrapCreateSnapshotError(ctx, err, "failed to create snapshot")
 				}
@@ -3613,7 +3674,7 @@ func (m *defaultManager) CreateSnapshot(
 			return cnssnapshotInfo, nil
 
 		} else {
-			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotName, extraParams)
+			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, cnsClient, volumeID, snapshotName, extraParams)
 		}
 	}
 
@@ -3632,7 +3693,8 @@ func (m *defaultManager) CreateSnapshot(
 // Helper function for create snapshot with different behaviors in the idempotency handling
 // depends on whether the improved idempotency FSS is enabled.
 func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
-	ctx context.Context, vc *cnsvsphere.VirtualCenter, volumeID string, snapshotID string,
+	ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	cnsClient *cns.Client, volumeID string, snapshotID string,
 	extraParams interface{}) (*CnsSnapshotInfo, error) {
 	log := logger.GetLogger(ctx)
 	var (
@@ -3714,7 +3776,12 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 						Type:  "Task",
 						Value: volumeOperationDetails.OperationDetails.TaskID,
 					}
-					deleteSnapshotTask = object.NewTask(vc.Client.Client, taskMoRef)
+					resumed, taskErr := newTaskOnCurrentClient(vc, taskMoRef)
+					if taskErr != nil {
+						log.Error(taskErr)
+						return nil, taskErr
+					}
+					deleteSnapshotTask = resumed
 				}
 			}
 		case apierrors.IsNotFound(err):
@@ -3740,7 +3807,7 @@ func (m *defaultManager) deleteSnapshotWithImprovedIdempotencyCheck(
 
 	if deleteSnapshotTask == nil {
 
-		deleteSnapshotTask, err = invokeCNSDeleteSnapshot(ctx, vc, volumeID, snapshotID)
+		deleteSnapshotTask, err = invokeCNSDeleteSnapshot(ctx, vc, cnsClient, volumeID, snapshotID)
 		if err != nil {
 			if cnsvsphere.IsNotFoundError(err) {
 				log.Infof("SnapshotID: %q on volume with volumeID: %q, not found, thus returning success",
@@ -3963,13 +4030,14 @@ func (m *defaultManager) DeleteSnapshot(ctx context.Context, volumeID string, sn
 			return nil, err
 		}
 		// Set up the VC connection
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return nil, err
 		}
 
-		return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotID, extraParams)
+		return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, vc, cnsClient, volumeID, snapshotID, extraParams)
 	}
 
 	start := time.Now()
@@ -3993,11 +4061,18 @@ func (m *defaultManager) ProtectVolumeFromVMDeletion(ctx context.Context, volume
 		log.Errorf("failed to validate volume manager with err: %+v", err)
 		return err
 	}
-	isvSphere80U3orAbove, err := cnsvsphere.IsvSphereVersion80U3orAbove(ctx, vc.Client.ServiceContent.About)
+	// Read through VimClient, under ClientMutex: Disconnect can clear vc.Client at any time.
+	vimClient := vc.VimClient()
+	if vimClient == nil {
+		return logger.LogNewErrorf(log, "vCenter %q has no active client, cannot determine its version",
+			vc.Config.Host)
+	}
+	about := vimClient.ServiceContent.About
+	isvSphere80U3orAbove, err := cnsvsphere.IsvSphereVersion80U3orAbove(ctx, about)
 	if err != nil {
 		return logger.LogNewErrorf(log,
 			"Error while checking the vSphere Version %q Err= %+v",
-			vc.Client.ServiceContent.About.Version, err)
+			about.Version, err)
 	}
 	if !isvSphere80U3orAbove {
 		log.Info("Set keepAfterDeleteVm control flag using Vslm APIs")
@@ -4047,7 +4122,12 @@ func (m *defaultManager) ProtectVolumeFromVMDeletion(ctx context.Context, volume
 			},
 		}
 		createSpec.BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{BackingDiskId: volumeID}
-		_, _, err = m.createVolume(ctx, vc, createSpec)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
+		if err != nil {
+			return logger.LogNewErrorf(log, "failed to connect to CNS to register volume %q: %v", volumeID, err)
+		}
+		_, _, err = m.createVolume(ctx, vc, cnsClient, createSpec)
 		// Note: m.createVolume handles CnsAlreadyRegisteredFault and does not return error for that case
 		// For other failure we will mark this Operation as failed.
 		if err != nil {
@@ -4110,14 +4190,15 @@ func (m *defaultManager) SetVolumeControlFlags(ctx context.Context, volumeID str
 			return err
 		}
 
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
 		}
 
 		log.Infof("Setting control flags %v for volumeID: %q", controlFlags, volumeID)
-		err = vc.CnsClient.SetVolumeControlFlags(ctx, []cnstypes.CnsVolumeControlFlagsSpec{{
+		err = cnsClient.SetVolumeControlFlags(ctx, []cnstypes.CnsVolumeControlFlagsSpec{{
 			VolumeId:     cnstypes.CnsVolumeId{Id: volumeID},
 			ControlFlags: controlFlags,
 		}})
@@ -4153,14 +4234,15 @@ func (m *defaultManager) ClearVolumeControlFlags(ctx context.Context, volumeID s
 			return err
 		}
 
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return err
 		}
 
 		log.Infof("Clearing control flags %v for volumeID: %q", controlFlags, volumeID)
-		err = vc.CnsClient.ClearVolumeControlFlags(ctx, []cnstypes.CnsVolumeControlFlagsSpec{{
+		err = cnsClient.ClearVolumeControlFlags(ctx, []cnstypes.CnsVolumeControlFlagsSpec{{
 			VolumeId:     cnstypes.CnsVolumeId{Id: volumeID},
 			ControlFlags: controlFlags,
 		}})
@@ -4237,7 +4319,11 @@ func (m *defaultManager) reRegisterVolume(ctx context.Context, vc *cnsvsphere.Vi
 	}
 
 	log.Debugf("ReRegisterVolume: Re-registering volume %q with spec: %+v", volumeID, spew.Sdump(createSpec))
-	_, faultType, err := m.createVolume(ctx, vc, createSpec)
+	cnsClient, err := vc.ConnectCnsClient(ctx)
+	if err != nil {
+		return logger.LogNewErrorf(log, "ReRegisterVolume: failed to connect to CNS for volume %q: %v", volumeID, err)
+	}
+	_, faultType, err := m.createVolume(ctx, vc, cnsClient, createSpec)
 	if err != nil {
 		// Check if it's CnsVolumeAlreadyExistsFault or CnsAlreadyRegisteredFault
 		// which means the volume is already registered (race condition or already fixed)
@@ -4401,7 +4487,8 @@ func (m *defaultManager) BatchAttachVolumes(ctx context.Context,
 			return batchAttachResult, faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			log.Errorf("ConnectCns failed with err: %s", err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -4417,7 +4504,7 @@ func (m *defaultManager) BatchAttachVolumes(ctx context.Context,
 		}
 
 		// Call the CNS AttachVolume.
-		task, err := vc.CnsClient.AttachVolume(ctx, cnsAttachSpecList)
+		task, err := cnsClient.AttachVolume(ctx, cnsAttachSpecList)
 		if err != nil {
 			log.Errorf("CNS AttachVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
 			faultType = ExtractFaultTypeFromErr(ctx, err)
@@ -4507,14 +4594,15 @@ func (m *defaultManager) SyncVolume(ctx context.Context, syncVolumeSpecs []cnsty
 			return faultType, err
 		}
 		// Set up the VC connection.
-		err = vc.ConnectCns(ctx)
+		var cnsClient *cns.Client
+		cnsClient, err = vc.ConnectCnsClient(ctx)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			log.Errorf("ConnectCns failed with err: %+v", err)
 			return faultType, err
 		}
 		// Call the CNS QueryVolumeInfo.
-		syncVolumeInfoTask, err := vc.CnsClient.SyncVolume(ctx, syncVolumeSpecs)
+		syncVolumeInfoTask, err := cnsClient.SyncVolume(ctx, syncVolumeSpecs)
 		if err != nil {
 			faultType = ExtractFaultTypeFromErr(ctx, err)
 			log.Errorf("CNS SyncVolume failed from vCenter %q with err: %v", vc.Config.Host, err)
@@ -4595,7 +4683,7 @@ func (m *defaultManager) unregisterVolume(ctx context.Context, vc *cnsvsphere.Vi
 		return "", errors.New("virtual Center connection not established")
 	}
 
-	err := vc.ConnectCns(ctx)
+	cnsClient, err := vc.ConnectCnsClient(ctx)
 	if err != nil {
 		log.Errorf("connecting to CNS failed with err: %v", err)
 		return ExtractFaultTypeFromErr(ctx, err), fmt.Errorf(
@@ -4612,7 +4700,7 @@ func (m *defaultManager) unregisterVolume(ctx context.Context, vc *cnsvsphere.Vi
 			TargetVolumeType: targetVolumeType,
 		},
 	}
-	task, err := vc.CnsClient.UnregisterVolume(ctx, spec)
+	task, err := cnsClient.UnregisterVolume(ctx, spec)
 	if err != nil {
 		log.Errorf("CNS UnregisterVolume failed from vCenter %q with err: %v",
 			vc.Config.Host, err)
@@ -4926,4 +5014,18 @@ func TranslateVslmError(ctx context.Context, err error) error {
 	}
 
 	return logger.LogNewErrorCodef(log, codes.Internal, "failed with error: %v", err)
+}
+
+// newTaskOnCurrentClient returns a Task for taskMoRef on vc's current vim client, which it reads
+// under ClientMutex: Disconnect, which runs on a configuration reload, can set vc.Client to nil at
+// any time. Only the paths that resume a recorded task or re-wrap a cached one call this, so the
+// extra ClientMutex hold, a pointer read, stays off the common path.
+func newTaskOnCurrentClient(vc *cnsvsphere.VirtualCenter,
+	taskMoRef vim25types.ManagedObjectReference) (*object.Task, error) {
+	vimClient := vc.VimClient()
+	if vimClient == nil {
+		return nil, fmt.Errorf("vCenter %q has no active client, cannot resume task %q",
+			vc.Config.Host, taskMoRef.Value)
+	}
+	return object.NewTask(vimClient, taskMoRef), nil
 }

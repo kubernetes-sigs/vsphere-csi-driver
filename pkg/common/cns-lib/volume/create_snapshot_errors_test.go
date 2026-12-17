@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/govmomi/cns"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/soap"
@@ -47,7 +48,7 @@ func stubInvokeCNSCreateSnapshot(t *testing.T, invokeErr error) *int {
 	t.Helper()
 	calls := 0
 	saved := invokeCNSCreateSnapshot
-	invokeCNSCreateSnapshot = func(_ context.Context, _ *cnsvsphere.VirtualCenter, _ string, _ string,
+	invokeCNSCreateSnapshot = func(_ context.Context, _ *cnsvsphere.VirtualCenter, _ *cns.Client, _ string, _ string,
 		_ string) (*object.Task, error) {
 		calls++
 		if invokeErr != nil {
@@ -78,11 +79,11 @@ func pendingSnapshotRecord() *cnsvolumeoperationrequest.VolumeOperationRequestDe
 func createSnapshotPaths() map[string]func(ctx context.Context, m *defaultManager) error {
 	return map[string]func(ctx context.Context, m *defaultManager) error{
 		"fallback": func(ctx context.Context, m *defaultManager) error {
-			_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+			_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 			return err
 		},
 		"transaction": func(ctx context.Context, m *defaultManager) error {
-			_, _, err := m.createSnapshotWithTransaction(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+			_, _, err := m.createSnapshotWithTransaction(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 			return err
 		},
 	}
@@ -152,7 +153,7 @@ func TestCreateSnapshotPendingTaskTimeoutKeepsTaskRunning(t *testing.T) {
 	m := newCreateSnapshotErrorsManager(store, &fakeListView{
 		addTaskErr: fmt.Errorf("%w: time out: %w", ErrTaskMonitoring, context.DeadlineExceeded)})
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 
 	require.ErrorIs(t, err, ErrTaskMonitoring)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -174,7 +175,7 @@ func TestCreateSnapshotPartiallyFailedRecordIsTerminal(t *testing.T) {
 	}
 	m := newCreateSnapshotErrorsManager(store, &fakeListView{})
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 
 	require.ErrorIs(t, err, ErrTaskFailed)
 	assert.Zero(t, *calls)
@@ -239,7 +240,7 @@ func TestCreateSnapshotTaskNotFoundLookupFailureKeepsTaskPending(t *testing.T) {
 	store.records[errSnapInstance] = pendingSnapshotRecord()
 	m := newCreateSnapshotErrorsManager(store, taskNotFoundListView())
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not be looked up in CNS")
@@ -258,7 +259,7 @@ func TestCreateSnapshotTaskNotFoundSnapshotAbsentIsTerminal(t *testing.T) {
 	store.records[errSnapInstance] = pendingSnapshotRecord()
 	m := newCreateSnapshotErrorsManager(store, taskNotFoundListView())
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), errSnapVolumeID, errSnapRequestName, nil)
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, errSnapVolumeID, errSnapRequestName, nil)
 
 	require.ErrorIs(t, err, ErrTaskFailed)
 	assert.Equal(t, taskInvocationStatusError, store.records[errSnapInstance].OperationDetails.TaskStatus)

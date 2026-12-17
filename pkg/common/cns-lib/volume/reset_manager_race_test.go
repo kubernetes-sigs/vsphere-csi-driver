@@ -143,7 +143,7 @@ func TestOperationHelpersUseTheCallersVirtualCenter(t *testing.T) {
 		ClientMutex: &sync.Mutex{}})
 
 	require.NotPanics(t, func() {
-		_, err := m.deleteVolumeWithImprovedIdempotency(ctx, loaded, volumeID, true, false)
+		_, err := m.deleteVolumeWithImprovedIdempotency(ctx, loaded, loaded.CnsClient, volumeID, true, false)
 		assert.ErrorIs(t, err, ErrTaskFailed, "the helper must reach the task on the caller's VirtualCenter")
 	})
 }

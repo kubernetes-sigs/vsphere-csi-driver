@@ -105,11 +105,11 @@ func TestSnapshotReplayMeasuresAggregatedSnapshotCapacity(t *testing.T) {
 	replays := map[string]func(ctx context.Context, m *defaultManager,
 		vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error){
 		"create": func(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error) {
-			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, "snapshot-"+snapshotID,
+			return m.createSnapshotWithImprovedIdempotencyCheck(ctx, vc, nil, volumeID, "snapshot-"+snapshotID,
 				&CreateSnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 		},
 		"delete": func(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter) (*CnsSnapshotInfo, error) {
-			return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, vc, volumeID, snapshotID,
+			return m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, vc, nil, volumeID, snapshotID,
 				&DeletesnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 		},
 	}
@@ -152,10 +152,10 @@ func TestSnapshotReplayWithoutQuotaDoesNotQuery(t *testing.T) {
 		operationStore:             &replayOperationStore{details: successfulSnapshotOperation("vol-1", "snap-1")},
 	}
 
-	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), "vol-1", "snapshot-snap-1",
+	_, err := m.createSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, "vol-1", "snapshot-snap-1",
 		&CreateSnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 	require.NoError(t, err)
-	_, err = m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), "vol-1", "snap-1",
+	_, err = m.deleteSnapshotWithImprovedIdempotencyCheck(ctx, m.vc(), nil, "vol-1", "snap-1",
 		&DeletesnapshotExtraParams{IsStorageQuotaM2FSSEnabled: true})
 	require.NoError(t, err)
 
