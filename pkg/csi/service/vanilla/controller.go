@@ -2524,7 +2524,9 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		return nil, logger.LogNewErrorCode(log, codes.Unimplemented, "createSnapshot")
 	}
 
-	volumeID := req.GetSourceVolumeId()
+	// Sent to CNS in lower case, the case CNS stores it in, so a volumeHandle written in
+	// capital letters is found even by a CNS that matches IDs exactly.
+	volumeID := common.CanonicalVolumeID(req.GetSourceVolumeId())
 	// Fetch vCenterHost, vCenterManager & volumeManager for given snapshot, based on VC configuration
 	vCenterManager = getVCenterManagerForVCenter(ctx, c)
 	vCenterHost, volumeManager, err = getVCenterAndVolumeManagerForVolumeID(ctx, c, volumeID, volumeInfoService)
@@ -2645,7 +2647,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			Snapshot: &csi.Snapshot{
 				SizeBytes:      snapshotSizeInMB * common.MbInBytes,
 				SnapshotId:     snapshotID,
-				SourceVolumeId: volumeID,
+				SourceVolumeId: req.GetSourceVolumeId(),
 				CreationTime:   snapshotCreateTimeInProto,
 				ReadyToUse:     true,
 			},

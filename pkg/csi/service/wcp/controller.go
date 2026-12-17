@@ -3080,7 +3080,9 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 				"validation for CreateSnapshot Request: %+v has failed. Error: %v",
 				logger.RedactCSIRequest(req), err)
 		}
-		volumeID := req.GetSourceVolumeId()
+		// Sent to CNS in lower case, the case CNS stores it in, so a volumeHandle written in
+		// capital letters is found even by a CNS that matches IDs exactly.
+		volumeID := common.CanonicalVolumeID(req.GetSourceVolumeId())
 		volumeType = prometheus.PrometheusBlockVolumeType
 		// Query capacity in MB for block volume snapshot
 		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
@@ -3195,7 +3197,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			Snapshot: &csi.Snapshot{
 				SizeBytes:      snapshotSizeInMB * common.MbInBytes,
 				SnapshotId:     snapshotID,
-				SourceVolumeId: volumeID,
+				SourceVolumeId: req.GetSourceVolumeId(),
 				CreationTime:   snapshotCreateTimeInProto,
 				ReadyToUse:     true,
 			},

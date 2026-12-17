@@ -345,6 +345,10 @@ func ConvertVolumeHealthStatus(ctx context.Context, volID string, volHealthStatu
 
 // ParseCSISnapshotID parses the SnapshotID from CSI RPC such as DeleteSnapshot, CreateVolume from snapshot
 // into a pair of CNS VolumeID and CNS SnapshotID.
+// Both IDs are returned in lower case (see CanonicalVolumeID). A user may write a pre-provisioned
+// snapshot handle in capital letters, and a vCenter whose CNS matches IDs exactly would then not
+// find the volume or snapshot. CNS stores and returns these IDs in lower case, so the lower-case
+// form names the same volume and snapshot on every vCenter version.
 func ParseCSISnapshotID(csiSnapshotID string) (string, string, error) {
 	if csiSnapshotID == "" {
 		return "", "", errors.New("csiSnapshotID from the input is empty")
@@ -358,8 +362,8 @@ func ParseCSISnapshotID(csiSnapshotID string) (string, string, error) {
 		return "", "", fmt.Errorf("unexpected format in csiSnapshotID: %v", csiSnapshotID)
 	}
 
-	cnsVolumeID := IDs[0]
-	cnsSnapshotID := IDs[1]
+	cnsVolumeID := CanonicalVolumeID(IDs[0])
+	cnsSnapshotID := CanonicalVolumeID(IDs[1])
 
 	return cnsVolumeID, cnsSnapshotID, nil
 }
