@@ -149,6 +149,15 @@ var (
 	IsCSITransactionSupportEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled
 	IsMultipleClustersPerVsphereZoneFSSEnabled bool
+	// IsCnsVolumeAffinityEnabled is true when the supports_cns_volume_affinity capability is
+	// enabled. It is latched at startup: the syncer restarts when the capability flips to
+	// enabled, so event handlers read this value instead of calling IsFSSEnabled, which
+	// re-reads the capabilities CR on every call for late-enablement capabilities.
+	IsCnsVolumeAffinityEnabled bool
+	// IsHostLocalStorageEnabled is true when the supports_host_local_storage capability is
+	// enabled. Together with IsCnsVolumeAffinityEnabled it lets the syncer send the host of
+	// a host-local volume. It is latched at startup for the same reason.
+	IsHostLocalStorageEnabled bool
 	// ResourceAPIgroupPVC is an empty string as PVC belongs to the core resource group denoted by `""`.
 	ResourceAPIgroupPVC = ""
 
@@ -435,9 +444,20 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		// HostLocalStorageSupport gates host-local volume registration via CNSRegisterVolume. If the
 		// capability is not enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities
 		// CR and restart the syncer container when it flips to enabled so the feature becomes active.
-		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.HostLocalStorageSupport) {
+		IsHostLocalStorageEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.HostLocalStorageSupport)
+		if !IsHostLocalStorageEnabled {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.HostLocalStorageSupport, "", "")
+		}
+		// CnsVolumeAffinity gates sending the volume affinity to CNS. If the capability is not
+		// enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities CR and restart
+		// the syncer container when it flips to enabled so the feature becomes active.
+		IsCnsVolumeAffinityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.CnsVolumeAffinity)
+		if !IsCnsVolumeAffinityEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.CnsVolumeAffinity, "", "")
 		}
 		// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory and the
 		// CSINode topology keys for VirtualNodes. Restart the syncer when it flips to enabled.
@@ -596,7 +616,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	// Initialize cnsCreationMap used by Full Sync.
 	cnsCreationMap = make(map[commontypes.FQDN]map[string]bool)
 	// Initialize volumeOperationsLock map
+	volumeOperationsLockMapMu.Lock()
 	volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	volumeOperationsLockMapMu.Unlock()
 	// Initialize volumeInfoCrDeletionMap used by Full Sync.
 	volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 
@@ -3315,9 +3337,6 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if volumeInfoCrDeletionMap == nil {
 		volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 	}
-	if volumeOperationsLock == nil {
-		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
-	}
 	if _, ok := cnsDeletionMap[host]; !ok {
 		cnsDeletionMap[host] = make(map[string]bool)
 	}
@@ -3330,9 +3349,33 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if _, ok := volumeInfoCrDeletionMap[host]; !ok {
 		volumeInfoCrDeletionMap[host] = make(map[string]bool)
 	}
+	volumeOperationsLockMapMu.Lock()
+	defer volumeOperationsLockMapMu.Unlock()
+	if volumeOperationsLock == nil {
+		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	}
 	if _, ok := volumeOperationsLock[host]; !ok {
 		volumeOperationsLock[host] = &sync.Mutex{}
 	}
+}
+
+// LockVolumeOperations takes the volume operations lock of vCenter host and returns the
+// function that releases it. The metadata syncer and full sync update CNS under this lock.
+// A controller outside this package that removes a volume from CNS takes it around the
+// removal, so that an update built while the volume was still registered cannot reach
+// CNS after the removal and register the volume again.
+//
+// Until full sync state exists for host, nothing updates CNS under the lock, so there is
+// nothing to wait for and the returned function does nothing.
+func LockVolumeOperations(host commontypes.FQDN) (unlock func()) {
+	volumeOperationsLockMapMu.RLock()
+	lock := volumeOperationsLock[host]
+	volumeOperationsLockMapMu.RUnlock()
+	if lock == nil {
+		return func() {}
+	}
+	lock.Lock()
+	return lock.Unlock
 }
 
 // pvcAdded handles PVC add events. On Supervisor cluster, this clears the
@@ -4284,6 +4327,14 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			vcHostObj.User, metadataSyncer.clusterFlavor,
 			metadataSyncer.configInfo.GetCfg().Global.ClusterDistribution)
 	}
+	// CNS records the host of a dynamically provisioned host-local volume from the
+	// placement result, so the update for such a PV sends only its zones. A PV that CSI
+	// did not provision, such as one created by CnsRegisterVolume, has no placement
+	// result, so its host comes from the PV node affinity.
+	var hostMoIDs map[string]string
+	if !isdynamicCSIPV {
+		hostMoIDs = getHostMoIDsForAffinity(ctx, metadataSyncer)
+	}
 	// Call UpdateVolumeMetadata for all other cases.
 	updateSpec := &cnstypes.CnsVolumeMetadataUpdateSpec{
 		VolumeId: cnstypes.CnsVolumeId{
@@ -4293,6 +4344,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
+			Affinity:              getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor, hostMoIDs),
 		},
 	}
 

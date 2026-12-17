@@ -589,6 +589,22 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 	go fullSyncUpdateVolumes(ctx, updateSpecArray, metadataSyncer, &wg, volManager, vc)
 	wg.Wait()
 
+	// Run after the other updates so that a slow or failing backfill never delays them.
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsCnsVolumeAffinityEnabled {
+		// The PV is read from the API server, not the informer cache: a PV the
+		// CnsUnregisterVolume controller has just deleted can still be in the cache.
+		if k8sClient, err := k8sNewClient(ctx); err != nil {
+			log.Errorf("FullSync for VC %s: skipping the affinity backfill this cycle, "+
+				"failed to create kubernetes client. Err: %v", vc, err)
+		} else {
+			getPV := func(name string) (*v1.PersistentVolume, error) {
+				return k8sClient.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
+			}
+			fullSyncBackfillAffinity(ctx, volumesWithMetadata, k8sPVs, containerCluster, volManager, vc,
+				getHostMoIDsForAffinity(ctx, metadataSyncer), volumeOperationsLock[vc], getPV)
+		}
+	}
+
 	cleanupCnsMaps(k8sPVMap, vc)
 	log.Debugf("FullSync for VC %s: cnsDeletionMap at end of cycle: %v", vc, cnsDeletionMap)
 	log.Debugf("FullSync for VC %s: cnsCreationMap at end of cycle: %v", vc, cnsCreationMap)
@@ -1577,6 +1593,10 @@ func fullSyncGetVolumeSpecs(ctx context.Context, vCenterVersion string, pvList [
 					ContainerCluster:      containerCluster,
 					ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 					EntityMetadata:        volumeToK8sEntityMetadataMap[volumeKey],
+					// The host is left to the backfill pass, which resolves it from a node
+					// map snapshot taken once per cycle.
+					Affinity: getCnsVolumeAffinity(pv,
+						cnstypes.CnsClusterFlavor(containerCluster.ClusterFlavor), nil),
 				},
 			}
 			if volumeType == common.BlockVolumeType {
