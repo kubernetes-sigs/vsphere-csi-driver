@@ -289,7 +289,9 @@ spec:
                 format: date-time
                 type: string
               summary:
-                description: Summary is recomputed from the items by status.state.
+                description: |-
+                  Summary counts items by status.state. If the sweep fails with ItemsMissing, each
+                  missing item also counts toward unresolved.
                 properties:
                   failed:
                     description: Failed is the number of items whose change was attempted
@@ -332,8 +334,9 @@ spec:
                     format: int32
                     type: integer
                   unresolved:
-                    description: Unresolved is the number of items the sweep stopped
-                      waiting for. They may still finish.
+                    description: |-
+                      Unresolved counts changes the sweep stopped waiting for and items missing after the scan.
+                      Requested changes may still finish.
                     format: int32
                     type: integer
                 required:

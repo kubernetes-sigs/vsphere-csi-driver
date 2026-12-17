@@ -52,6 +52,7 @@ import (
 	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -139,7 +140,7 @@ func (f *fakeCNSVolumeManager) QueryVolume(
 type testHarness struct {
 	t           *testing.T
 	reconciler  *Reconciler
-	ctrlClient  client.Client
+	ctrlClient  client.WithWatch
 	k8sClient   *k8sfake.Clientset
 	vmClient    client.Client
 	dynClient   *dynamicfake.FakeDynamicClient
@@ -1513,12 +1514,126 @@ func TestCacheLagCompletionGuard(t *testing.T) {
 		ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
 		require.NotNil(t, ready)
 		assert.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 2, Planned: 1, Unresolved: 1}, status.Summary)
+		items := h.listItems(string(syncCR.UID))
+		require.Len(t, items, 1)
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, items[0].Status.State)
 		require.Len(t, h.eventCh, 1)
 		assert.Equal(t, next.Name, (<-h.eventCh).Object.GetName())
 		_, err = h.reconcile(next.Name)
 		require.NoError(t, err)
 		assert.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync(next.Name).Status.Phase)
 	})
+}
+
+func TestMissingItemsDuringModification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		loseActive bool
+		want       policysyncv1alpha1.SyncSummary
+	}{
+		{
+			name: "another namespace loses all its items",
+			want: policysyncv1alpha1.SyncSummary{Scanned: 5, Skipped: 1, Unresolved: 4},
+		},
+		{
+			name:       "active item deleted and response lost during abort",
+			loseActive: true,
+			want:       policysyncv1alpha1.SyncSummary{Scanned: 5, Skipped: 3, Unresolved: 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "sweep-uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true, MaxConcurrentModifications: 2},
+			}
+			quota := &storagepolicyv1alpha3.StoragePolicyQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "spq-b", Namespace: "ns-b"},
+				Spec:       storagepolicyv1alpha3.StoragePolicyQuotaSpec{StoragePolicyId: "policy-b"},
+			}
+			var objects []runtime.Object
+			var volumes []cnstypes.CnsVolume
+			for i, ns := range []string{"ns-a", "ns-a", "ns-a", "ns-b", "ns-b"} {
+				id := fmt.Sprint(i)
+				pvc, pv := makeBoundPair(ns, "pvc-"+id, "uid-"+id, "pv-"+id, "vol-"+id, "")
+				if i == 4 {
+					// A skipped guest item is already final. Its rollup should disappear only if ns-b is lost.
+					pvc.Labels = map[string]string{"vks-1/TKGService": "gc-uid-1"}
+				}
+				objects = append(objects, pvc, pv)
+				volumes = append(volumes, makeBlockCNSVol("vol-"+id, "policy-b"))
+			}
+			h := newTestHarness(t, objects, []client.Object{sweep, quota}, volumes)
+			_, err := h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			before := h.getSync(sweep.Name).Status
+			require.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 5, Planned: 2, InProgress: 2, Skipped: 1},
+				before.Summary)
+			require.Len(t, before.GuestClusters, 1)
+
+			survivors := make(map[string]policysyncv1alpha1.VolumeSyncState)
+			for _, item := range h.listItems(string(sweep.UID)) {
+				if (tc.loseActive && item.Spec.PVCName == "pvc-0") || (!tc.loseActive && item.Namespace == "ns-b") {
+					require.NoError(t, h.ctrlClient.Delete(ctx, &item))
+					continue
+				}
+				survivors[item.Name] = item.Status.State
+			}
+			h.k8sClient.ClearActions()
+			if tc.loseActive {
+				// Lose the response after the first item write. A retry must preserve that result.
+				lost := errors.New("lost update response")
+				h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						require.NoError(t, c.Update(ctx, obj, opts...))
+						return lost
+					},
+				})
+				_, err = h.reconcile(sweep.Name)
+				require.ErrorIs(t, err, lost)
+				assert.Equal(t, policysyncv1alpha1.SyncPhaseModifying, h.getSync(sweep.Name).Status.Phase)
+				h.reconciler.client = h.ctrlClient
+			}
+
+			_, err = h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			status := h.getSync(sweep.Name).Status
+			assert.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+			ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			assert.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
+			assert.Equal(t, tc.want, status.Summary)
+			assertSummaryInvariant(t, status.Summary)
+			if tc.loseActive {
+				assert.Equal(t, before.GuestClusters, status.GuestClusters)
+			} else {
+				assert.Empty(t, status.GuestClusters)
+			}
+			items := h.listItems(string(sweep.UID))
+			require.Len(t, items, len(survivors))
+			for _, item := range items {
+				assert.Equal(t, string(item.Status.State), item.Labels[policysyncv1alpha1.LabelState])
+				switch survivors[item.Name] {
+				case policysyncv1alpha1.VolumeSyncStateSkipped:
+					assert.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, item.Status.State)
+					assert.Equal(t, policysyncv1alpha1.ReasonGuestClusterUnavailable, item.Status.Reason)
+					continue
+				case policysyncv1alpha1.VolumeSyncStateInProgress:
+					assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+				case policysyncv1alpha1.VolumeSyncStatePlanned:
+					assert.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, item.Status.State)
+				default:
+					t.Fatalf("unexpected item %s with prior state %q", item.Name, survivors[item.Name])
+				}
+				assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+			}
+			for _, action := range h.k8sClient.Actions() {
+				assert.NotEqual(t, "patch", action.GetVerb(), "abort must not patch another PVC")
+			}
+		})
+	}
 }
 
 func TestFindBlockingSweepWithStaleCache(t *testing.T) {

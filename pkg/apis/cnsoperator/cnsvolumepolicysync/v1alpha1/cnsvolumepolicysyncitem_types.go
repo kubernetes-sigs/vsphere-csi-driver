@@ -29,9 +29,9 @@ import (
 //	                 AwaitingGuest -> Succeeded   (target reached before pvCSI's result)
 //	                 AwaitingGuest -> Failed      (pvCSI reported Failed, or guest timeout)
 //	Planned -> Failed          (the patch or the hint write was rejected)
-//	Planned -> Skipped         (re-check before the change; PVC deleted or replaced)
+//	Planned -> Skipped         (re-check before the change, PVC deleted or replaced, or sweep aborted)
 //	InProgress -> Unresolved   (modifyWaitMinutes passed, or another writer changed the VAC)
-//	AwaitingGuest | InProgress -> Unresolved   (PVC deleted or replaced)
+//	AwaitingGuest | InProgress -> Unresolved   (PVC deleted or replaced, or sweep aborted)
 //
 // The scan creates an item directly in its first state, Planned or Skipped. Succeeded, Failed,
 // Skipped and Unresolved are terminal: an item never leaves them. In a dry run Planned is final
@@ -55,14 +55,12 @@ const (
 	// VolumeSyncStateFailed means the change was attempted and did not complete. The PVC is left
 	// as it is; spec.previousVAC says what it was.
 	VolumeSyncStateFailed VolumeSyncState = "Failed"
-	// VolumeSyncStateSkipped means the change was never requested: the scan or the re-check
-	// before the change found a reason not to, or the PVC was deleted or replaced first. The PVC's
-	// VAC is untouched.
+	// VolumeSyncStateSkipped means the sweep left the PVC's VAC untouched. The scan or
+	// re-check ruled the change out, the PVC was deleted or replaced, or the sweep aborted.
 	VolumeSyncStateSkipped VolumeSyncState = "Skipped"
 	// VolumeSyncStateUnresolved means the change was requested (or, for AwaitingGuest, may have
-	// been) but the sweep stopped following it: it waited modifyWaitMinutes, another writer
-	// changed the VAC, or the PVC was deleted or replaced. Nothing failed: the PVC is not touched
-	// again and, if it still exists, the change may still finish.
+	// been) but the sweep stopped following it. The wait expired, another writer changed the
+	// VAC, the PVC was deleted or replaced, or the sweep aborted. The change may still finish.
 	VolumeSyncStateUnresolved VolumeSyncState = "Unresolved"
 )
 
@@ -114,6 +112,7 @@ const (
 	ReasonTargetVACChanged             = "TargetVACChanged"
 	ReasonPVCReplaced                  = "PVCReplaced"
 	ReasonPVCDeleted                   = "PVCDeleted"
+	ReasonSweepAborted                 = "SweepAborted"
 	ReasonQuotaExceeded                = "QuotaExceeded"
 	ReasonWebhookDenied                = "WebhookDenied"
 	ReasonPatchFailed                  = "PatchFailed"
@@ -137,8 +136,8 @@ const (
 //
 // Attached and ModifyInProgress appear under both Skipped and Failed: Skipped means the
 // Supervisor found the condition itself, Failed means pvCSI found it in the guest after the
-// hint was written. PVCDeleted and PVCReplaced appear under both Skipped and Unresolved:
-// Skipped before the change was requested, Unresolved after.
+// hint was written. PVCDeleted, PVCReplaced and SweepAborted are Skipped before the change
+// was requested and Unresolved after.
 var AllowedReasons = map[VolumeSyncState][]string{
 	VolumeSyncStatePlanned:       nil,
 	VolumeSyncStateAwaitingGuest: nil,
@@ -153,7 +152,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		// At re-check, before the change is requested.
 		ReasonAlreadyInSync, ReasonPVCChanged, ReasonCNSPolicyChanged, ReasonTargetVACChanged,
 		// Any time before the change is requested.
-		ReasonPVCReplaced, ReasonPVCDeleted,
+		ReasonPVCReplaced, ReasonPVCDeleted, ReasonSweepAborted,
 	},
 	VolumeSyncStateFailed: {
 		// QuotaExceeded, WebhookDenied and PatchFailed are rejections of the patch (or of the
@@ -166,7 +165,9 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
 		ReasonGuestWebhookDenied,
 	},
-	VolumeSyncStateUnresolved: {ReasonStillWaiting, ReasonOvertaken, ReasonPVCReplaced, ReasonPVCDeleted},
+	VolumeSyncStateUnresolved: {
+		ReasonStillWaiting, ReasonOvertaken, ReasonPVCReplaced, ReasonPVCDeleted, ReasonSweepAborted,
+	},
 }
 
 // GuestFailureReasons are the reasons pvCSI may put in a Failed PolicySyncResult. They are the

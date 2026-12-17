@@ -428,8 +428,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			return reconcile.Result{}, err
 		}
 		if len(liveItems) < expected {
-			return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing,
-				fmt.Sprintf("expected %d items from the completed scan, found %d", expected, len(liveItems)))
+			return r.failSweepForMissingItems(ctx, syncCR, liveItems, expected)
 		}
 		return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
 	}
@@ -628,6 +627,39 @@ func (r *Reconciler) handleScanError(
 	backoff := initialScanBackoff * time.Duration(1<<(attempts-1))
 	log.Warnf("Scan attempt %d/%d failed, retrying in %s: %v", attempts, maxScanRetries, backoff, scanErr)
 	return reconcile.Result{RequeueAfter: backoff}, nil
+}
+
+// failSweepForMissingItems closes the remaining items before the sweep becomes terminal.
+// A missing item may have a modification in flight, so we cannot safely reuse its slot.
+func (r *Reconciler) failSweepForMissingItems(
+	ctx context.Context,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
+	expected int,
+) (reconcile.Result, error) {
+	for i := range items {
+		item := &items[i]
+		if item.Status.State.IsFinal(syncCR.Spec.DryRun) {
+			continue
+		}
+		state := policysyncv1alpha1.VolumeSyncStateSkipped
+		if item.Status.State.HoldsSlot() {
+			state = policysyncv1alpha1.VolumeSyncStateUnresolved
+		}
+		if err := r.transitionItem(ctx, syncCR, item, nil, state, policysyncv1alpha1.ReasonSweepAborted,
+			"sweep stopped because items from the completed scan are missing", nil); err != nil {
+			// Retry from a fresh API list. Already finalized items will be skipped.
+			return reconcile.Result{}, err
+		}
+	}
+
+	status := &syncCR.Status
+	status.Summary, status.GuestClusters, status.GuestClustersTruncated, _ =
+		computeSummaryAndGuestClusters(status.Summary, items, syncCR.Spec.DryRun)
+	// Lost items have no reliable outcome or guest identity. Count them only in the overall summary.
+	status.Summary.Unresolved += int32(expected - len(items))
+	return r.failSweep(ctx, syncCR, policysyncv1alpha1.ReasonItemsMissing,
+		fmt.Sprintf("expected %d items from the completed scan, found %d", expected, len(items)))
 }
 
 func (r *Reconciler) failSweep(

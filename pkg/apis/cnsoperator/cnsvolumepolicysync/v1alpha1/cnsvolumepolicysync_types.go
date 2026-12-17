@@ -187,7 +187,8 @@ type SyncSummary struct {
 	Failed int32 `json:"failed"`
 	// Skipped is the number of PVCs that were not touched. The item says why.
 	Skipped int32 `json:"skipped"`
-	// Unresolved is the number of items the sweep stopped waiting for. They may still finish.
+	// Unresolved counts changes the sweep stopped waiting for and items missing after the scan.
+	// Requested changes may still finish.
 	Unresolved int32 `json:"unresolved"`
 	// Unmatched is the number of listed volumeIDs with no bound PVC in this Supervisor.
 	// +optional
@@ -221,7 +222,8 @@ type CnsVolumePolicySyncStatus struct {
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
-	// Summary is recomputed from the items by status.state.
+	// Summary counts items by status.state. If the sweep fails with ItemsMissing, each
+	// missing item also counts toward unresolved.
 	// +optional
 	Summary SyncSummary `json:"summary,omitempty"`
 	// GuestClusters has one entry per VKS cluster that owns items of this sweep (not per PVC).
