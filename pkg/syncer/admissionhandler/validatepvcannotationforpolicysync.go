@@ -14,11 +14,23 @@ import (
 
 const supervisorCSIControllerUsername = CSIServiceAccountPrefix + "vsphere-csi-controller"
 
+var policySyncAnnotations = [...]string{
+	common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID, common.AnnPolicySyncResult,
+}
+
+// A restored PVC must not inherit sweep attribution or pending work from the original claim.
+func stripPolicySyncMetadata(meta *metav1.ObjectMeta) bool {
+	annotations, labels := len(meta.Annotations), len(meta.Labels)
+	for _, key := range policySyncAnnotations {
+		delete(meta.Annotations, key)
+	}
+	delete(meta.Labels, common.LabelPolicySyncPending)
+	return len(meta.Annotations) != annotations || len(meta.Labels) != labels
+}
+
 // validateSupervisorPVCMetadata reserves policy sync metadata for the Supervisor
 // CSI controller until guest writers can be authorized against the owning VKS
-// cluster. The reservation survives capability changes. Omit this metadata
-// from exported PVCs before restoring a claim to avoid inheriting pending work
-// or sweep attribution.
+// cluster. Check CREATE even after mutation in case another webhook adds a key.
 func validateSupervisorPVCMetadata(req admission.Request) admission.Response {
 	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update {
 		return admission.Allowed("")
@@ -48,8 +60,7 @@ func validateSupervisorPVCMetadata(req admission.Request) admission.Response {
 		return admission.Denied(fmt.Sprintf("PVC policy sync metadata %q cannot be changed by user %q", key,
 			req.UserInfo.Username))
 	}
-	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID,
-		common.AnnPolicySyncResult} {
+	for _, key := range policySyncAnnotations {
 		if pvcMetadataChanged(oldPVC.Annotations, newPVC.Annotations, key) {
 			return denyChange(key)
 		}

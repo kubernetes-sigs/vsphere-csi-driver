@@ -539,6 +539,9 @@ func (h *CSISupervisorMutationWebhook) mutateNewPVC(ctx context.Context, req adm
 	}
 
 	var wasMutated bool
+	if req.UserInfo.Username != supervisorCSIControllerUsername {
+		wasMutated = stripPolicySyncMetadata(&newPVC.ObjectMeta)
+	}
 
 	if featureGateByokEnabled {
 		if ok, err := setDefaultEncryptionClass(ctx, h.CryptoClient, newPVC); err != nil {
