@@ -113,7 +113,8 @@ func (osUtils *OsUtils) NodeStageBlockVolume(
 	if !mounted {
 		log.Info("calling FormatAndMount")
 		//currently proxy does not support read only mount or filesystems other than ntfs
-		err := mounter.FormatAndMount(ctx, diskNumber, stagingTargetPath, params.FsType, params.MntFlags)
+		err := mounter.FormatAndMount(ctx, diskNumber, stagingTargetPath, params.FsType, params.MntFlags,
+			!params.Ro)
 		if err != nil {
 			return nil, logger.LogNewErrorCodef(log, codes.Internal,
 				"error mounting volume. Parameters: %v err: %v", params, err)
