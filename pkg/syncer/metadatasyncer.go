@@ -2250,6 +2250,9 @@ func fetchPVs(ctx context.Context, metadataSyncer *metadataSyncInformer) (map[st
 }
 
 // fetchStorageClassToStoragePolicyMapping will fetch storageclass and returns mapping with storagepolicy id
+// getVolumeManager is a variable so that tests can make the workload reload fail to get the volume manager.
+var getVolumeManager = volumes.GetManager
+
 var fetchStorageClassToStoragePolicyMapping = func(ctx context.Context) (map[string]string, error) {
 	log := logger.GetLogger(ctx)
 	log.Debug("fetchStorageClassToStoragePolicyMapping: Fetching StorageClass and create mapping for storageclass" +
@@ -3297,15 +3300,28 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				}
 			}
 			vcenter.Config = newVCConfig
-			err := metadataSyncer.volumeManager.ResetManager(ctx, vcenter)
-			if err != nil {
+			// Nothing uses the new connection until ResetManager runs; log it out if the reload fails before
+			// that, so that a failed reload leaves no session open.
+			abandon := func() {
 				if configChanged {
-					// Nothing uses the new connection yet; log it out so that a failed reload leaves no
-					// session open.
 					if err := vcenter.Disconnect(ctx); err != nil {
 						log.Warnf("failed to log out of the new vCenter connection: %v", err)
 					}
 				}
+			}
+			// Get the volume manager before anything switches to the new instance. This is the last step that
+			// can fail without a way back: once ResetManager points the volume manager at vcenter, abandon would
+			// log out an instance that is in use, and once ReplaceVirtualCenterInstance has run, the instance it
+			// replaced is in no registry and nothing would log it out.
+			volumeManager, err := getVolumeManager(ctx, vcenter, nil, false, false, false,
+				metadataSyncer.clusterFlavor, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
+			if err != nil {
+				abandon()
+				return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
+			}
+			err = metadataSyncer.volumeManager.ResetManager(ctx, vcenter)
+			if err != nil {
+				abandon()
 				return logger.LogNewErrorf(log, "failed to reset volume manager. err=%v", err)
 			}
 			if configChanged {
@@ -3313,11 +3329,6 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				// by that host find it. The previous instance and host stay registered and connected until
 				// retire runs below.
 				retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, metadataSyncer.host)
-			}
-			volumeManager, err := volumes.GetManager(ctx, vcenter, nil, false, false, false,
-				metadataSyncer.clusterFlavor, cfg.Global.SupervisorID, cfg.Global.ClusterDistribution)
-			if err != nil {
-				return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 			}
 			metadataSyncer.volumeManager = volumeManager
 			storagepool.ResetVC(ctx, vcenter)

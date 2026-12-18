@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
+	cnsvolumeoperationrequest "sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
 )
 
 // ReloadConfiguration retrieves the process wide volume manager instance. If no test has created it yet, that
@@ -333,4 +334,32 @@ func TestWorkloadReloadConfigurationFailedSwitchOverKeepsPreviousHostRegistered(
 	assert.True(t, cnsvsphere.GetVirtualCenterManager(ctx).IsVirtualCenterRegistered(oldHost),
 		"the previous host must stay registered while the syncer still uses it")
 	assert.Equal(t, oldHost, e.syncer.host)
+}
+
+// TestWorkloadReloadConfigurationReconnectGetManagerFailureSwitchesNothing checks that when the volume manager
+// cannot be obtained, nothing has been switched yet: the volume manager is not pointed at the new instance, the
+// registry keeps the instance in use, and the new session is logged out.
+func TestWorkloadReloadConfigurationReconnectGetManagerFailureSwitchesNothing(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnv(t)
+	old, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	original := getVolumeManager
+	t.Cleanup(func() { getVolumeManager = original })
+	getVolumeManager = func(context.Context, *cnsvsphere.VirtualCenter,
+		cnsvolumeoperationrequest.VolumeOperationRequest, bool, bool, bool, cnstypes.CnsClusterFlavor,
+		string, string) (cnsvolumes.Manager, error) {
+		return nil, fmt.Errorf("get volume manager failed")
+	}
+	before := liveSessions(t, e.server)
+
+	require.Error(t, ReloadConfiguration(e.syncer, true))
+
+	assert.Empty(t, e.volMgr.resetVCs, "the volume manager must not be pointed at the new instance")
+	_, connected := old.ClientVersion()
+	assert.True(t, connected, "the instance still in use must stay connected")
+	assert.Equal(t, before, liveSessions(t, e.server), "the abandoned new session must be logged out")
+	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, e.vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, old, registered, "the registry must keep the instance still in use")
 }
