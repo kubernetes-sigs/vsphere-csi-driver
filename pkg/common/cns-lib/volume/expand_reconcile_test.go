@@ -22,7 +22,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	cnstypes "github.com/vmware/govmomi/cns/types"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -99,6 +101,73 @@ func TestExpandAlreadyAtRequestedSize(t *testing.T) {
 			require.NoError(t, err, status)
 			assert.Empty(t, store.stored, status)
 		}
+	})
+}
+
+// TestExpandAlreadyAtRequestedSizeReleasesReservation verifies that reconciling a stale in-progress
+// ExpandVolume record releases the quota reservation the record holds. On a Supervisor with the
+// stretched-supervisor FSS enabled the record carries QuotaDetails.Reserved, which the storage quota keeps
+// counting until the operation reaches a final state. The manager has no vCenter or CNS client here, so
+// the test also shows that no CNS ExtendVolume is attempted while the reservation is released.
+func TestExpandAlreadyAtRequestedSizeReleasesReservation(t *testing.T) {
+	const (
+		volumeID = "file:1234"
+		sizeMb   = int64(2048)
+	)
+	// The volume was 1024 Mb, so expanding to 2048 Mb reserved the 1024 Mb difference.
+	reservedBytes := 1024 * MbInBytes
+	newManager := func(store *recordingOperationStore) *defaultManager {
+		return &defaultManager{
+			idempotencyHandlingEnabled: true,
+			operationStore:             store,
+			clusterFlavor:              cnstypes.CnsClusterFlavorWorkload,
+		}
+	}
+	newParams := func(stretchedSupervisorFSS bool) *ExpandVolumeExtraParams {
+		return &ExpandVolumeExtraParams{
+			AlreadyAtRequestedSize:               true,
+			IsPodVMOnStretchSupervisorFSSEnabled: stretchedSupervisorFSS,
+			Capacity:                             resource.NewQuantity(1024*MbInBytes, resource.BinarySI),
+		}
+	}
+	newStore := func() *recordingOperationStore {
+		record := operationWithStatus(taskInvocationStatusInProgress, "")
+		record.QuotaDetails = &cnsvolumeoperationrequest.QuotaDetails{
+			Reserved: resource.NewQuantity(reservedBytes, resource.BinarySI),
+		}
+		return &recordingOperationStore{details: record}
+	}
+
+	t.Run("stale in-progress record is completed and its reservation released", func(t *testing.T) {
+		ctx := logger.NewContextWithLogger(context.Background())
+		store := newStore()
+		faultType, err := newManager(store).expandVolumeWithImprovedIdempotency(
+			ctx, nil, nil, volumeID, sizeMb, newParams(true), false)
+		require.NoError(t, err)
+		assert.Empty(t, faultType)
+		require.Len(t, store.stored, 1)
+		stored := store.stored[0]
+		assert.Equal(t, taskInvocationStatusSuccess, stored.OperationDetails.TaskStatus)
+		require.NotNil(t, stored.QuotaDetails)
+		require.NotNil(t, stored.QuotaDetails.Reserved)
+		assert.True(t, stored.QuotaDetails.Reserved.IsZero(),
+			"Reserved must be 0 once the operation is Success, got %s", stored.QuotaDetails.Reserved.String())
+	})
+
+	// Control: the reservation is only released when the stretched-supervisor FSS is on. This shows the case
+	// above passes because of the release logic, and not because Reserved was never set.
+	t.Run("reservation is left as it is when the stretched-supervisor FSS is off", func(t *testing.T) {
+		ctx := logger.NewContextWithLogger(context.Background())
+		store := newStore()
+		_, err := newManager(store).expandVolumeWithImprovedIdempotency(
+			ctx, nil, nil, volumeID, sizeMb, newParams(false), false)
+		require.NoError(t, err)
+		require.Len(t, store.stored, 1)
+		stored := store.stored[0]
+		assert.Equal(t, taskInvocationStatusSuccess, stored.OperationDetails.TaskStatus)
+		require.NotNil(t, stored.QuotaDetails)
+		require.NotNil(t, stored.QuotaDetails.Reserved)
+		assert.Equal(t, reservedBytes, stored.QuotaDetails.Reserved.Value())
 	})
 }
 
