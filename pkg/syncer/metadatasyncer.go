@@ -1113,6 +1113,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 				ctx, log = logger.GetNewContextWithLogger()
 				log.Infof("getVolumeHealthStatus is triggered")
 				csiGetVolumeHealthStatus(ctx, k8sClient, metadataSyncer)
+				if IsVsanFileVolumeServiceEnabled {
+					reclaimOrphanedFileVolumes(ctx, k8sClient, metadataSyncer)
+				}
 			}
 		}()
 		if IsPodVMOnStretchSupervisorFSSEnabled {

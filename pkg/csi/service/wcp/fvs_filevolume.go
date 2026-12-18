@@ -18,6 +18,7 @@ package wcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -477,6 +478,11 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 	fv := &fvv1alpha1.FileVolume{}
 	var exportPath, endpoint, fileStore string
 	err = wait.PollUntilContextTimeout(ctx, fvsWaitStep, fvsWaitMax, true, func(ctx context.Context) (bool, error) {
+		// Stop as soon as the PVC is deleted instead of waiting out fvsWaitMax: once it is gone the
+		// provisioner never creates a PV or calls DeleteVolume, so nothing else would reclaim the FileVolume.
+		if c.pvcIsGone(ctx, pvcNamespace, pvcName, pvcUID) {
+			return false, errFVSPVCGone
+		}
 		if err := c.fileVolumeClient.Get(ctx, ctrlclient.ObjectKey{Namespace: instanceNS, Name: fvName}, fv); err != nil {
 			return false, err
 		}
@@ -506,6 +512,18 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 		return true, nil
 	})
 	if err != nil {
+		// If the PVC was deleted while we waited (UBMCNS-2862) no retry or DeleteVolume will ever follow,
+		// so reclaim the FileVolume here. This also covers a wait cut short by cancellation or timeout,
+		// when the PVC was deleted in the same window.
+		if errors.Is(err, errFVSPVCGone) {
+			c.deleteAbandonedFileVolume(ctx, pvcNamespace, pvcName, pvcUID, instanceNS, fvName)
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Aborted,
+				"PVC %s/%s was deleted while waiting for FileVolume %s/%s; FileVolume reclaimed",
+				pvcNamespace, pvcName, instanceNS, fvName)
+		}
+		if c.pvcIsGone(context.WithoutCancel(ctx), pvcNamespace, pvcName, pvcUID) {
+			c.deleteAbandonedFileVolume(ctx, pvcNamespace, pvcName, pvcUID, instanceNS, fvName)
+		}
 		return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.DeadlineExceeded,
 			"timeout or error waiting for FileVolume %s/%s to become Ready with export path and endpoint: %v",
 			instanceNS, fvName, err)
@@ -537,6 +555,57 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 	resp.Volume.AccessibleTopology = topo
 
 	return resp, "", nil
+}
+
+// errFVSPVCGone is returned from the CreateVolume wait loop when the PVC being provisioned was deleted.
+var errFVSPVCGone = errors.New("PVC was deleted while waiting for FileVolume")
+
+// fvsCleanupTimeout bounds the best-effort cleanup done after a failed CreateVolume wait. It runs on a
+// fresh context because the RPC context is typically already cancelled when the provisioner gave up.
+var fvsCleanupTimeout = 30 * time.Second
+
+// pvcIsGone reports whether the PVC no longer exists, or exists with a different UID (deleted and recreated
+// under the same name). It uses a live GET, so a lagging cache can never cause a false positive, and any
+// other error is treated as "not gone" so a transient API failure never deletes a FileVolume.
+func (c *controller) pvcIsGone(ctx context.Context, pvcNamespace, pvcName, pvcUID string) bool {
+	if c.k8sClient == nil {
+		return false
+	}
+	pvc, err := c.k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName, metav1.GetOptions{})
+	if err != nil {
+		return apierrors.IsNotFound(err)
+	}
+	return string(pvc.UID) != pvcUID
+}
+
+// deleteAbandonedFileVolume deletes the FileVolume created for a PVC that no longer exists. The delete is
+// fenced by the FileVolume's UID and its spec.pvcUID. Errors are logged, never returned: the periodic orphan
+// reclaim in the syncer is the backstop.
+func (c *controller) deleteAbandonedFileVolume(ctx context.Context, pvcNamespace, pvcName, pvcUID,
+	instanceNS, fvName string) {
+	log := logger.GetLogger(ctx)
+	if c.fileVolumeClient == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fvsCleanupTimeout)
+	defer cancel()
+
+	fv := &fvv1alpha1.FileVolume{}
+	if err := c.fileVolumeClient.Get(cctx, ctrlclient.ObjectKey{Namespace: instanceNS, Name: fvName}, fv); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Warnf("failed to get FileVolume %s/%s for cleanup: %v", instanceNS, fvName, err)
+		}
+		return
+	}
+	if fv.Spec.PvcUID != pvcUID {
+		return
+	}
+	log.Infof("PVC %s/%s (UID %s) is gone; deleting abandoned FileVolume %s/%s",
+		pvcNamespace, pvcName, pvcUID, instanceNS, fvName)
+	if err := c.fileVolumeClient.Delete(cctx, fv, ctrlclient.Preconditions{UID: &fv.UID}); err != nil &&
+		!apierrors.IsNotFound(err) {
+		log.Warnf("failed to delete abandoned FileVolume %s/%s: %v", instanceNS, fvName, err)
+	}
 }
 
 // deleteFileVolumeViaFVS reclaims a file volume by deleting the FileVolume CR backing the supplied

@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -1489,6 +1490,9 @@ func TestCreateFileVolumeViaFVS_ErrorPhasePropagatesCondition(t *testing.T) {
 	pvcUID := "cccccccc-cccc-cccc-cccc-cccccccccccc"
 
 	k8s := k8sfake.NewClientset(
+		&v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-pvc", Namespace: "pvc-ns", UID: types.UID(pvcUID)},
+		},
 		&v1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "pvc-ns",
@@ -1577,6 +1581,9 @@ func newFileStoreTestController(t *testing.T, pvcUID string,
 	sameVPCPath := "/orgs/default/projects/default/vpcs/same-vpc"
 
 	k8s := k8sfake.NewClientset(
+		&v1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-pvc", Namespace: "pvc-ns", UID: types.UID(pvcUID)},
+		},
 		&v1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "pvc-ns",
@@ -1760,5 +1767,54 @@ func TestReservedFVSStorageClassGuard(t *testing.T) {
 		require.False(t, useFVS, "sc=%s: with FSS disabled the guard must reject by hitting the reserved-SC branch", sc)
 		require.True(t, isVsanFileServicePolicyStorageClass(sc),
 			"sc=%s: reserved-SC predicate must remain true so the guard rejects rather than falling through", sc)
+	}
+}
+
+// TestCreateFileVolumeViaFVS_TimeoutCleanup verifies UBMCNS-2862: when the wait for Ready fails, the
+// FileVolume is deleted if its PVC is gone and kept if the PVC still exists (so the retry can reuse it).
+func TestCreateFileVolumeViaFVS_TimeoutCleanup(t *testing.T) {
+	const pvcUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	for _, tc := range []struct {
+		name     string
+		pvc      *v1.PersistentVolumeClaim
+		wantKept bool
+	}{
+		{name: "PVC deleted: FileVolume reclaimed", pvc: nil, wantKept: false},
+		{name: "PVC recreated with new UID: FileVolume reclaimed",
+			pvc: &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "my-pvc", Namespace: "pvc-ns", UID: "other-uid"}}, wantKept: false},
+		{name: "PVC still exists: FileVolume kept",
+			pvc: &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "my-pvc", Namespace: "pvc-ns", UID: pvcUID}}, wantKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastFVSWait(t)
+			// Pending FileVolume (no status phase): the wait times out.
+			existing := &fvv1alpha1.FileVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: pvcUID, Namespace: "inst-ns", UID: "fv-uid"},
+				Spec:       fvv1alpha1.FileVolumeSpec{PvcUID: pvcUID},
+			}
+			c, req := newFileStoreTestController(t, pvcUID, existing)
+			// The fixture seeds a PVC with the matching UID; replace it per case.
+			require.NoError(t, c.k8sClient.CoreV1().PersistentVolumeClaims("pvc-ns").Delete(
+				context.Background(), "my-pvc", metav1.DeleteOptions{}))
+			if tc.pvc != nil {
+				_, err := c.k8sClient.CoreV1().PersistentVolumeClaims("pvc-ns").Create(
+					context.Background(), tc.pvc, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			resp, _, err := c.createFileVolumeViaFVS(context.Background(), req)
+			require.Nil(t, resp)
+			require.Error(t, err)
+
+			getErr := c.fileVolumeClient.Get(context.Background(),
+				ctrlclient.ObjectKey{Namespace: "inst-ns", Name: pvcUID}, &fvv1alpha1.FileVolume{})
+			if tc.wantKept {
+				require.NoError(t, getErr)
+			} else {
+				require.True(t, apierrors.IsNotFound(getErr), "FileVolume should be deleted, got %v", getErr)
+			}
+		})
 	}
 }
