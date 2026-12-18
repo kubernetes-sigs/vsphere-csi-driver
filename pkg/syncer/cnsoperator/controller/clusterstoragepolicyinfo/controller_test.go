@@ -4666,11 +4666,11 @@ func datastoresForCluster(t *testing.T, ctx context.Context, vc *cnsvsphere.Virt
 	return datastores
 }
 
-// --- fetchESXi91HostsForDatastore tests -----------------------------------------------
+// --- fetchHostsForDatastore tests -----------------------------------------------
 
-// TestFetchESXi91HostsForDatastore_AllOldHosts verifies that no hosts are returned
-// when all mounting hosts run ESXi older than 9.1.
-func TestFetchESXi91HostsForDatastore_AllOldHosts(t *testing.T) {
+// TestFetchHostsForDatastore_AllOldHosts verifies that all hosts are returned, none flagged
+// ESXi 9.1+, when all mounting hosts run ESXi older than 9.1.
+func TestFetchHostsForDatastore_AllOldHosts(t *testing.T) {
 	ctx, vc, model, stop := setupLCSim(t, 1, 2)
 	defer stop()
 
@@ -4686,14 +4686,17 @@ func TestFetchESXi91HostsForDatastore_AllOldHosts(t *testing.T) {
 	ds := dsInfoFromSim(vc.Client, dsRef)
 	pc := property.DefaultCollector(vc.Client.Client)
 
-	hosts, err := fetchESXi91HostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
+	hosts, err := fetchHostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
 	require.NoError(t, err)
-	assert.Empty(t, hosts, "no ESXi 9.1+ hosts should be returned when all hosts run 7.0")
+	assert.Len(t, hosts, len(hostRefsInCluster(model, clusterRef)))
+	for _, h := range hosts {
+		assert.False(t, h.IsESXi91, "host %s runs 7.0", h.Host.Value)
+	}
 }
 
-// TestFetchESXi91HostsForDatastore_MixedVersions verifies that only ESXi 9.1+ hosts
-// are returned when the datastore is mounted by a mix of host versions.
-func TestFetchESXi91HostsForDatastore_MixedVersions(t *testing.T) {
+// TestFetchHostsForDatastore_MixedVersions verifies that all hosts are returned with the correct
+// ESXi 9.1+ flag when the datastore is mounted by a mix of host versions.
+func TestFetchHostsForDatastore_MixedVersions(t *testing.T) {
 	ctx, vc, model, stop := setupLCSim(t, 1, 2)
 	defer stop()
 
@@ -4710,15 +4713,17 @@ func TestFetchESXi91HostsForDatastore_MixedVersions(t *testing.T) {
 	ds := dsInfoFromSim(vc.Client, dsRef)
 	pc := property.DefaultCollector(vc.Client.Client)
 
-	hosts, err := fetchESXi91HostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
+	hosts, err := fetchHostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
 	require.NoError(t, err)
-	require.Len(t, hosts, 1, "only the 9.1+ host should be returned")
-	assert.Equal(t, hostRefs[0].Value, hosts[0].Host.Value)
+	require.Len(t, hosts, 2)
+	for _, h := range hosts {
+		assert.Equal(t, h.Host.Value == hostRefs[0].Value, h.IsESXi91, "host %s", h.Host.Value)
+	}
 }
 
-// TestFetchESXi91HostsForDatastore_AllESXi91 verifies that all mounting hosts are
+// TestFetchHostsForDatastore_AllESXi91 verifies that all mounting hosts are
 // returned when every host runs ESXi 9.1+.
-func TestFetchESXi91HostsForDatastore_AllESXi91(t *testing.T) {
+func TestFetchHostsForDatastore_AllESXi91(t *testing.T) {
 	ctx, vc, model, stop := setupLCSim(t, 1, 2)
 	defer stop()
 
@@ -4735,7 +4740,7 @@ func TestFetchESXi91HostsForDatastore_AllESXi91(t *testing.T) {
 	ds := dsInfoFromSim(vc.Client, dsRef)
 	pc := property.DefaultCollector(vc.Client.Client)
 
-	hosts, err := fetchESXi91HostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
+	hosts, err := fetchHostsForDatastore(ctx, pc, ds, make(map[string]*hostClusterRef))
 	require.NoError(t, err)
 	assert.Len(t, hosts, len(hostRefs), "all ESXi 9.1+ hosts should be returned")
 }
@@ -4764,6 +4769,29 @@ func TestCheckLinkedClone_SingleZoneAllHostsESXi91(t *testing.T) {
 	assert.Equal(t, []string{"zone-a"}, lc,
 		"zone-a should support LC when its datastore is mounted only by ESXi 9.1+ hosts")
 	assert.NotEmpty(t, perZone["zone-a"])
+}
+
+// TestCheckLinkedClone_MixedVersionsInZoneNotSupported verifies that a zone with both ESXi 9.1+
+// and older hosts does not support LC: every host in the zone must be ESXi 9.1+.
+func TestCheckLinkedClone_MixedVersionsInZoneNotSupported(t *testing.T) {
+	ctx, vc, model, stop := setupLCSim(t, 1, 2)
+	defer stop()
+
+	clusterRef := model.Map().All("ClusterComputeResource")[0].Reference()
+	hostRefs := hostRefsInCluster(model, clusterRef)
+	require.GreaterOrEqual(t, len(hostRefs), 2)
+	setHostESXiVersion(model, hostRefs[0], "9.1.0")
+	setHostESXiVersion(model, hostRefs[1], "7.0.3")
+
+	clusterDS := datastoresForCluster(t, ctx, vc, model, clusterRef)
+	require.NotEmpty(t, clusterDS)
+	zoneCompatibleDS := map[string][]*cnsvsphere.DatastoreInfo{"zone-a": clusterDS}
+	zoneClusters := map[string][]string{"zone-a": {clusterRef.Value}}
+
+	lc, perZone, err := checkLinkedClone(ctx, vc, "test-policy", zoneCompatibleDS, zoneClusters)
+	require.NoError(t, err)
+	assert.Empty(t, lc, "a zone with any pre-9.1 host must not support LC")
+	assert.Empty(t, perZone["zone-a"])
 }
 
 // TestCheckLinkedClone_OneZoneMissingESXi91Host verifies that only the zone with a qualifying
