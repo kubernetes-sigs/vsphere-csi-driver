@@ -55,11 +55,13 @@ type doneChecker interface {
 	IsDone(ctx context.Context) bool
 }
 
-// isFeatureOn reports whether the attached-disk snapshot protection capability is on. The feature
-// needs batch attach, so it counts as on only when the shared disk FSS is on too.
+// isFeatureOn reports whether attached-disk snapshot protection is on: the capability and the
+// attached-volume-snapshot-protection FSS. The feature needs batch attach, so it counts as on only
+// when the shared disk FSS is on too.
 func isFeatureOn(ctx context.Context) bool {
 	orch := commonco.ContainerOrchestratorUtility
 	return orch.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
+		orch.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection) &&
 		orch.IsFSSEnabled(ctx, common.SharedDiskFss)
 }
 
@@ -196,8 +198,9 @@ func shouldRegisterIndexes(ctx context.Context, clusterFlavor cnstypes.CnsCluste
 		return false
 	}
 	if !capabilityOn {
-		log.Infof("Not registering the attach-state backfill indexes: capability %s or %s is off",
-			common.SupportsAttachedDiskSnapshotProtection, common.SharedDiskFss)
+		log.Infof("Not registering the attach-state backfill indexes: capability %s or FSS %s or %s is off",
+			common.SupportsAttachedDiskSnapshotProtection, common.AttachedVolumeSnapshotProtection,
+			common.SharedDiskFss)
 		return false
 	}
 	if done != nil && done.IsDone(ctx) {

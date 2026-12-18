@@ -178,7 +178,8 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	// matters only when the capability is on. If the capability gets enabled at a later point, the
 	// container is restarted and the client is created then.
 	var snapshotClient snapclientset.Interface
-	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) {
+	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection) {
 		snapshotClient, err = k8s.NewSnapshotterClient(ctx)
 		if err != nil {
 			log.Errorf("Creating snapshot client failed. Err: %v", err)
@@ -186,8 +187,8 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		}
 		log.Info("Created the VolumeSnapshotContent client for snapshot marker checks")
 	} else {
-		log.Infof("Not creating the VolumeSnapshotContent client as the %s capability is not enabled",
-			common.SupportsAttachedDiskSnapshotProtection)
+		log.Infof("Not creating the VolumeSnapshotContent client as the %s capability or the %s FSS is not enabled",
+			common.SupportsAttachedDiskSnapshotProtection, common.AttachedVolumeSnapshotProtection)
 	}
 
 	recorder := eventBroadcaster.NewRecorder(mgr.GetScheme(), v1.EventSource{Component: cnsoperatorapis.GroupName})
@@ -253,8 +254,9 @@ type Reconciler struct {
 	// cryptoClient is used to tell whether the storage policy backing a PVC's volume encrypts.
 	cryptoClient crypto.Client
 	// snapshotClient reads VolumeSnapshotContents to tell whether a snapshot marker on a PVC is still
-	// live. It is nil when the supports_attached_disk_snapshot_protection capability is off. The syncer
-	// restarts when the capability turns on, so the value never changes while the process runs.
+	// live. It is nil when the supports_attached_disk_snapshot_protection capability or the
+	// attached-volume-snapshot-protection FSS is off. The syncer restarts when the capability turns on and
+	// the FSS takes effect on restart, so the value never changes while the process runs.
 	snapshotClient snapclientset.Interface
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
