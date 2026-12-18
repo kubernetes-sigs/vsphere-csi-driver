@@ -254,6 +254,39 @@ func TestParsePolicySyncHintRejectsUnusableHints(t *testing.T) {
 	}
 }
 
+func TestPolicySyncGuestIntent(t *testing.T) {
+	intent := PolicySyncGuestIntent{
+		SweepUID: "sweep", ItemUID: "item", GuestClusterID: "guest", GuestPVUID: "pv",
+		GuestPVCNamespace: "ns", GuestPVCName: "data", GuestPVCUID: "claim",
+		GuestPVCResourceVersion: "opaque", TargetVAC: "new", TargetVACUID: "class",
+	}
+	raw, err := MarshalPolicySyncGuestIntent(intent)
+	require.NoError(t, err)
+	got, err := ParsePolicySyncGuestIntent(raw)
+	require.NoError(t, err)
+	intent.Version = PolicySyncPayloadVersion
+	assert.Equal(t, intent, *got)
+
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal([]byte(raw), &fields))
+	require.NotContains(t, fields, "previousVAC")
+	for key, value := range fields {
+		fields[key] = nil
+		incomplete, err := json.Marshal(fields)
+		require.NoError(t, err)
+		_, err = ParsePolicySyncGuestIntent(string(incomplete))
+		assert.Error(t, err, "missing %s", key)
+		fields[key] = value
+	}
+	for _, invalid := range []string{"", "{", "null", strings.Replace(raw, `"version":1`, `"version":2`, 1)} {
+		_, err := ParsePolicySyncGuestIntent(invalid)
+		assert.Error(t, err)
+	}
+	intent.GuestPVCResourceVersion = ""
+	_, err = MarshalPolicySyncGuestIntent(intent)
+	assert.Error(t, err)
+}
+
 func TestPolicySyncResultRoundTrip(t *testing.T) {
 	result := PolicySyncResult{
 		SweepUID: "9b2f0c3e", State: PolicySyncResultFailed, GuestPVCNamespace: "app-ns", GuestPVCName: "data.db-0",

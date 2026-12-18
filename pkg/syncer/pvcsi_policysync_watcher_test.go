@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
@@ -152,7 +153,7 @@ func newGuestPolicySyncFixture(t *testing.T) *guestPolicySyncFixture {
 
 func testPolicySyncVAC(name, supervisorVAC string) *storagev1.VolumeAttributesClass {
 	return &storagev1.VolumeAttributesClass{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: k8stypes.UID(name + "-uid")},
 		DriverName: common.VSphereCSIDriverName,
 		Parameters: map[string]string{"svVolumeAttributesClass": supervisorVAC},
 	}
@@ -167,9 +168,7 @@ func (f *guestPolicySyncFixture) guestPVC(t *testing.T) *corev1.PersistentVolume
 
 func (f *guestPolicySyncFixture) result(t *testing.T) *policysync.PolicySyncResult {
 	t.Helper()
-	pvc, err := f.supervisor.CoreV1().PersistentVolumeClaims(f.backing.Namespace).
-		Get(t.Context(), f.backing.Name, metav1.GetOptions{})
-	require.NoError(t, err)
+	pvc := f.backingPVC(t)
 	assert.Equal(t, "old", ptr.Deref(pvc.Spec.VolumeAttributesClassName, ""))
 	assert.Equal(t, "yes", pvc.Annotations["keep"])
 	raw := pvc.Annotations[common.AnnPolicySyncResult]
@@ -212,7 +211,7 @@ func TestGuestPolicySyncAppliesOnceAndReportsInfeasible(t *testing.T) {
 	updated, err := claims.UpdateStatus(t.Context(), updated, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
-	assert.Equal(t, 1, countPolicySyncPVCPatches(f.supervisor.Actions()), "ignore Infeasible for a different VAC")
+	assert.Equal(t, 2, countPolicySyncPVCPatches(f.supervisor.Actions()), "ignore Infeasible for a different VAC")
 
 	f.item.Status.State = policysync.VolumeSyncStateInProgress
 	require.NoError(t, f.cns.Update(t.Context(), f.item))
@@ -233,7 +232,7 @@ func TestGuestPolicySyncAppliesOnceAndReportsInfeasible(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
 	assert.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
-	assert.Equal(t, 2, countPolicySyncPVCPatches(f.supervisor.Actions()))
+	assert.Equal(t, 3, countPolicySyncPVCPatches(f.supervisor.Actions()))
 }
 
 func TestGuestPolicySyncRequiresActiveRequest(t *testing.T) {
@@ -468,6 +467,9 @@ func TestGuestPolicySyncResultDoesNotFollowReplacedHint(t *testing.T) {
 			assert.Equal(t, f.backing.ResourceVersion, patch.Metadata.ResourceVersion)
 			assert.Equal(t, f.backing.UID, patch.Metadata.UID)
 			assert.Empty(t, patch.Spec)
+			if patch.Metadata.Annotations[common.AnnPolicySyncResult] == "" {
+				return false, nil, nil
+			}
 			replacement := f.backing.DeepCopy()
 			replacement.ResourceVersion = "43"
 			replacement.Annotations[common.AnnPolicySyncTarget] = `{"version":1,"sweepUID":"replacement","targetVAC":"new"}`
@@ -479,7 +481,7 @@ func TestGuestPolicySyncResultDoesNotFollowReplacedHint(t *testing.T) {
 	require.True(t, apierrors.IsConflict(f.w.reconcile(t.Context(), f.backing.Name)))
 	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
 	assert.Nil(t, f.result(t))
-	assert.Equal(t, 1, countPolicySyncPVCPatches(f.supervisor.Actions()))
+	assert.Equal(t, 2, countPolicySyncPVCPatches(f.supervisor.Actions()))
 	assert.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
 }
 
@@ -521,7 +523,7 @@ func TestGuestPolicySyncInformerStartupAndRestart(t *testing.T) {
 	assert.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
 	factory.Start(t.Context().Done())
 	require.Eventually(t, func() bool {
-		return countPolicySyncPVCPatches(f.supervisor.Actions()) >= 1
+		return countPolicySyncPVCPatches(f.supervisor.Actions()) >= 2
 	}, 5*time.Second, 10*time.Millisecond)
 	stop()
 
@@ -543,7 +545,7 @@ func TestGuestPolicySyncInformerStartupAndRestart(t *testing.T) {
 	_, err := f.guest.CoreV1().PersistentVolumeClaims(pvc.Namespace).UpdateStatus(t.Context(), pvc, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		return countPolicySyncPVCPatches(f.supervisor.Actions()) == 2
+		return countPolicySyncPVCPatches(f.supervisor.Actions()) == 3
 	}, 5*time.Second, 10*time.Millisecond)
 	stop()
 	assert.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
@@ -586,9 +588,9 @@ func TestGuestPolicySyncClassReplacedDuringPVScan(t *testing.T) {
 		require.NoError(t, f.guest.Tracker().Create(resource, replacement, ""))
 		return false, nil, nil
 	})
-	require.ErrorContains(t, f.w.reconcile(t.Context(), f.backing.Name), "changed before policy sync patch")
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
 	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
-	require.Nil(t, f.result(t))
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
 }
 
 func TestGuestPolicySyncFastPathWithAlias(t *testing.T) {
@@ -800,7 +802,7 @@ func TestGuestPolicySyncStartupReloadAndSharedShutdown(t *testing.T) {
 	})
 	defer stop()
 	require.Eventually(t, func() bool {
-		return countPolicySyncPVCPatches(f.supervisor.Actions()) == 1
+		return countPolicySyncPVCPatches(f.supervisor.Actions()) == 2
 	}, 5*time.Second, 10*time.Millisecond)
 
 	replacement := kubefake.NewClientset(f.backing.DeepCopy())
@@ -809,7 +811,7 @@ func TestGuestPolicySyncStartupReloadAndSharedShutdown(t *testing.T) {
 		syncer.replaceGuestSupervisorClients(replacement, f.cns)
 	}()
 	require.Eventually(t, func() bool {
-		return countPolicySyncPVCPatches(replacement.Actions()) == 1
+		return countPolicySyncPVCPatches(replacement.Actions()) == 2
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
 	stopShared()
@@ -868,6 +870,7 @@ func TestGuestPolicySyncChecksVACAfterPatch(t *testing.T) {
 func TestGuestPolicySyncRechecksNewSupervisorMigration(t *testing.T) {
 	f := newGuestPolicySyncFixture(t)
 	f.guest.PrependReactor("list", "volumeattachments", func(clienttesting.Action) (bool, runtime.Object, error) {
+		f.backing = f.backingPVC(t)
 		f.backing.Annotations[common.AnnMigrationCRName] = "unrelated-migration"
 		updatePolicySyncBackingClaim(t, f)
 		return false, nil, nil

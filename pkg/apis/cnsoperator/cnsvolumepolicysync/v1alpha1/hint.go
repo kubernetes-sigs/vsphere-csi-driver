@@ -30,11 +30,11 @@ import (
 // The Supervisor PVC behind a VKS guest PVC is the channel between the Supervisor sweep and the
 // pvCSI syncer of the VKS cluster. The sweep writes a hint (annotation
 // common.AnnPolicySyncTarget, plus the label common.LabelPolicySyncPending so pvCSI can run one
-// cheap filtered watch). pvCSI applies it to the guest PVC and writes a result (annotation
-// common.AnnPolicySyncResult). The two payloads below are the JSON values of those annotations.
+// cheap filtered watch). pvCSI records its intent (common.AnnPolicySyncGuestIntent) before
+// applying the hint to the guest PVC and reporting a result (common.AnnPolicySyncResult).
 
 const (
-	// PolicySyncPayloadVersion is the version of the hint and result payloads. A pvCSI that
+	// PolicySyncPayloadVersion is the version of the hint, guest intent and result payloads. A pvCSI that
 	// sees a hint version it does not know reports Failed / InvalidSupervisorHint if
 	// ParsePolicySyncHint returns a sweepUID along with the error.
 	PolicySyncPayloadVersion = 1
@@ -64,6 +64,26 @@ type PolicySyncHint struct {
 	StoragePolicyID     string      `json:"storagePolicyID,omitempty"`
 	FromStoragePolicyID string      `json:"fromStoragePolicyID,omitempty"`
 	Time                metav1.Time `json:"time"`
+}
+
+// PolicySyncGuestIntent binds a hint to the guest objects seen before the first patch.
+// Both VAC names are guest names. PreviousVAC equals TargetVAC when the guest already
+// requested the target. The intent survives result updates and is never an acknowledgement.
+//
+// +kubebuilder:object:generate=false
+type PolicySyncGuestIntent struct {
+	Version                 int    `json:"version"`
+	SweepUID                string `json:"sweepUID"`
+	ItemUID                 string `json:"itemUID"`
+	GuestClusterID          string `json:"guestClusterID"`
+	GuestPVUID              string `json:"guestPVUID"`
+	GuestPVCNamespace       string `json:"guestPVCNamespace"`
+	GuestPVCName            string `json:"guestPVCName"`
+	GuestPVCUID             string `json:"guestPVCUID"`
+	GuestPVCResourceVersion string `json:"guestPVCResourceVersion"`
+	PreviousVAC             string `json:"previousVAC,omitempty"`
+	TargetVAC               string `json:"targetVAC"`
+	TargetVACUID            string `json:"targetVACUID"`
 }
 
 // PolicySyncResultState is the state a pvCSI result reports.
@@ -135,6 +155,41 @@ func ParsePolicySyncHint(value string) (*PolicySyncHint, error) {
 		return h, fmt.Errorf("policy sync hint must carry sweepUID and targetVAC")
 	}
 	return h, nil
+}
+
+func (i PolicySyncGuestIntent) validate() error {
+	if i.Version != PolicySyncPayloadVersion {
+		return fmt.Errorf("unsupported policy sync guest intent version %d", i.Version)
+	}
+	if i.SweepUID == "" || i.ItemUID == "" || i.GuestClusterID == "" || i.GuestPVUID == "" ||
+		i.GuestPVCNamespace == "" || i.GuestPVCName == "" || i.GuestPVCUID == "" ||
+		i.GuestPVCResourceVersion == "" || i.TargetVAC == "" || i.TargetVACUID == "" {
+		return errors.New("incomplete policy sync guest intent")
+	}
+	return nil
+}
+
+// MarshalPolicySyncGuestIntent refuses to persist an intent without all patch preconditions.
+func MarshalPolicySyncGuestIntent(i PolicySyncGuestIntent) (string, error) {
+	i.Version = PolicySyncPayloadVersion
+	if err := i.validate(); err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(i)
+	return string(b), err
+}
+
+// ParsePolicySyncGuestIntent checks the payload. The caller must also match it against
+// the live request, guest binding and target class before using it.
+func ParsePolicySyncGuestIntent(value string) (*PolicySyncGuestIntent, error) {
+	var i PolicySyncGuestIntent
+	if err := json.Unmarshal([]byte(value), &i); err != nil {
+		return nil, fmt.Errorf("invalid policy sync guest intent: %w", err)
+	}
+	if err := i.validate(); err != nil {
+		return nil, err
+	}
+	return &i, nil
 }
 
 // MarshalPolicySyncResult returns the annotation value for a result. The version is always set.

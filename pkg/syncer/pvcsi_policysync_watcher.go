@@ -422,7 +422,12 @@ func (w *guestPolicySyncWatcher) readRequest(ctx context.Context, name string) (
 	return &guestPolicySyncRequest{pvc: pvc, hint: hint, hintError: hintErr, item: item}, nil
 }
 
-func (r *guestPolicySyncRequest) sameHint(other *guestPolicySyncRequest) bool {
-	return other != nil && r.pvc.UID == other.pvc.UID && r.item.UID == other.item.UID &&
+func (r *guestPolicySyncRequest) sameRequest(other *guestPolicySyncRequest) bool {
+	if other == nil || r.pvc.UID != other.pvc.UID || r.item.UID != other.item.UID {
+		return false
+	}
+	intent, exists := r.pvc.Annotations[common.AnnPolicySyncGuestIntent]
+	liveIntent, liveExists := other.pvc.Annotations[common.AnnPolicySyncGuestIntent]
+	return exists == liveExists && intent == liveIntent &&
 		r.pvc.Annotations[common.AnnPolicySyncTarget] == other.pvc.Annotations[common.AnnPolicySyncTarget]
 }

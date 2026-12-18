@@ -61,7 +61,11 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, name string) err
 	if err != nil {
 		return err
 	}
-	if previous != nil && (!guestResultMatchesClaim(previous, pvc)) {
+	intent, err := request.guestIntent(pv, pvc)
+	if err != nil {
+		return w.reportFailure(ctx, request, nil, policysync.ReasonStaleSupervisorHint, err.Error())
+	}
+	if previous != nil && !guestResultMatchesClaim(previous, pvc) {
 		return w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint,
 			"guest claim changed after pvCSI reported Applied")
 	}
@@ -83,40 +87,66 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, name string) err
 		return err
 	}
 	currentMapping := guestPolicySyncVACMapping(currentClass)
-	if currentMapping == request.hint.TargetVAC {
-		if previous == nil {
-			pvc, err = w.recheckGuestBinding(ctx, request, pv, pvc)
-			if err != nil || pvc == nil {
-				return err
-			}
+	atTarget := currentMapping == request.hint.TargetVAC
+	target := currentClass
+	if !atTarget {
+		if processed || request.item.Status.State == policysync.VolumeSyncStateInProgress {
+			return w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint,
+				"guest PVC no longer requests a VAC that maps to the target")
 		}
-		return w.reportGuestVAC(ctx, request, pvc, currentClass)
+		// Even a metadata-only edit could hide a successful patch followed by a
+		// tenant revert. Never refresh the original guest patch precondition.
+		if intent != nil && (intent.GuestPVCResourceVersion != pvc.ResourceVersion ||
+			intent.PreviousVAC != currentVAC || intent.PreviousVAC == intent.TargetVAC) {
+			return w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint,
+				"guest PVC changed after pvCSI recorded its intent")
+		}
+		if pvc.Status.ModifyVolumeStatus != nil || crypto.IsVACChangePending(pvc) ||
+			(currentVAC != "" && (currentMapping == "" || currentMapping != request.hint.PreviousVAC)) {
+			return w.reportFailure(ctx, request, pvc, policysync.ReasonModifyInProgress,
+				"guest PVC has a pending VAC change or requests an unrelated VAC")
+		}
+		if request.hasConflictingModification() {
+			return w.reportFailure(ctx, request, pvc, policysync.ReasonModifyInProgress,
+				"Supervisor PVC has a conflicting modification or migration")
+		}
+
+		selection, err := w.vacLists.read(ctx, request.hint.TargetVAC, w.listGuestVACs)
+		if err != nil {
+			return err
+		}
+		if selection.reason != "" {
+			reason := selection.reason
+			if intent != nil {
+				reason = policysync.ReasonStaleSupervisorHint
+			}
+			return w.reportFailure(ctx, request, pvc, reason,
+				fmt.Sprintf("cannot select a guest VAC mapping to Supervisor VAC %q", request.hint.TargetVAC))
+		}
+		target = selection.vac
 	}
-	if processed || request.item.Status.State == policysync.VolumeSyncStateInProgress {
+
+	if intent != nil && (intent.TargetVAC != target.Name || intent.TargetVACUID != string(target.UID)) {
 		return w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint,
-			"guest PVC no longer requests a VAC that maps to the target")
+			"guest VAC no longer matches the policy sync intent")
 	}
-	if pvc.Status.ModifyVolumeStatus != nil || crypto.IsVACChangePending(pvc) ||
-		(currentVAC != "" && (currentMapping == "" || currentMapping != request.hint.PreviousVAC)) {
-		return w.reportFailure(ctx, request, pvc, policysync.ReasonModifyInProgress,
-			"guest PVC has a pending VAC change or requests an unrelated VAC")
+	// Pin an already requested target too. If delivery of Applied fails and the
+	// tenant reverts it, this observation must never turn into a new patch.
+	if intent == nil && previous == nil && request.item.Status.State == policysync.VolumeSyncStateAwaitingGuest {
+		if err := w.recordGuestIntent(ctx, request, pv, pvc, target); err != nil {
+			return err
+		}
 	}
-
-	if request.hasConflictingModification() {
-		return w.reportFailure(ctx, request, pvc, policysync.ReasonModifyInProgress,
-			"Supervisor PVC has a conflicting modification or migration")
+	if !atTarget {
+		return w.patchGuestVAC(ctx, request, pv, pvc, target)
 	}
-
-	selection, err := w.vacLists.read(ctx, request.hint.TargetVAC, w.listGuestVACs)
-	if err != nil {
-		return err
+	if previous == nil {
+		pvc, err = w.recheckGuestBinding(ctx, request, pv, pvc)
+		if err != nil || pvc == nil {
+			return err
+		}
 	}
-	target, reason := selection.vac, selection.reason
-	if reason != "" {
-		return w.reportFailure(ctx, request, pvc, reason,
-			fmt.Sprintf("cannot select a guest VAC mapping to Supervisor VAC %q", request.hint.TargetVAC))
-	}
-	return w.patchGuestVAC(ctx, request, pv, pvc, target)
+	return w.reportGuestVAC(ctx, request, pvc, target)
 }
 
 func (r *guestPolicySyncRequest) hasExpectedVAC() bool {
@@ -344,11 +374,12 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 		return w.reportFailure(ctx, request, livePVC, policysync.ReasonAttached, "guest PV has a VolumeAttachment")
 	}
 	live, err := w.readRequest(ctx, request.pvc.Name)
-	if err != nil || !request.sameHint(live) {
+	if err != nil || !request.sameRequest(live) {
 		return err
 	}
 	old, malformed := live.result()
 	if live.hintError != nil || !live.hasExpectedVAC() || old != nil || malformed ||
+		live.pvc.Annotations[common.AnnPolicySyncGuestIntent] == "" ||
 		live.item.Status.State != policysync.VolumeSyncStateAwaitingGuest {
 		return nil
 	}
@@ -362,8 +393,8 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 		return err
 	}
 	if !matches {
-		// Resolve the target again on retry. No patch has been issued.
-		return fmt.Errorf("guest VAC %q changed before policy sync patch", target.Name)
+		return w.writeResult(ctx, live, livePVC, policysync.PolicySyncResultFailed, policysync.ReasonStaleSupervisorHint,
+			"guest VAC changed before policy sync patch")
 	}
 
 	patch, err := guestPolicySyncPVCPatch(livePVC, map[string]string{
@@ -415,7 +446,7 @@ func (w *guestPolicySyncWatcher) reportGuestVAC(ctx context.Context, request *gu
 		return nil
 	}
 	live, err := w.readRequest(ctx, request.pvc.Name)
-	if err != nil || !request.sameHint(live) {
+	if err != nil || !request.sameRequest(live) {
 		return err
 	}
 	if live.hintError != nil || !live.hasExpectedVAC() {
@@ -457,7 +488,7 @@ func isPermanentGuestWebhookDenial(err error) bool {
 func (w *guestPolicySyncWatcher) reportFailure(ctx context.Context, request *guestPolicySyncRequest,
 	pvc *corev1.PersistentVolumeClaim, reason, message string) error {
 	live, err := w.readRequest(ctx, request.pvc.Name)
-	if err != nil || !request.sameHint(live) {
+	if err != nil || !request.sameRequest(live) {
 		return err
 	}
 	if live.hintError != nil && reason != policysync.ReasonInvalidSupervisorHint {
@@ -489,20 +520,28 @@ func (w *guestPolicySyncWatcher) writeResult(ctx context.Context, live *guestPol
 	if err != nil {
 		return err
 	}
-	patch, err := guestPolicySyncPVCPatch(live.pvc, map[string]string{common.AnnPolicySyncResult: raw}, "")
+	_, err = w.patchSupervisorAnnotation(ctx, live.pvc, common.AnnPolicySyncResult, raw)
+	return err
+}
+
+func (w *guestPolicySyncWatcher) patchSupervisorAnnotation(ctx context.Context,
+	pvc *corev1.PersistentVolumeClaim, key, value string) (*corev1.PersistentVolumeClaim, error) {
+	patch, err := guestPolicySyncPVCPatch(pvc, map[string]string{key: value}, "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	_, err = w.supervisor.CoreV1().PersistentVolumeClaims(w.namespace).Patch(
-		ctx, live.pvc.Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{})
-	return err
+	return w.supervisor.CoreV1().PersistentVolumeClaims(w.namespace).Patch(
+		ctx, pvc.Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{})
 }
 
 func guestPolicySyncPVCPatch(pvc *corev1.PersistentVolumeClaim, annotations map[string]string, vac string) (
 	[]byte, error) {
+	if pvc.UID == "" || pvc.ResourceVersion == "" {
+		return nil, errors.New("policy sync PVC patch requires a UID and resourceVersion")
+	}
 	patch := map[string]any{
 		"metadata": map[string]any{"uid": pvc.UID, "resourceVersion": pvc.ResourceVersion, "annotations": annotations},
 	}

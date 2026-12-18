@@ -827,6 +827,9 @@ const (
 	// AnnPolicySyncTarget is the Supervisor PVC annotation that carries the hint (a JSON
 	// PolicySyncHint). Only the Supervisor CSI service account may write it.
 	AnnPolicySyncTarget = "cns.vmware.com/policy-sync-target"
+	// AnnPolicySyncGuestIntent pins the guest binding and patch precondition on the Supervisor
+	// PVC. The owning pvCSI creates it once per hint. Only Supervisor cleanup may remove it.
+	AnnPolicySyncGuestIntent = "cns.vmware.com/policy-sync-guest-intent"
 	// AnnPolicySyncResult is the Supervisor PVC annotation that carries pvCSI's result for a hint
 	// (a JSON PolicySyncResult). Only the pvCSI service account of the owning VKS cluster, or the
 	// Supervisor CSI service account when it cleans up, may write it.
