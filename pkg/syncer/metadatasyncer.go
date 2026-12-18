@@ -1214,6 +1214,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		}
 	}
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		if IsCNSBatchRelocatePolicySyncEnabled && IsVMPVCStoragePolicyMutabilityEnabled {
+			go runGuestPolicySync(ctx, metadataSyncer)
+		}
 		volumeHealthEnablementTicker := time.NewTicker(common.DefaultFeatureEnablementCheckInterval)
 		defer volumeHealthEnablementTicker.Stop()
 		// Trigger volume health reconciler.

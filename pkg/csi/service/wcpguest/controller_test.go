@@ -19,6 +19,7 @@ package wcpguest
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"math"
 	"os"
 	"reflect"
@@ -45,6 +46,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	fakesnapshotclient "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fakesnapshot"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -1715,7 +1717,54 @@ func TestControllerModifyVolume(t *testing.T) {
 	})
 }
 
-// TestWaitForSupervisorPVCModifyVolume tests the waitForSupervisorPVCModifyVolume helper function
+func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
+	ctx := t.Context()
+	fakeOrch, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	require.NoError(t, err)
+	originalCO := commonco.ContainerOrchestratorUtility
+	commonco.ContainerOrchestratorUtility = fakeOrch
+	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = originalCO })
+	require.NoError(t, fakeOrch.EnableFSS(ctx, common.VMPVCStoragePolicyMutabilityFSS))
+
+	for _, tc := range []struct {
+		name, message string
+		code          codes.Code
+	}{
+		{"quota", `admission webhook "validate-quota-on-update.k8s.io" denied the request: insufficient storage quota`,
+			codes.InvalidArgument},
+		{"unrelated forbidden", "restricted by RBAC", codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pvc", Namespace: testNamespace}}
+			runtimeClient := ctrlclientfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(_ context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object,
+					patch ctrlclient.Patch, _ ...ctrlclient.PatchOption) error {
+					body, err := patch.Data(obj)
+					require.NoError(t, err)
+					assert.JSONEq(t, `{"spec":{"volumeAttributesClassName":"target"}}`, string(body))
+					return errors.NewForbidden(v1.Resource("persistentvolumeclaims"), obj.GetName(),
+						stderrors.New(tc.message))
+				},
+			}).Build()
+			c := &controller{
+				supervisorClient: testclient.NewClientset(pvc), supervisorRuntimeClient: runtimeClient,
+				supervisorNamespace: testNamespace,
+			}
+			_, err := c.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
+				VolumeId: pvc.Name, MutableParameters: map[string]string{common.AttributeSupervisorVolumeAttributesClass: "target"},
+			})
+			require.Error(t, err)
+			assert.Equal(t, tc.code, status.Code(err))
+			if tc.name == "quota" {
+				assert.ErrorContains(t, err, "storage quota webhook denied VAC change")
+			} else {
+				assert.ErrorContains(t, err, "failed to patch supervisor PVC")
+			}
+		})
+	}
+}
+
+// TestWaitForSupervisorPVCModifyVolume tests the waitForSupervisorPVCModifyVolume helper function.
 func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 	ctx := context.Background()
 

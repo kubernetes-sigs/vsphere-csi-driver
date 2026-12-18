@@ -2705,10 +2705,8 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 		volumeID, c.supervisorNamespace, targetVAC)
 	err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, clone)
 	if err != nil {
-		if errors.IsForbidden(err) {
-			// Forbidden means there is insufficient quota in the target storage policy.
-			// Returning InvalidArgument causes csi-resizer to mark ModifyVolumeStatus.status = Infeasible,
-			// so the user can see the failure and retry with a different policy.
+		if isStorageQuotaWebhookDenial(err) {
+			// InvalidArgument lets external-resizer report this quota rejection as Infeasible.
 			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
 				"storage quota webhook denied VAC change for volume %s: %v", volumeID, err)
 		}
