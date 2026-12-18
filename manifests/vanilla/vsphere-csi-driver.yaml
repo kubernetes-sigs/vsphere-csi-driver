@@ -243,7 +243,7 @@ spec:
       dnsPolicy: "Default"
       containers:
         - name: csi-attacher
-          image: registry.k8s.io/sig-storage/csi-attacher:v4.12.0
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.13.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -262,7 +262,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v2.2.1
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.3.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -335,7 +335,7 @@ spec:
             periodSeconds: 180
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.20.1
           args:
             - "--v=4"
             - "--csi-address=/csi/csi.sock"
@@ -403,7 +403,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-snapshotter
-          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.6.0
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1
           args:
             - "--v=4"
             - "--kube-api-qps=100"
@@ -455,7 +455,7 @@ spec:
       dnsPolicy: "ClusterFirstWithHostNet"
       containers:
         - name: node-driver-registrar
-          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1
           args:
             - "--v=5"
             - "--csi-address=$(ADDRESS)"
@@ -542,7 +542,7 @@ spec:
             periodSeconds: 5
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.20.1
           args:
             - "--v=4"
             - "--csi-address=/csi/csi.sock"
@@ -610,7 +610,7 @@ spec:
       hostNetwork: true
       containers:
         - name: node-driver-registrar
-          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1
           command:
             - "csi-node-driver-registrar.exe"
           args:
@@ -680,7 +680,7 @@ spec:
             periodSeconds: 5
             failureThreshold: 3
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.20.1
           command:
             - "livenessprobe.exe"
           args:
