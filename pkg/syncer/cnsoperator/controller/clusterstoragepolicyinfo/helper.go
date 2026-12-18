@@ -545,11 +545,11 @@ func resolveStoragePolicyProfile(ctx context.Context,
 // For marker policies, SupportsHostLocal is also false and no zone supports LinkedClone or
 // HighPerformanceLinkedClone.
 //
-// ZonesSupportingLinkedClone lists every zone with compatible datastores that has at least one
-// mounting host running ESXi 9.1 or above.
+// ZonesSupportingLinkedClone lists every zone with compatible datastores in which every
+// mounting host (in a cluster that is an active member of the zone) runs ESXi 9.1 or above.
 //
 // ZonesSupportingHighPerformanceLinkedClone lists the subset of those zones that have at least one
-// ESXi 9.1+ host in a cluster with vSAN-ESA enabled.
+// host in a cluster with vSAN-ESA enabled.
 //
 // SupportsHostLocal is passed in by the caller (isHostLocal), already derived from the same raw
 // SPBM profile fetched for policyContent (via VirtualCenter.PbmRetrieveContentRaw and
@@ -616,10 +616,10 @@ func populateVolumeCapabilities(ctx context.Context,
 	return nil
 }
 
-// checkLinkedClone returns the sorted zones that support LinkedClone and the per-zone ESXi 9.1+
-// hosts. A zone supports LinkedClone when it has compatible datastores and at least one ESXi 9.1+
-// host, belonging to a cluster that is currently an active member of that zone, mounting those
-// datastores.
+// checkLinkedClone returns the sorted zones that support LinkedClone and, for those zones, their
+// hosts (all of which are ESXi 9.1+). A zone supports LinkedClone when it has compatible datastores
+// and every host mounting those datastores that belongs to a cluster currently an active member of
+// that zone is ESXi 9.1+. A zone with no such hosts does not support LinkedClone.
 func checkLinkedClone(ctx context.Context,
 	vc *cnsvsphere.VirtualCenter, profileID string,
 	zoneCompatibleDS map[string][]*cnsvsphere.DatastoreInfo,
@@ -636,17 +636,18 @@ func checkLinkedClone(ctx context.Context,
 		return nil, make(map[string]map[string]vimtypes.ManagedObjectReference), nil
 	}
 	pc := property.DefaultCollector(vc.Client.Client)
-	// esxi91HostsPerZone holds, per zone, the ESXi 9.1+ host refs found via that zone's datastores.
-	esxi91HostsPerZone := make(map[string]map[string]vimtypes.ManagedObjectReference)
-	// checkedHosts caches each evaluated host's ESXi 9.1+ eligibility and parent cluster; a nil
-	// entry means the host was checked and found ineligible (not ESXi 9.1+, or no cluster parent with a
-	// zone associated to it).
+	// hostsPerZone holds, per zone, the host refs found via that zone's datastores.
+	hostsPerZone := make(map[string]map[string]vimtypes.ManagedObjectReference)
+	// nonESXi91Zones is the set of zones having at least one host below ESXi 9.1.
+	nonESXi91Zones := make(map[string]bool)
+	// checkedHosts caches each evaluated host's version eligibility and parent cluster; a nil
+	// entry means the host has no ClusterComputeResource parent and so can't be attributed to a zone.
 	// All evaluated hosts are stored so that a host mounting multiple datastores is only
 	// queried from vCenter once.
 	checkedHosts := make(map[string]*hostClusterRef)
-	// datastoreESXi91HostsCache caches the ESXi 9.1+ hosts for a given datastore so that when
+	// datastoreHostsCache caches the hosts for a given datastore so that when
 	// the same datastore appears in multiple zones we reuse the result.
-	datastoreESXi91HostsCache := make(map[string][]hostClusterRef)
+	datastoreHostsCache := make(map[string][]hostClusterRef)
 
 	// zoneClusterSets is zoneClusters converted to per-zone sets, built once upfront for O(1)
 	// membership checks against each host's parent cluster.
@@ -662,11 +663,11 @@ func checkLinkedClone(ctx context.Context,
 			continue
 		}
 
-		esxi91HostsPerZone[zone] = make(map[string]vimtypes.ManagedObjectReference)
+		hostsPerZone[zone] = make(map[string]vimtypes.ManagedObjectReference)
 		activeClusters := zoneClusterSets[zone]
 
 		for _, ds := range compatibleDatastores {
-			dsHosts, err := getOrFetchESXi91HostsForDS(ctx, pc, ds, checkedHosts, datastoreESXi91HostsCache)
+			dsHosts, err := getOrFetchHostsForDS(ctx, pc, ds, checkedHosts, datastoreHostsCache)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -676,30 +677,39 @@ func checkLinkedClone(ctx context.Context,
 						hc.Host.Value, zone, hc.Cluster)
 					continue
 				}
-				esxi91HostsPerZone[zone][hc.Host.Value] = hc.Host
-				log.Debugf("Attributed ESXi 9.1+ host %s to zone %s via datastore %s",
-					hc.Host.Value, zone, ds.Reference().Value)
+				hostsPerZone[zone][hc.Host.Value] = hc.Host
+				if !hc.IsESXi91 {
+					nonESXi91Zones[zone] = true
+					log.Infof("Zone %s: host %s is below ESXi 9.1; LinkedClone not supported in this zone",
+						zone, hc.Host.Value)
+				}
+				log.Debugf("Attributed host %s (ESXi 9.1+=%v) to zone %s via datastore %s",
+					hc.Host.Value, hc.IsESXi91, zone, ds.Reference().Value)
 			}
 		}
 	}
 
-	lcZones := make([]string, 0, len(esxi91HostsPerZone))
-	for zone, hosts := range esxi91HostsPerZone {
-		if len(hosts) > 0 {
+	lcZones := make([]string, 0, len(hostsPerZone))
+	lcHostsPerZone := make(map[string]map[string]vimtypes.ManagedObjectReference, len(hostsPerZone))
+	for zone, hosts := range hostsPerZone {
+		if len(hosts) > 0 && !nonESXi91Zones[zone] {
 			lcZones = append(lcZones, zone)
+			lcHostsPerZone[zone] = hosts
 		}
 	}
 	slices.Sort(lcZones)
 	log.Infof("Storage policy %s supports LinkedClone in %d/%d zones with compatible datastores: %v",
-		profileID, len(lcZones), len(esxi91HostsPerZone), lcZones)
+		profileID, len(lcZones), len(hostsPerZone), lcZones)
 
-	return lcZones, esxi91HostsPerZone, nil
+	return lcZones, lcHostsPerZone, nil
 }
 
-// hostClusterRef pairs an ESXi 9.1+ host with the moref of its parent ClusterComputeResource.
+// hostClusterRef pairs a host with the moref of its parent ClusterComputeResource and whether it
+// runs ESXi 9.1 or above.
 type hostClusterRef struct {
-	Host    vimtypes.ManagedObjectReference
-	Cluster string
+	Host     vimtypes.ManagedObjectReference
+	Cluster  string
+	IsESXi91 bool
 }
 
 // toClusterSet converts a slice of cluster morefs into a set for O(1) membership checks.
@@ -711,10 +721,10 @@ func toClusterSet(clusters []string) map[string]bool {
 	return set
 }
 
-// getOrFetchESXi91HostsForDS returns the ESXi 9.1+ hosts (with their parent cluster) for a
+// getOrFetchHostsForDS returns the hosts (with their parent cluster and version eligibility) for a
 // datastore, using cache when available. On a cache miss the hosts are fetched and stored. On
 // error the result is not cached so the next zone can retry.
-func getOrFetchESXi91HostsForDS(ctx context.Context, pc *property.Collector,
+func getOrFetchHostsForDS(ctx context.Context, pc *property.Collector,
 	ds *cnsvsphere.DatastoreInfo, checkedHosts map[string]*hostClusterRef,
 	dsHostsCache map[string][]hostClusterRef,
 ) ([]hostClusterRef, error) {
@@ -722,19 +732,20 @@ func getOrFetchESXi91HostsForDS(ctx context.Context, pc *property.Collector,
 	if _, fetched := dsHostsCache[datastoreValue]; fetched {
 		return dsHostsCache[datastoreValue], nil
 	}
-	hosts, err := fetchESXi91HostsForDatastore(ctx, pc, ds, checkedHosts)
+	hosts, err := fetchHostsForDatastore(ctx, pc, ds, checkedHosts)
 	if err != nil {
-		return nil, fmt.Errorf("fetch ESXi 9.1+ hosts for datastore %s: %w", datastoreValue, err)
+		return nil, fmt.Errorf("fetch hosts for datastore %s: %w", datastoreValue, err)
 	}
 	dsHostsCache[datastoreValue] = hosts
 	return hosts, nil
 }
 
-// fetchESXi91HostsForDatastore returns all ESXi 9.1+ hosts that mount the given datastore and
-// belong to a ClusterComputeResource, along with each host's parent cluster moref. checkedHosts
-// is a shared cache (hostValue → *hostClusterRef, nil if ineligible) storing all evaluated hosts
-// to avoid redundant vCenter calls for hosts shared across datastores.
-func fetchESXi91HostsForDatastore(ctx context.Context, pc *property.Collector,
+// fetchHostsForDatastore returns all hosts that mount the given datastore and belong to a
+// ClusterComputeResource, along with each host's parent cluster moref and whether it is ESXi 9.1+.
+// checkedHosts is a shared cache (hostValue → *hostClusterRef, nil if the host has no cluster
+// parent) storing all evaluated hosts to avoid redundant vCenter calls for hosts shared across
+// datastores.
+func fetchHostsForDatastore(ctx context.Context, pc *property.Collector,
 	ds *cnsvsphere.DatastoreInfo, checkedHosts map[string]*hostClusterRef,
 ) ([]hostClusterRef, error) {
 	datastoreValue := ds.Reference().Value
@@ -752,11 +763,11 @@ func fetchESXi91HostsForDatastore(ctx context.Context, pc *property.Collector,
 		return nil, nil
 	}
 
-	var esxi91Hosts []hostClusterRef
+	var hosts []hostClusterRef
 	for _, ref := range hostRefs {
 		if hc, checked := checkedHosts[ref.Value]; checked {
 			if hc != nil {
-				esxi91Hosts = append(esxi91Hosts, *hc)
+				hosts = append(hosts, *hc)
 			}
 			continue
 		}
@@ -764,23 +775,25 @@ func fetchESXi91HostsForDatastore(ctx context.Context, pc *property.Collector,
 		if err := pc.RetrieveOne(ctx, ref, []string{"parent", "config.product"}, &hostMO); err != nil {
 			return nil, fmt.Errorf("retrieve properties for host %s: %w", ref.Value, err)
 		}
-		if hostMO.Parent == nil || hostMO.Parent.Type != "ClusterComputeResource" || hostMO.Config == nil {
+		if hostMO.Parent == nil || hostMO.Parent.Type != "ClusterComputeResource" {
 			checkedHosts[ref.Value] = nil
 			continue
 		}
-		is91, err := cnsvsphere.IsvSphereVersion91orAbove(ctx, hostMO.Config.Product)
-		if err != nil {
-			return nil, fmt.Errorf("parse ESXi version for host %s: %w", ref.Value, err)
+		// A host whose config is unavailable (e.g. disconnected) has an unknown version and is
+		// conservatively treated as not ESXi 9.1+.
+		is91 := false
+		if hostMO.Config != nil {
+			var err error
+			is91, err = cnsvsphere.IsvSphereVersion91orAbove(ctx, hostMO.Config.Product)
+			if err != nil {
+				return nil, fmt.Errorf("parse ESXi version for host %s: %w", ref.Value, err)
+			}
 		}
-		if !is91 {
-			checkedHosts[ref.Value] = nil
-			continue
-		}
-		hc := &hostClusterRef{Host: ref, Cluster: hostMO.Parent.Value}
+		hc := &hostClusterRef{Host: ref, Cluster: hostMO.Parent.Value, IsESXi91: is91}
 		checkedHosts[ref.Value] = hc
-		esxi91Hosts = append(esxi91Hosts, *hc)
+		hosts = append(hosts, *hc)
 	}
-	return esxi91Hosts, nil
+	return hosts, nil
 }
 
 // checkHighPerformanceLinkedClone returns the sorted zones in esxi91HostsPerZone that have at least

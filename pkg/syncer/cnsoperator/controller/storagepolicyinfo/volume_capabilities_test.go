@@ -57,7 +57,7 @@ func zoneAZonesProvider(namespace string) *mockZonesProvider {
 func TestQualifyingZonesForNamespace_NoZones(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	zones, err := qualifyingZonesForNamespace(ctx, nil, "test-op", "policy-1", nil,
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -71,7 +71,7 @@ func TestQualifyingZonesForNamespace_NoActiveClusterInZone(t *testing.T) {
 	// there, so the zone is skipped before datastores are even consulted.
 	zones, err := qualifyingZonesForNamespace(ctx, map[string]map[string]bool{}, "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -80,7 +80,7 @@ func TestQualifyingZonesForNamespace_ZoneNotCached(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		"policy-never-cached", []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -95,7 +95,7 @@ func TestQualifyingZonesForNamespace_DatastoreNotInDsToHosts(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -114,7 +114,7 @@ func TestQualifyingZonesForNamespace_QualifyingHostFound(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(_ context.Context, hostID string) (bool, error) { return hostID == "host-2", nil })
+		false, func(_ context.Context, hostID string) (bool, error) { return hostID == "host-2", nil })
 	require.NoError(t, err)
 	assert.Equal(t, []string{"zone-a"}, zones)
 }
@@ -137,7 +137,7 @@ func TestQualifyingZonesForNamespace_HostClusterNotActiveForNamespace(t *testing
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -156,7 +156,7 @@ func TestQualifyingZonesForNamespace_NoQualifyingHost(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return false, nil })
+		false, func(context.Context, string) (bool, error) { return false, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -176,7 +176,7 @@ func TestQualifyingZonesForNamespace_QualifiesErrorPropagates(t *testing.T) {
 	wantErr := errors.New("boom")
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return false, wantErr })
+		false, func(context.Context, string) (bool, error) { return false, wantErr })
 	assert.ErrorIs(t, err, wantErr)
 	assert.Empty(t, zones)
 }
@@ -561,7 +561,7 @@ func TestQualifyingZonesForNamespace_ReturnsEveryQualifyingZoneSorted(t *testing
 	}
 
 	zones, err := qualifyingZonesForNamespace(ctx, activeClustersByZone, "test-op", policyName,
-		[]string{"zone-c", "zone-b", "zone-a"}, hostSupportsLinkedClone)
+		[]string{"zone-c", "zone-b", "zone-a"}, true, hostSupportsLinkedClone)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"zone-a", "zone-c"}, zones)
 }
@@ -640,4 +640,37 @@ func TestSyncVolumeCapabilitiesFromInfraSPI_ZoneNotActiveForNamespaceExcluded(t 
 	require.NotNil(t, instance.Status.VolumeCapabilities)
 	assert.Equal(t, []string{"zone-a"}, instance.Status.VolumeCapabilities.ZonesSupportingLinkedClone)
 	assert.Equal(t, []string{"zone-a"}, instance.Status.VolumeCapabilities.ZonesSupportingHighPerformanceLinkedClone)
+}
+
+// TestQualifyingZonesForNamespace_RequireAll verifies that with requireAll a zone qualifies only
+// when every in-scope host qualifies, while the any-host mode still accepts a mixed zone.
+func TestQualifyingZonesForNamespace_RequireAll(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const policyName = "policy-qzfn-requireall"
+	const clusterID = "cluster-for-zone-a"
+	clearPolicyZoneCache(t, policyName)
+	t.Cleanup(func() { vsphereinfra.GetCache().UpdateDsHosts("ds-qzfn-ra", map[string]struct{}{}) })
+	t.Cleanup(func() { vsphereinfra.GetCache().InvalidateCluster(clusterID) })
+
+	vsphereinfra.GetCache().SetDatastoresForPolicyZones(policyName, map[string][]string{"zone-a": {"ds-qzfn-ra"}})
+	vsphereinfra.GetCache().UpdateDsHosts("ds-qzfn-ra", map[string]struct{}{"host-1": {}, "host-2": {}})
+	vsphereinfra.GetCache().UpdateClusterHosts(clusterID, map[string]struct{}{"host-1": {}, "host-2": {}})
+
+	onlyHost1 := func(_ context.Context, hostID string) (bool, error) { return hostID == "host-1", nil }
+	allHosts := func(context.Context, string) (bool, error) { return true, nil }
+
+	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, true, onlyHost1)
+	require.NoError(t, err)
+	assert.Empty(t, zones, "requireAll: one non-qualifying host disqualifies the zone")
+
+	zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, false, onlyHost1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zone-a"}, zones, "any-host mode still accepts a mixed zone")
+
+	zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, true, allHosts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zone-a"}, zones, "requireAll: all hosts qualify")
 }
