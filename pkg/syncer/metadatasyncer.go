@@ -5412,6 +5412,13 @@ func createStoragePolicyUsageCRS(ctx context.Context, metadataSyncer *metadataSy
 func storagePolicyUsageCRSync(ctx context.Context, metadataSyncer *metadataSyncInformer) {
 	log := logger.GetLogger(ctx)
 	log.Infof("storagePolicyUsageCRSync: Starting storage policy usage CR sync")
+	// A storage-policy migration in flight would race with this absolute recompute (UBMCNS-2938).
+	epoch, idle := spuSyncSnapshotEpoch()
+	if !idle {
+		log.Infof("storagePolicyUsageCRSync: a storage policy migration is in progress, " +
+			"skipping this cycle; the next sync recomputes Used")
+		return
+	}
 	// Prepare Config and NewClientForGroup for cnsOperatorClient
 	restConfig, err := config.GetConfig()
 	if err != nil {
@@ -5455,8 +5462,8 @@ func storagePolicyUsageCRSync(ctx context.Context, metadataSyncer *metadataSyncI
 		}
 		cnsVolumeInfoMap[cnsVolumeInfoObj.Name] = cnsVolumeInfoObj.DeepCopy()
 	}
-	syncStoragePolicyUsageUsedValues(ctx, cnsOperatorClient, storagePolicyUsageList,
-		namespaceToK8sVolumesMap, cnsVolumeInfoMap)
+	syncStoragePolicyUsageUsedValuesIfValid(ctx, cnsOperatorClient, storagePolicyUsageList,
+		namespaceToK8sVolumesMap, cnsVolumeInfoMap, func() bool { return spuSyncStillValid(epoch) })
 }
 
 // syncStoragePolicyUsageUsedValues recomputes and patches the "Used" field for every
@@ -5476,6 +5483,17 @@ func syncStoragePolicyUsageUsedValues(ctx context.Context, cnsOperatorClient cli
 	storagePolicyUsageList *storagepolicyv1alpha3.StoragePolicyUsageList,
 	namespaceToK8sVolumesMap map[string][]*v1.PersistentVolume,
 	cnsVolumeInfoMap map[string]*cnsvolumeinfov1alpha1.CNSVolumeInfo) {
+	syncStoragePolicyUsageUsedValuesIfValid(ctx, cnsOperatorClient, storagePolicyUsageList,
+		namespaceToK8sVolumesMap, cnsVolumeInfoMap, func() bool { return true })
+}
+
+// syncStoragePolicyUsageUsedValuesIfValid is syncStoragePolicyUsageUsedValues, except that inputsStillValid
+// is checked before every Used write. When it returns false, a storage-policy migration ran after the
+// inputs were collected, so they may be stale and the rest of the cycle is skipped.
+func syncStoragePolicyUsageUsedValuesIfValid(ctx context.Context, cnsOperatorClient client.Client,
+	storagePolicyUsageList *storagepolicyv1alpha3.StoragePolicyUsageList,
+	namespaceToK8sVolumesMap map[string][]*v1.PersistentVolume,
+	cnsVolumeInfoMap map[string]*cnsvolumeinfov1alpha1.CNSVolumeInfo, inputsStillValid func() bool) {
 	log := logger.GetLogger(ctx)
 
 	// Snapshot Used has its own cache synchronization and validation. Enqueue it before the PVC
@@ -5550,6 +5568,11 @@ func syncStoragePolicyUsageUsedValues(ctx context.Context, cnsOperatorClient cli
 			updateSpu = true
 		}
 		if updateSpu {
+			if !inputsStillValid() {
+				log.Infof("storagePolicyUsageCRSync: a storage policy migration ran during this sync, " +
+					"the collected volume data may be stale; skipping the rest of this cycle")
+				return
+			}
 			var (
 				patched             bool
 				conflicted          bool

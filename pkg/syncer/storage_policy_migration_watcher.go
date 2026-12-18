@@ -918,6 +918,10 @@ func propagateMigrationSuccess(ctx context.Context, metadataSyncer *metadataSync
 	if pvc == nil {
 		return fmt.Errorf("PVC is nil")
 	}
+	// Keep the periodic StoragePolicyUsage sync from running until the CNSVolumeInfo patch, the
+	// quota deltas and the informer cache have all caught up (UBMCNS-2938).
+	endQuotaUpdate := beginMigrationQuotaUpdate()
+	defer endQuotaUpdate()
 	pvcNamespace, pvcName := pvc.Namespace, pvc.Name
 	// Resolve PVC -> volumeID and current CNSVolumeInfo (the OLD state, needed
 	// for the quota helper).
@@ -973,6 +977,8 @@ func propagateMigrationSuccess(ctx context.Context, metadataSyncer *metadataSync
 	// Quota update: rebalance StoragePolicyUsage CRs from the OLD policy's SPU
 	// to the NEW policy's SPU.
 	migrationHandleStoragePolicyChange(ctx, cnsClient, *oldCVI, newCVI)
+	// The informer cache feeds the periodic sync; do not release the guard before it shows the change.
+	waitForVolumeInfoCache(ctx, volumeInfoSvc, csiVolumeID, newCVI.Spec.VolumeAttributeClassName)
 	return nil
 }
 
