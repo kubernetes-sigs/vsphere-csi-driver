@@ -123,8 +123,9 @@ var (
 	// parameter are rejected with Unimplemented.
 	isHostLocalStorageSupportEnabled bool
 	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
-	// capability value read once at controller startup. The controller restarts through late
-	// enablement when the capability turns on, so no RPC sees the value change mid-operation.
+	// capability and the attached-volume-snapshot-protection FSS, both read once at controller startup.
+	// The controller restarts through late enablement when the capability turns on, and the FSS takes
+	// effect on restart, so no RPC sees the value change mid-operation.
 	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
@@ -295,9 +296,11 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.HostLocalStorageSupport, "", "")
 	}
-	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+	isAttachedDiskSnapshotCapabilityEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 		common.SupportsAttachedDiskSnapshotProtection)
-	if !isAttachedDiskSnapshotProtectionEnabled {
+	isAttachedDiskSnapshotProtectionEnabled = isAttachedDiskSnapshotCapabilityEnabled &&
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection)
+	if !isAttachedDiskSnapshotCapabilityEnabled {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.SupportsAttachedDiskSnapshotProtection, "", "")
 	}

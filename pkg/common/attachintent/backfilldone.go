@@ -38,6 +38,9 @@ const (
 	// supports_attached_disk_snapshot_protection capability is never turned off
 	// once it is on, and downgrading the driver is not supported. Both would let
 	// attachments be made without usedby annotations after the marker was written.
+	// The attached-volume-snapshot-protection FSS is a testing toggle: turning it
+	// off after the backfill finished makes the marker stale, so reset as below
+	// before turning it on again.
 	//
 	// To run the backfill again, delete the ConfigMap and restart the controller
 	// pods. The backfill only starts at process start, and BackfillDoneReader keeps

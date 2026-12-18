@@ -111,11 +111,6 @@ var (
 	// isSharedDiskEnabled is true if shared disks are supported on the supervisor cluster
 	isSharedDiskEnabled bool
 
-	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
-	// capability value read once at syncer startup. The syncer restarts through late enablement
-	// when the capability turns on, so no code path sees the value change mid-operation.
-	isAttachedDiskSnapshotProtectionEnabled bool
-
 	// cnsvolumeoperationrequestInitialSyncComplete tracks whether the initial cache sync
 	// for CnsVolumeOperationRequest informer is complete. This prevents quota double-counting
 	// during syncer restarts when existing CRs trigger AddFunc events. int32 is used to avoid
@@ -508,9 +503,11 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SupportsSnapServiceLocalProtection, "", "")
 		}
-		isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		// Only the capability can turn on later. The attached-volume-snapshot-protection FSS is read at
+		// startup by the code that uses it, and takes effect on restart.
+		isAttachedDiskSnapshotCapabilityEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 			common.SupportsAttachedDiskSnapshotProtection)
-		if !isAttachedDiskSnapshotProtectionEnabled {
+		if !isAttachedDiskSnapshotCapabilityEnabled {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SupportsAttachedDiskSnapshotProtection, "", "")
 		}

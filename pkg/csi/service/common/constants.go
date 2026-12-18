@@ -900,6 +900,13 @@ const (
 	// once at startup and restarts through late enablement when it turns on.
 	SupportsAttachedDiskSnapshotProtection = "supports_attached_disk_snapshot_protection"
 
+	// AttachedVolumeSnapshotProtection is the CSI-internal FSS, in the csi-feature-states
+	// ConfigMap, that gates attached-disk snapshot protection together with the
+	// SupportsAttachedDiskSnapshotProtection capability. The feature is on only when both are on.
+	// Each CSI process reads it once at startup, so a change takes effect on the next restart.
+	// It is not a WCP capability, so it is deliberately absent from WCPFeatureStates.
+	AttachedVolumeSnapshotProtection = "attached-volume-snapshot-protection"
+
 	// VKSRegisterVolume is the guest-cluster FSS that gates the VKSRegisterVolume
 	// operator. Requires the flag to be true in both the guest PVCSI ConfigMap and the
 	// Supervisor csi-feature-states ConfigMap (two-ConfigMap gating, not associated with

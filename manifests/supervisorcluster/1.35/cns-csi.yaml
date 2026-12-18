@@ -698,6 +698,7 @@ data:
   "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "improved-volume-visibility": "true"
   "vks-register-volume": "false"
+  "attached-volume-snapshot-protection": "true" # Gates attached-disk snapshot protection together with the supports_attached_disk_snapshot_protection capability
   "vsphere-csi-runtime-config": "false"
 kind: ConfigMap
 metadata:

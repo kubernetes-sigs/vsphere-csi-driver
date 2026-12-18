@@ -70,8 +70,8 @@ func (h *CSISupervisorVMMutationWebhook) Handle(ctx context.Context, req admissi
 		vmName, req.Operation, req.UserInfo.Username)
 
 	if !featureIsAttachedDiskSnapshotProtectionEnabled {
-		log.Infof("Capability %s is disabled, leaving the disk modes of VM %s unchanged",
-			common.SupportsAttachedDiskSnapshotProtection, vmName)
+		log.Infof("Capability %s or FSS %s is disabled, leaving the disk modes of VM %s unchanged",
+			common.SupportsAttachedDiskSnapshotProtection, common.AttachedVolumeSnapshotProtection, vmName)
 		return admission.Allowed("")
 	}
 	if !isVirtualMachineUpdate(req) {
