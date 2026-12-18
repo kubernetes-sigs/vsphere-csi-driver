@@ -57,6 +57,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -74,6 +75,12 @@ var (
 	backOffDuration         map[types.NamespacedName]time.Duration
 	backOffDurationMapMutex = sync.Mutex{}
 	isCSIBackupAPIEnabled   bool
+	// isAttachedDiskSnapshotProtectionEnabled tells whether the supports_attached_disk_snapshot_protection
+	// capability and the attached-volume-snapshot-protection FSS are both on, read once at startup. When
+	// it is true, the PVC is reserved with the disk mode of the attach and a dependent attach waits for
+	// snapshots in flight. The container restarts when the capability turns on, and the FSS takes effect
+	// on restart, so the value never changes while the process runs.
+	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
 const (
@@ -175,11 +182,13 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	}
 
 	// The snapshot client is needed only to tell whether a snapshot marker on a PVC is still live, which
-	// matters only when the capability is on. If the capability gets enabled at a later point, the
-	// container is restarted and the client is created then.
+	// matters only when the capability and the FSS are on. If the capability gets enabled at a later point,
+	// the container is restarted and the client is created then.
+	isAttachedDiskSnapshotProtectionEnabled =
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
+			commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection)
 	var snapshotClient snapclientset.Interface
-	if commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
-		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection) {
+	if isAttachedDiskSnapshotProtectionEnabled {
 		snapshotClient, err = k8s.NewSnapshotterClient(ctx)
 		if err != nil {
 			log.Errorf("Creating snapshot client failed. Err: %v", err)
@@ -563,7 +572,89 @@ func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Conte
 		log.Errorf("failed to attach all volumes. Err: %+v", attachErr)
 	}
 
-	return errors.Join(attachErr, detachErr)
+	var lowerErr error
+	if isAttachedDiskSnapshotProtectionEnabled {
+		lowerErr = r.lowerAttachIntentsOfAttachedDisks(ctx, k8sClient, instance, attachedFCDs)
+	}
+
+	return errors.Join(attachErr, detachErr, lowerErr)
+}
+
+// lowerAttachIntentsOfAttachedDisks lowers the used-by value of each PVC in spec whose disk is attached to
+// the VM with the disk mode of the spec, when the PVC still holds a value that blocks snapshots and the
+// spec mode does not. Such a value is kept before an attach (see keepsStricterAttachIntent) and is
+// normally lowered right after the attach. This pass lowers it when that failed, or when CSI stopped in
+// between. attachedFCDs are the disks on the VM when the reconcile started.
+//
+// The PVCs are read from the informer cache, so a PVC that needs no change costs no API call. The VM is
+// read only if a disk attached as dependent persistent may now belong to a VKS node.
+func (r *Reconciler) lowerAttachIntentsOfAttachedDisks(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, attachedFCDs map[string]FCDBackingDetails) error {
+	log := logger.GetLogger(ctx)
+
+	key, err := attachintent.UsedByVMKey(instance.Spec.InstanceUUID)
+	if err != nil {
+		return fmt.Errorf("failed to build the used-by annotation key for VM %s: %w",
+			instance.Spec.InstanceUUID, err)
+	}
+	type candidate struct {
+		pvcName  string
+		diskMode string
+	}
+	var candidates []candidate
+	needLabels := false
+	for _, volume := range instance.Spec.Volumes {
+		pvcName := volume.PersistentVolumeClaim.ClaimName
+		diskMode := string(volume.PersistentVolumeClaim.DiskMode)
+		volumeID, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(instance.Namespace, pvcName)
+		if !ok {
+			continue
+		}
+		backing, attached := attachedFCDs[common.CanonicalVolumeID(volumeID)]
+		if !attached || backing.DiskMode != diskMode {
+			continue
+		}
+		mode, err := attachintent.ModeFromDiskMode(diskMode)
+		if err != nil || mode == attachintent.DependentNonPersistent {
+			// A dependent nonpersistent disk always blocks snapshots, so its value is never lowered.
+			continue
+		}
+		pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, instance.Namespace)
+		if err != nil || !attachintent.IsBlocking(pvc.Annotations[key]) {
+			continue
+		}
+		needLabels = needLabels || mode == attachintent.DependentPersistent
+		candidates = append(candidates, candidate{pvcName: pvcName, diskMode: diskMode})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var vmLabels map[string]string
+	if needLabels {
+		vmCR, err := getVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name, instance.Spec.InstanceUUID,
+			instance.Namespace)
+		if err != nil {
+			return fmt.Errorf("failed to read VM %s to check the used-by values of its PVCs: %w", instance.Name, err)
+		}
+		if vmCR != nil {
+			vmLabels = vmCR.Labels
+		}
+	}
+
+	var lowerErr error
+	for _, c := range candidates {
+		value, err := attachintent.BuildValueForDiskMode(c.diskMode, vmLabels)
+		if err != nil || attachintent.IsBlocking(value) {
+			continue
+		}
+		log.Infof("PVC %s/%s holds a used-by value that blocks snapshots, but its disk is attached to VM %s "+
+			"with disk mode %q. Lowering the value to %q.", instance.Namespace, c.pvcName,
+			instance.Spec.InstanceUUID, c.diskMode, value)
+		lowerErr = errors.Join(lowerErr, lowerAttachIntentFn(ctx, k8sClient, c.pvcName, instance.Namespace,
+			instance.Spec.InstanceUUID, value))
+	}
+	return lowerErr
 }
 
 // skipAttachesBlockedByFailedDetaches removes from volumesToAttach the PVCs that cannot be attached
@@ -653,6 +744,13 @@ func skippedAttachError(pvc, volumeID, blockingVolumeID string, detachErr error)
 // name, which is where VM Operator looks.
 func markAttachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
 	pvc, volumeID string, err error) {
+	markAttachNotDone(ctx, instance, pvc, volumeID, err, v1alpha1.ReasonAttachFailed)
+}
+
+// markAttachNotDone sets the Attached condition of the PVC's status entry to False with the given
+// reason and the error as the message.
+func markAttachNotDone(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
+	pvc, volumeID string, err error, reason string) {
 	log := logger.GetLogger(ctx)
 
 	for _, volume := range instance.Spec.Volumes {
@@ -660,7 +758,7 @@ func markAttachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 			continue
 		}
 		updateInstanceVolumeStatus(ctx, instance, volume.Name, pvc, volumeID, "", err,
-			v1alpha1.ConditionAttached, v1alpha1.ReasonAttachFailed)
+			v1alpha1.ConditionAttached, reason)
 		return
 	}
 	log.Infof("PVC %s not found in spec of instance %s. Not recording its failed attach.",
@@ -920,14 +1018,15 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	}
 
 	// Validate if the VM is present in the same namespace as the batchattach instance/volumes.
-	// This is to prevent any cross namespace attacks.
-	isPresentInSameNamespace, err := isVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name,
+	// This is to prevent any cross namespace attacks. The VM's labels are also what tells whether it is
+	// a VKS node, and they are trusted only because its instance UUID matched.
+	vmCR, err := getVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name,
 		instance.Spec.InstanceUUID, instance.Namespace)
 	if err != nil {
 		return err
 	}
 
-	if !isPresentInSameNamespace {
+	if vmCR == nil {
 		return fmt.Errorf("failed to find VM with instance UUID %s in namespace %s", instance.Spec.InstanceUUID,
 			instance.Namespace)
 	}
@@ -953,16 +1052,25 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	// and marked AttachFailed. The finalizer is not removed if the attach fails: a PVC in spec stays
 	// protected, and the detach, stale-entry, CR-deletion and orphan-sweep paths remove it once the
 	// volume leaves spec. Removing it on an ambiguous failure could strip it from an attached disk.
-	reservationErrs := r.reservePvcsForAttach(ctx, k8sClient, instance, batchAttachRequest, volumeIdsInAttachList,
-		batch.pvcIdentities)
+	// With attached-disk snapshot protection enabled, a volume whose disk mode conflicts
+	// with a snapshot that is still being taken is left out too, and marked WaitingForSnapshot.
+	reservationErrs, lowerAfterAttach := r.reservePvcsForAttach(ctx, k8sClient, instance, batchAttachRequest,
+		volumeIdsInAttachList, batch.pvcIdentities, vmCR.Labels)
 	var reservationErr error
 	reserved := make([]volumes.BatchAttachRequest, 0, len(batchAttachRequest))
 	for _, req := range batchAttachRequest {
 		pvcName := volumeIdsInAttachList[common.CanonicalVolumeID(req.VolumeID)]
 		if err, failed := reservationErrs[pvcName]; failed {
-			log.Errorf("failed to reserve PVC %s for attach to VM %s. Err: %v", pvcName,
-				instance.Spec.InstanceUUID, err)
-			markAttachFailed(ctx, instance, pvcName, req.VolumeID, err)
+			var waitErr *waitingForSnapshotError
+			if errors.As(err, &waitErr) {
+				log.Infof("Not attaching volume %s of PVC %s to VM %s yet, as a snapshot of its disk is still "+
+					"being taken. Will retry. Err: %v", req.VolumeID, pvcName, instance.Spec.InstanceUUID, err)
+				markAttachNotDone(ctx, instance, pvcName, req.VolumeID, err, v1alpha1.ReasonWaitingForSnapshot)
+			} else {
+				log.Errorf("failed to reserve PVC %s for attach to VM %s. Err: %v", pvcName,
+					instance.Spec.InstanceUUID, err)
+				markAttachFailed(ctx, instance, pvcName, req.VolumeID, err)
+			}
 			reservationErr = errors.Join(reservationErr, err)
 			continue
 		}
@@ -1055,18 +1163,55 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		// The error of each volume without a result contains attachErr.
 		noResultErrs = nil
 	}
-	return errors.Join(attachErr, noResultErrs, reservationErr, unresolvedErr)
+
+	// A PVC that kept a value blocking snapshots gets the value of this attach now that CNS reports its
+	// disk attached with the new disk mode. If that fails, the volume stays Attached, the reconcile is
+	// retried, and lowerAttachIntentsOfAttachedDisks lowers it then.
+	var lowerErr error
+	if isAttachedDiskSnapshotProtectionEnabled && len(lowerAfterAttach) > 0 {
+		lowerErr = lowerAttachIntentsAfterAttach(ctx, k8sClient, instance, batchAttachResult,
+			volumeIdsInAttachList, lowerAfterAttach)
+	}
+	return errors.Join(attachErr, noResultErrs, reservationErr, unresolvedErr, lowerErr)
 }
 
-// reservePvcsForAttach reserves the PVCs of batchAttachRequest for this VM.
+// lowerAttachIntentsAfterAttach lowers the used-by value of each PVC in lowerTo (PVC -> value) whose disk
+// CNS reported attached. Volumes that failed or got no result keep the stricter value.
+func lowerAttachIntentsAfterAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, results []volumes.BatchAttachResult,
+	volumeIDToPVC map[string]string, lowerTo map[string]string) error {
+	var lowerErr error
+	for _, result := range results {
+		if result.Error != nil {
+			continue
+		}
+		pvcName := volumeIDToPVC[common.CanonicalVolumeID(result.VolumeID)]
+		value, ok := lowerTo[pvcName]
+		if !ok {
+			continue
+		}
+		lowerErr = errors.Join(lowerErr, lowerAttachIntentFn(ctx, k8sClient, pvcName, instance.Namespace,
+			instance.Spec.InstanceUUID, value))
+	}
+	return lowerErr
+}
+
+// reservePvcsForAttach reserves the PVCs of batchAttachRequest for this VM (see reservePvcForAttach,
+// and reservePvcWithAttachIntent when attached-disk snapshot protection is enabled).
+// vmLabels are the labels of the VM, used to tell whether it is a VKS node. It returns the PVCs that
+// could not be reserved (PVC -> error), and the PVCs that kept a used-by value blocking snapshots
+// (PVC -> value of this attach), which is written once CNS reports the disk attached.
 //
 // PVCs are processed concurrently (up to maxConcurrentPVCFinalizers at a time), as each PVC holds
 // its own PVC lock and the API calls are independent.
 func (r *Reconciler) reservePvcsForAttach(ctx context.Context, k8sClient kubernetes.Interface,
 	instance *v1alpha1.CnsNodeVMBatchAttachment, batchAttachRequest []volumes.BatchAttachRequest,
-	volumeIDToPVC map[string]string, identities map[string]pvcIdentity) map[string]error {
+	volumeIDToPVC map[string]string, identities map[string]pvcIdentity,
+	vmLabels map[string]string) (map[string]error, map[string]string) {
 	type reservation struct {
 		pvcName string
+		// lowerTo is the value of this attach, set when the PVC kept a value blocking snapshots.
+		lowerTo string
 		err     error
 	}
 	results := make(chan reservation, len(batchAttachRequest))
@@ -1079,19 +1224,61 @@ func (r *Reconciler) reservePvcsForAttach(ctx context.Context, k8sClient kuberne
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results <- reservation{pvcName, reservePvcForAttachFn(ctx, k8sClient, pvcName, instance.Namespace,
-				instance.Spec.InstanceUUID, identities[pvcName])}
+			if !isAttachedDiskSnapshotProtectionEnabled {
+				results <- reservation{pvcName: pvcName, err: reservePvcForAttachFn(ctx, k8sClient, pvcName,
+					instance.Namespace, instance.Spec.InstanceUUID, identities[pvcName])}
+				return
+			}
+			lowerTo, err := r.reservePvcWithAttachIntentForRequest(ctx, k8sClient, instance, req, pvcName,
+				identities[pvcName], vmLabels)
+			results <- reservation{pvcName: pvcName, lowerTo: lowerTo, err: err}
 		}()
 	}
 	go func() { wg.Wait(); close(results) }()
 
 	failed := make(map[string]error)
+	lowerAfterAttach := make(map[string]string)
 	for res := range results {
 		if res.err != nil {
 			failed[res.pvcName] = res.err
+			continue
+		}
+		if res.lowerTo != "" {
+			lowerAfterAttach[res.pvcName] = res.lowerTo
 		}
 	}
-	return failed
+	return failed, lowerAfterAttach
+}
+
+// reservePvcWithAttachIntentForRequest works out the used-by value for the attach request (its disk
+// mode, and whether the VM is a VKS node) and reserves the PVC with it. It is used only when the
+// attached-disk snapshot protection is enabled. lowerTo is the value of this attach if the PVC
+// kept a value blocking snapshots, and "" otherwise.
+func (r *Reconciler) reservePvcWithAttachIntentForRequest(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, req volumes.BatchAttachRequest, pvcName string,
+	want pvcIdentity, vmLabels map[string]string) (lowerTo string, err error) {
+	log := logger.GetLogger(ctx)
+
+	value, err := attachintent.BuildValueForDiskMode(req.DiskMode, vmLabels)
+	if err != nil {
+		return "", fmt.Errorf("failed to work out the used-by annotation value of PVC %s/%s for VM %s: %w",
+			instance.Namespace, pvcName, instance.Spec.InstanceUUID, err)
+	}
+	if r.snapshotClient == nil {
+		// The client is created at startup whenever the protection is enabled, so this is not expected.
+		// Without it, a running snapshot cannot be ruled out, so the disk is not attached.
+		return "", fmt.Errorf("cannot check snapshots of PVC %s/%s before attaching its disk to VM %s: "+
+			"the VolumeSnapshotContent client is not initialized", instance.Namespace, pvcName,
+			instance.Spec.InstanceUUID)
+	}
+	log.Infof("Used-by value for PVC %s/%s on VM %s is %q (disk mode %q, VKS node %t)", instance.Namespace,
+		pvcName, instance.Spec.InstanceUUID, value, req.DiskMode, attachintent.IsVKSNode(vmLabels))
+	keptStricter, err := reservePvcWithAttachIntentFn(ctx, k8sClient, r.snapshotClient.SnapshotV1(), pvcName,
+		instance.Namespace, instance.Spec.InstanceUUID, want, value)
+	if err != nil || !keptStricter {
+		return "", err
+	}
+	return value, nil
 }
 
 // recordEvent records the event, sets the backOffDuration for the instance
