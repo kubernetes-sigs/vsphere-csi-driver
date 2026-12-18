@@ -35,7 +35,8 @@ func validateSupervisorPVCMetadata(req admission.Request) admission.Response {
 	}
 
 	// The linked clone request is set on the main resource at creation.
-	if req.SubResource == "status" && pvcMetadataChanged(oldPVC.Annotations, newPVC.Annotations, common.AnnKeyLinkedClone) {
+	if req.SubResource == "status" &&
+		pvcMetadataChanged(oldPVC.Annotations, newPVC.Annotations, common.AnnKeyLinkedClone) {
 		return admission.Denied(fmt.Sprintf("PVC annotation %q cannot be changed through the status subresource",
 			common.AnnKeyLinkedClone))
 	}
