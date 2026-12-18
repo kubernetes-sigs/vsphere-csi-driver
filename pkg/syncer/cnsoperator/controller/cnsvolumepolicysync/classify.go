@@ -39,14 +39,14 @@ type cnsVolumeTruth struct {
 type classifyInput struct {
 	pvc              *corev1.PersistentVolumeClaim
 	hasGuestMetadata bool
+	guest            guestVolumeMetadata
 	volumeID         string
 	cnsVol           *cnsVolumeTruth
 	attached         bool
 	coveringSPC      string
 	hasMigrationPair bool
 	policies         *policySnapshot
-	// allowVKSPath controls whether VKS-backed PVCs are Planned (true, PR 4) or Skipped with
-	// ReasonGuestClusterUnavailable (false, PR 2).
+	// Without Supervisor hint publication, skip VKS-backed claims with ReasonGuestClusterUnavailable.
 	allowVKSPath bool
 }
 
@@ -65,6 +65,7 @@ type classifyResult struct {
 	guestClusterID    string
 	guestPVCNamespace string
 	guestPVCName      string
+	guestPVCUID       string
 }
 
 // hasUnappliedVAC also covers the interval before csi-resizer sets ModifyVolumeStatus.
@@ -205,8 +206,19 @@ func classifyPVC(in classifyInput) classifyResult {
 		return res
 	}
 
-	// 12. VKS-backed PVC before the pvCSI hint path is enabled.
-	if vks.isVKS && !in.allowVKSPath {
+	// 12. Require an unambiguous guest identity before planning a hint.
+	if vks.isVKS && in.allowVKSPath {
+		g := in.guest
+		if g.ambiguous || g.uid == "" || res.guestCluster == "" || g.clusterID != res.guestClusterID ||
+			(res.guestPVCNamespace != "" && res.guestPVCNamespace != g.namespace) ||
+			(res.guestPVCName != "" && res.guestPVCName != g.name) {
+			res.state = policysyncv1alpha1.VolumeSyncStateSkipped
+			res.reason = policysyncv1alpha1.ReasonGuestClusterUnavailable
+			res.message = "cannot identify a unique guest claim from volume metadata"
+			return res
+		}
+		res.guestPVCUID, res.guestPVCNamespace, res.guestPVCName = g.uid, g.namespace, g.name
+	} else if vks.isVKS {
 		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
 		res.reason = policysyncv1alpha1.ReasonGuestClusterUnavailable
 		res.message = "VKS guest cluster hint-based policy sync is not yet enabled"

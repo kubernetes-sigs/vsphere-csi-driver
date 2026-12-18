@@ -27,6 +27,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -46,7 +47,8 @@ func TestGuestPolicySyncManifest(t *testing.T) {
 				"SupervisorMasterPort": "6443", "TanzuKubernetesClusterName": "test", "TanzuKubernetesClusterUID": "test-uid",
 			}))
 			decoder := yaml.NewYAMLOrJSONDecoder(&rendered, 4096)
-			foundNamespaceRule, foundFeatureSwitch := false, false
+			foundNamespaceRule, foundFeatureSwitch, foundResizer := false, false, false
+			foundPV, foundVAC := false, false
 			for {
 				var obj runtimeManifest
 				err := decoder.Decode(&obj)
@@ -56,12 +58,29 @@ func TestGuestPolicySyncManifest(t *testing.T) {
 				require.NoError(t, err)
 				if obj.Kind == "ClusterRole" && obj.Metadata.Name == "vsphere-csi-controller-role" {
 					for _, rule := range obj.Rules {
+						if slices.Contains(rule.Resources, "persistentvolumes") {
+							assert.Subset(t, rule.Verbs, []string{"get", "list", "patch"})
+							foundPV = true
+						}
+						if slices.Contains(rule.Resources, "volumeattributesclasses") {
+							assert.Subset(t, rule.Verbs, []string{"get", "list", "watch"})
+							foundVAC = true
+						}
 						if !slices.Contains(rule.Resources, "namespaces") {
 							continue
 						}
 						assert.Equal(t, []string{""}, rule.APIGroups)
 						assert.Equal(t, []string{"get"}, rule.Verbs)
 						foundNamespaceRule = true
+					}
+				}
+				if obj.Kind == "Deployment" {
+					for _, container := range obj.Spec.Template.Spec.Containers {
+						if container.Name == "csi-resizer" {
+							require.Equal(t, "registry.k8s.io/sig-storage/csi-resizer:v2.2.1", container.Image)
+							require.Contains(t, container.Args, "--extra-modify-metadata")
+							foundResizer = true
+						}
 					}
 				}
 				if obj.Kind == "ConfigMap" {
@@ -72,6 +91,8 @@ func TestGuestPolicySyncManifest(t *testing.T) {
 					}
 				}
 			}
+			assert.True(t, foundPV && foundVAC, "guest controller PV and VAC permissions")
+			assert.True(t, foundResizer, "guest controller must include a VAC-capable resizer")
 			assert.True(t, foundNamespaceRule, "guest controller namespace opt-out permissions")
 			assert.True(t, foundFeatureSwitch, "guest policy sync is explicitly disabled by default")
 		})
@@ -79,6 +100,9 @@ func TestGuestPolicySyncManifest(t *testing.T) {
 }
 
 type runtimeManifest struct {
+	Spec struct {
+		Template corev1.PodTemplateSpec `json:"template"`
+	} `json:"spec"`
 	Kind     string              `json:"kind"`
 	Metadata metav1.ObjectMeta   `json:"metadata"`
 	Rules    []rbacv1.PolicyRule `json:"rules"`

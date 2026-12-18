@@ -171,7 +171,7 @@ func Add(
 		recorder:             recorder,
 		csiNamespace:         commonconfig.GetCSINamespace(),
 		eventCh:              eventCh,
-		allowVKSPath:         false, // Enabled in PR 4 once the pvCSI hint watcher lands.
+		allowVKSPath:         false, // Keep disabled until the Supervisor publishes and tracks guest hints.
 		statusUpdateThrottle: defaultStatusUpdateThrottle,
 		nowFunc:              time.Now,
 		inFlightStarts:       make(map[apitypes.UID]map[string]struct{}),
@@ -251,8 +251,8 @@ type Reconciler struct {
 	csiNamespace     string
 	eventCh          chan event.GenericEvent
 
-	// allowVKSPath controls whether VKS-backed PVCs are planned (PR 4) or skipped with
-	// ReasonGuestClusterUnavailable (PR 2).
+	// allowVKSPath permits planning guest items with a verified claim identity.
+	// The guest watcher can be installed before Supervisor publication is enabled.
 	allowVKSPath bool
 
 	// Injectable knobs for unit tests.

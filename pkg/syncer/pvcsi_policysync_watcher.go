@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +27,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
@@ -43,12 +40,13 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	cnsoperator "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policysync "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
+	syncrequest "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/policysync"
 )
 
 const (
@@ -195,7 +193,9 @@ func guestPolicySyncVACServed(ctx context.Context, guest clientset.Interface) (b
 }
 
 // replaceGuestSupervisorClients is called with the reload lock held.
-func (syncer *metadataSyncInformer) replaceGuestSupervisorClients(supervisor clientset.Interface, cns client.Client) {
+func (syncer *metadataSyncInformer) replaceGuestSupervisorClients(cfg *cnsconfig.Config,
+	supervisor clientset.Interface, cns client.Client) {
+	syncer.configInfo.SetCfg(cfg)
 	syncer.supervisorClient = supervisor
 	syncer.cnsOperatorClient = cns
 	if syncer.guestPolicySyncReload != nil {
@@ -330,7 +330,7 @@ func (w *guestPolicySyncWatcher) processNext(ctx context.Context) bool {
 	return true
 }
 
-var errGuestPolicySyncUnconfirmed = errors.New("policy sync hint publication has not been confirmed")
+var errGuestPolicySyncUnconfirmed = syncrequest.ErrUnconfirmed
 
 func (w *guestPolicySyncWatcher) ownsSupervisorPVC(pvc *corev1.PersistentVolumeClaim) bool {
 	if w.clusterName == "" || w.clusterUID == "" || pvc.Namespace != w.namespace {
@@ -379,44 +379,11 @@ func (w *guestPolicySyncWatcher) readRequest(ctx context.Context, name string) (
 		return nil, nil
 	}
 
-	item := &policysync.CnsVolumePolicySyncItem{}
-	itemKey := client.ObjectKey{Namespace: pvc.Namespace, Name: policysync.ItemName(hint.SweepUID, string(pvc.UID))}
-	if err := w.sweeps.Get(ctx, itemKey, item); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read Supervisor policy sync item: %w", err)
+	item, err := syncrequest.ActiveItem(ctx, w.sweeps, pvc, hint)
+	if err != nil || item == nil || item.Spec.GuestCluster != w.clusterName || item.Spec.GuestClusterID != w.clusterUID {
+		return nil, err
 	}
-	spec := &item.Spec
-	owner := metav1.GetControllerOf(item)
-	if item.DeletionTimestamp != nil || spec.SyncName == "" || spec.SyncUID != hint.SweepUID ||
-		spec.PVCName != pvc.Name || spec.PVCUID != string(pvc.UID) ||
-		spec.GuestCluster != w.clusterName || spec.GuestClusterID != w.clusterUID ||
-		owner == nil || owner.UID != k8stypes.UID(spec.SyncUID) ||
-		owner.Kind != "CnsVolumePolicySync" || owner.Name != spec.SyncName ||
-		owner.APIVersion != cnsoperator.SchemeGroupVersion.String() ||
-		(item.Status.State != policysync.VolumeSyncStateAwaitingGuest &&
-			item.Status.State != policysync.VolumeSyncStateInProgress) {
-		return nil, nil
-	}
-
-	sweep := &policysync.CnsVolumePolicySync{}
-	if err := w.sweeps.Get(ctx, client.ObjectKey{Name: spec.SyncName}, sweep); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read Supervisor policy sync sweep: %w", err)
-	}
-	if string(sweep.UID) != spec.SyncUID || sweep.DeletionTimestamp != nil || sweep.Spec.DryRun ||
-		sweep.Status.Phase != policysync.SyncPhaseModifying ||
-		!meta.IsStatusConditionTrue(sweep.Status.Conditions, policysync.ConditionScanComplete) {
-		return nil, nil
-	}
-	if item.Status.HintWrittenTime == nil || item.Status.HintWrittenTime.IsZero() {
-		return nil, errGuestPolicySyncUnconfirmed
-	}
-	if hintErr == nil &&
-		(hint.Sweep != spec.SyncName || hint.TargetVAC != spec.TargetVAC || hint.PreviousVAC != spec.PreviousVAC) {
+	if hintErr == nil && !syncrequest.MatchesHint(hint, &item.Spec) {
 		hintErr = errors.New("hint does not match the active policy sync item")
 	}
 	return &guestPolicySyncRequest{pvc: pvc, hint: hint, hintError: hintErr, item: item}, nil

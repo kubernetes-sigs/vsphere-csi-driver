@@ -60,7 +60,7 @@ type PolicySyncHint struct {
 	// changed yet; pvCSI accepts that state as well as TargetVAC.
 	PreviousVAC string `json:"previousVAC,omitempty"`
 	// StoragePolicyID and FromStoragePolicyID are the real CNS policy and the policy the PVC
-	// claimed before. For audit and logs only: the guest cannot check them.
+	// claimed before. When provided, the target policy must match the confirmed item.
 	StoragePolicyID     string      `json:"storagePolicyID,omitempty"`
 	FromStoragePolicyID string      `json:"fromStoragePolicyID,omitempty"`
 	Time                metav1.Time `json:"time"`

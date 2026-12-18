@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	fakesnapshotclient "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/fakesnapshot"
 
+	policysync "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -1442,6 +1444,22 @@ func TestControllerGetCapabilitiesModifyVolumeGated(t *testing.T) {
 	}
 }
 
+func modifyGuestClient(handle, target string) *testclient.Clientset {
+	pv := newGuestPVWithName("guest-volume", handle)
+	pv.UID, pv.ResourceVersion = "guest-pv-uid", "12"
+	pv.Status.Phase = v1.VolumeBound
+	pv.Spec.ClaimRef = &v1.ObjectReference{Name: "claim", Namespace: "guest", UID: "guest-uid"}
+	pvc := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "guest", UID: "guest-uid"},
+		Spec:       v1.PersistentVolumeClaimSpec{VolumeName: pv.Name, VolumeAttributesClassName: ptr.To("guest-target")},
+		Status:     v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
+	}
+	vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "guest-target", UID: "guest-vac-uid"},
+		DriverName: common.VSphereCSIDriverName,
+		Parameters: map[string]string{common.AttributeSupervisorVolumeAttributesClass: target}}
+	return testclient.NewClientset(pv, pvc, vac)
+}
+
 // TestControllerModifyVolume tests the ControllerModifyVolume implementation
 func TestControllerModifyVolume(t *testing.T) {
 	ctx := context.Background()
@@ -1449,7 +1467,8 @@ func TestControllerModifyVolume(t *testing.T) {
 	createTestSupervisorPVC := func(name, namespace string) *v1.PersistentVolumeClaim {
 		return &v1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
+				Name: name,
+				UID:  "supervisor-uid", ResourceVersion: "1",
 				Namespace: namespace,
 			},
 			Spec:   v1.PersistentVolumeClaimSpec{},
@@ -1563,11 +1582,12 @@ func TestControllerModifyVolume(t *testing.T) {
 		targetVAC := "target-vac"
 
 		// Create fake clients
-		guestClient := testclient.NewClientset()
+		guestClient := modifyGuestClient(volumeID, targetVAC)
 		supervisorClient := testclient.NewClientset()
 		runtimeClient := ctrlclientfake.NewClientBuilder().Build()
 
 		supervisorPVC := createTestSupervisorPVC(volumeID, testNamespace)
+		supervisorPVC.Spec.VolumeAttributesClassName = &targetVAC
 		supervisorPVC.Status.CurrentVolumeAttributesClassName = &targetVAC
 		supervisorPVC.Status.ModifyVolumeStatus = nil
 
@@ -1608,11 +1628,12 @@ func TestControllerModifyVolume(t *testing.T) {
 		volumeID := "test-volume"
 		targetVAC := "target-vac"
 
-		guestClient := testclient.NewClientset()
+		guestClient := modifyGuestClient(volumeID, targetVAC)
 		supervisorClient := testclient.NewClientset()
 		runtimeClient := ctrlclientfake.NewClientBuilder().Build()
 
 		supervisorPVC := createTestSupervisorPVC(volumeID, testNamespace)
+		supervisorPVC.Spec.VolumeAttributesClassName = &targetVAC
 		supervisorPVC.Status.CurrentVolumeAttributesClassName = &targetVAC
 
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(
@@ -1651,21 +1672,27 @@ func TestControllerModifyVolume(t *testing.T) {
 		targetVAC := "target-vac"
 
 		// Create fake clients
-		guestClient := testclient.NewClientset()
+		guestClient := modifyGuestClient(volumeID, targetVAC)
 		supervisorClient := testclient.NewClientset()
 
-		scheme := runtime.NewScheme()
-		_ = v1.AddToScheme(scheme)
-		runtimeClient := ctrlclientfake.NewClientBuilder().WithScheme(scheme).Build()
+		// The patch and watch must observe the same PVC.
+		runtimeClient := ctrlclientfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object,
+				patch ctrlclient.Patch, _ ...ctrlclient.PatchOption) error {
+				body, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				_, err = supervisorClient.CoreV1().PersistentVolumeClaims(obj.GetNamespace()).Patch(
+					ctx, obj.GetName(), patch.Type(), body, metav1.PatchOptions{})
+				return err
+			},
+		}).Build()
 
 		supervisorPVC := createTestSupervisorPVC(volumeID, testNamespace)
 
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(
 			ctx, supervisorPVC, metav1.CreateOptions{})
-		require.NoError(t, err)
-
-		// Add the supervisor PVC to the runtime client too
-		err = runtimeClient.Create(ctx, supervisorPVC)
 		require.NoError(t, err)
 
 		c := &controller{
@@ -1752,6 +1779,7 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 				},
 			}).Build()
 			c := &controller{
+				guestClient:      modifyGuestClient(pvc.Name, "target"),
 				supervisorClient: testclient.NewClientset(pvc), supervisorRuntimeClient: runtimeClient,
 				supervisorNamespace: testNamespace,
 			}
@@ -1808,6 +1836,7 @@ func TestControllerModifyVolumeDoesNotPatchReplacement(t *testing.T) {
 		},
 	}).Build()
 	c := &controller{
+		guestClient:      modifyGuestClient(pvc.Name, "target"),
 		supervisorClient: testclient.NewClientset(pvc), supervisorRuntimeClient: client, supervisorNamespace: pvc.Namespace,
 	}
 	_, err = c.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
@@ -1815,6 +1844,22 @@ func TestControllerModifyVolumeDoesNotPatchReplacement(t *testing.T) {
 	})
 	require.True(t, patchCalled)
 	require.Equal(t, codes.Aborted, status.Code(err))
+	sameClaim := replacement.DeepCopy()
+	sameClaim.UID = pvc.UID
+	alreadyAtTarget := replacement.DeepCopy()
+	alreadyAtTarget.Spec.VolumeAttributesClassName = ptr.To("target")
+	alreadyAtTarget.Status.CurrentVolumeAttributesClassName = ptr.To("target")
+	for _, retry := range []*v1.PersistentVolumeClaim{replacement, sameClaim, alreadyAtTarget} {
+		// A restarted controller shares only the persisted Kubernetes objects.
+		restarted := &controller{guestClient: c.guestClient, supervisorClient: testclient.NewClientset(retry),
+			supervisorRuntimeClient: client, supervisorNamespace: pvc.Namespace}
+		patchCalled = false
+		_, err = restarted.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
+			VolumeId: pvc.Name, MutableParameters: map[string]string{common.AttributeSupervisorVolumeAttributesClass: "target"},
+		})
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.False(t, patchCalled)
+	}
 	var after v1.PersistentVolumeClaim
 	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(replacement), &after))
 	require.Equal(t, "unrelated", ptr.Deref(after.Spec.VolumeAttributesClassName, ""))
@@ -1840,7 +1885,8 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			supervisorNamespace: testNamespace,
 		}
 
-		err := c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 1*time.Second)
+		pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName}}
+		err := c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, time.Second)
 		assert.Error(t, err)
 		st, ok := status.FromError(err)
 		require.True(t, ok)
@@ -1862,7 +1908,8 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			supervisorNamespace: testNamespace,
 		}
 
-		err := c.waitForSupervisorPVCModifyVolume(cancelCtx, pvcName, targetVAC, 1*time.Second)
+		pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: pvcName}}
+		err := c.waitForSupervisorPVCModifyVolume(cancelCtx, pvc, targetVAC, time.Second)
 		assert.Error(t, err)
 		st, ok := status.FromError(err)
 		require.True(t, ok)
@@ -1881,7 +1928,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 				Name:      pvcName,
 				Namespace: testNamespace,
 			},
-			Spec:   v1.PersistentVolumeClaimSpec{},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &targetVAC},
 			Status: v1.PersistentVolumeClaimStatus{},
 		}
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(ctx, pvc, metav1.CreateOptions{})
@@ -1905,7 +1952,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			}
 		}()
 
-		err = c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 5*time.Second)
+		err = c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, 5*time.Second)
 		assert.NoError(t, err)
 	})
 
@@ -1920,7 +1967,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 				Name:      pvcName,
 				Namespace: testNamespace,
 			},
-			Spec:   v1.PersistentVolumeClaimSpec{},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &targetVAC},
 			Status: v1.PersistentVolumeClaimStatus{},
 		}
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(ctx, pvc, metav1.CreateOptions{})
@@ -1946,7 +1993,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			}
 		}()
 
-		err = c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 5*time.Second)
+		err = c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, 5*time.Second)
 		assert.Error(t, err)
 		st, ok := status.FromError(err)
 		require.True(t, ok)
@@ -1965,7 +2012,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 				Name:      pvcName,
 				Namespace: testNamespace,
 			},
-			Spec:   v1.PersistentVolumeClaimSpec{},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &targetVAC},
 			Status: v1.PersistentVolumeClaimStatus{},
 		}
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(ctx, pvc, metav1.CreateOptions{})
@@ -1977,7 +2024,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 		}
 
 		// Use very short timeout
-		err = c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 100*time.Millisecond)
+		err = c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, 100*time.Millisecond)
 		assert.Error(t, err)
 		st, ok := status.FromError(err)
 		require.True(t, ok)
@@ -1997,7 +2044,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 				Name:      pvcName,
 				Namespace: testNamespace,
 			},
-			Spec:   v1.PersistentVolumeClaimSpec{},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &targetVAC},
 			Status: v1.PersistentVolumeClaimStatus{},
 		}
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(ctx, pvc, metav1.CreateOptions{})
@@ -2032,7 +2079,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			}
 		}()
 
-		err = c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 5*time.Second)
+		err = c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, 5*time.Second)
 		assert.NoError(t, err)
 	})
 
@@ -2048,7 +2095,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 				Name:      pvcName,
 				Namespace: testNamespace,
 			},
-			Spec:   v1.PersistentVolumeClaimSpec{},
+			Spec:   v1.PersistentVolumeClaimSpec{VolumeAttributesClassName: &targetVAC},
 			Status: v1.PersistentVolumeClaimStatus{},
 		}
 		_, err := supervisorClient.CoreV1().PersistentVolumeClaims(testNamespace).Create(ctx, pvc, metav1.CreateOptions{})
@@ -2086,7 +2133,7 @@ func TestWaitForSupervisorPVCModifyVolume(t *testing.T) {
 			}
 		}()
 
-		err = c.waitForSupervisorPVCModifyVolume(ctx, pvcName, targetVAC, 5*time.Second)
+		err = c.waitForSupervisorPVCModifyVolume(ctx, pvc, targetVAC, 5*time.Second)
 		assert.NoError(t, err)
 	})
 }
@@ -2208,4 +2255,70 @@ func TestCreateVolumeVACFSSDisabledIgnoresMutableParams(t *testing.T) {
 		t.Fatalf("expected VolumeAttributesClassName to be nil when FSS disabled, got %q",
 			*pvc.Spec.VolumeAttributesClassName)
 	}
+}
+
+func TestWaitForSupervisorPVCModifyVolumeRejectsReplacement(t *testing.T) {
+	original := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "backing", UID: "uid", ResourceVersion: "12"}}
+	client := testclient.NewClientset()
+	events := watch.NewRaceFreeFake()
+	client.PrependWatchReactor("persistentvolumeclaims", func(action ktesting.Action) (bool, watch.Interface, error) {
+		require.Equal(t, original.ResourceVersion, action.(ktesting.WatchAction).GetWatchRestrictions().ResourceVersion)
+		return true, events, nil
+	})
+	replacement := original.DeepCopy()
+	replacement.UID = "other"
+	replacement.Spec.VolumeAttributesClassName = ptr.To("target")
+	replacement.Status.CurrentVolumeAttributesClassName = ptr.To("target")
+	events.Add(replacement)
+	c := &controller{supervisorClient: client, supervisorNamespace: testNamespace}
+	err := c.waitForSupervisorPVCModifyVolume(t.Context(), original, "target", time.Second)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func TestControllerModifyVolumeGuestRequestChanged(t *testing.T) {
+	client := modifyGuestClient("backing", "different")
+	c := &controller{guestClient: client}
+	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backing", UID: "original"}}
+	params := map[string]string{common.AttributePvName: "guest-volume", common.AttributePvcName: "claim",
+		common.AttributePvcNamespace: "guest"}
+	err := c.checkGuestModification(t.Context(), pvc, params, "target")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	for _, action := range client.Actions() {
+		require.NotEqual(t, "patch", action.GetVerb())
+		require.NotEqual(t, "list", action.GetVerb())
+	}
+}
+
+func TestControllerModifyVolumeChecksPolicySyncIntent(t *testing.T) {
+	ctx := t.Context()
+	guest := modifyGuestClient("backing", "target")
+	vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "target", UID: "sv-vac"},
+		DriverName: common.VSphereCSIDriverName, Parameters: map[string]string{common.AttributeStoragePolicyID: "different"}}
+	c := &controller{guestClient: guest, supervisorClient: testclient.NewClientset(vac)}
+	pv, err := guest.CoreV1().PersistentVolumes().Get(ctx, "guest-volume", metav1.GetOptions{})
+	require.NoError(t, err)
+	hint, err := policysync.MarshalPolicySyncHint(policysync.PolicySyncHint{
+		Sweep: "sync", SweepUID: "sweep", TargetVAC: "target", Time: metav1.Now()})
+	require.NoError(t, err)
+	intent, err := policysync.MarshalPolicySyncGuestIntent(policysync.PolicySyncGuestIntent{
+		SweepUID: "sweep", ItemUID: "item", GuestClusterID: "cluster", GuestPVUID: string(pv.UID),
+		GuestPVCNamespace: "guest", GuestPVCName: "claim", GuestPVCUID: "guest-uid", GuestPVCResourceVersion: "20",
+		TargetVAC: "guest-target", TargetVACUID: "replaced-vac"})
+	require.NoError(t, err)
+	backing := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backing", UID: "backing-uid",
+		Labels:      map[string]string{common.LabelPolicySyncPending: "true"},
+		Annotations: map[string]string{common.AnnPolicySyncTarget: hint, common.AnnPolicySyncGuestIntent: intent}}}
+	params := map[string]string{common.AttributePvName: pv.Name}
+	err = c.checkGuestModification(ctx, backing, params, "target")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "guest binding or VAC changed")
+
+	// A delayed RPC must still check the scanned policy after Supervisor cleanup.
+	_, err = common.PinGuestModification(ctx, guest, pv, backing, "target", "sweep", "policy-b")
+	require.NoError(t, err)
+	backing.Labels, backing.Annotations = nil, nil
+	err = c.checkGuestModification(ctx, backing, params, "target")
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.ErrorContains(t, err, "scanned policy")
 }

@@ -2401,3 +2401,53 @@ func TestTrackingOvertakenBeforeTerminalStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestScanPinsGuestPVCIdentity(t *testing.T) {
+	for _, mode := range []string{"unique", "missing", "ambiguous", "malformed", "wrong-cluster"} {
+		t.Run(mode, func(t *testing.T) {
+			pvc, pv := makeBoundPair("ns-a", "data", "pvc-uid", "sv-pv", "vol-1", "")
+			pvc.Labels = map[string]string{"guest/TKGService": "guest-uid"}
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "dry-run", UID: "dry-run-uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{DryRun: true, AllVolumes: true},
+			}
+			guest := &metadatav1alpha1.CnsVolumeMetadata{
+				ObjectMeta: metav1.ObjectMeta{Name: metadatav1alpha1.GetCnsVolumeMetadataName("guest-uid", "claim-uid"),
+					Namespace: pvc.Namespace},
+				Spec: metadatav1alpha1.CnsVolumeMetadataSpec{GuestClusterID: "guest-uid",
+					EntityType: metadatav1alpha1.CnsOperatorEntityTypePVC, VolumeNames: []string{pvc.Name},
+					Namespace: "app", EntityName: "claim"},
+			}
+			objects := []client.Object{sweep, guest}
+			switch mode {
+			case "missing":
+				objects = objects[:1]
+			case "ambiguous":
+				other := guest.DeepCopy()
+				other.Name = "guest-uid-other"
+				objects = append(objects, other)
+			case "malformed":
+				guest.Name = "wrong-prefix"
+			case "wrong-cluster":
+				guest.Spec.GuestClusterID, guest.Name = "peer", "peer-claim-uid"
+			}
+			h := newTestHarness(t, []runtime.Object{pvc, pv}, objects,
+				[]cnstypes.CnsVolume{makeBlockCNSVol("vol-1", "policy-b")})
+			h.reconciler.allowVKSPath = true
+			_, err := h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			items := h.listItems(string(sweep.UID))
+			require.Len(t, items, 1)
+			if mode == "unique" {
+				require.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, items[0].Status.State)
+				require.Equal(t, "claim-uid", items[0].Spec.GuestPVCUID)
+				require.Equal(t, "app", items[0].Status.GuestPVCNamespace)
+				require.Equal(t, "claim", items[0].Status.GuestPVCName)
+			} else {
+				require.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, items[0].Status.State)
+				require.Equal(t, policysyncv1alpha1.ReasonGuestClusterUnavailable, items[0].Status.Reason)
+			}
+		})
+	}
+}

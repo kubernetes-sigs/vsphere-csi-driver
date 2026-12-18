@@ -244,6 +244,7 @@ func TestGuestPolicySyncChecksIntentBeforeWrites(t *testing.T) {
 		guestPatches   int
 	}{
 		{"list", "volumeattachments", 0},
+		{"patch", "persistentvolumes", 0},
 		{"patch", "persistentvolumeclaims", 1},
 	} {
 		t.Run(tc.resource, func(t *testing.T) {
@@ -298,4 +299,19 @@ func TestGuestPolicySyncIntentSurvivesResultUpdates(t *testing.T) {
 	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
 	require.Equal(t, raw, f.backingPVC(t).Annotations[common.AnnPolicySyncGuestIntent])
 	require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+}
+
+func TestGuestPolicySyncLostIntentAfterLostResult(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.loseFirstResult(t)
+	// Simulate a Supervisor that has not yet installed the admission check.
+	f.backing = f.backingPVC(t)
+	delete(f.backing.Annotations, common.AnnPolicySyncGuestIntent)
+	updatePolicySyncBackingClaim(t, f)
+	restored := f.pvc.DeepCopy()
+	restored.ResourceVersion = "14"
+	updatePolicySyncGuestClaim(t, f, restored)
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
 }

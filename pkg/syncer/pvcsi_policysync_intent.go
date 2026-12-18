@@ -32,8 +32,16 @@ import (
 // Only the Supervisor can retire the intent along with its hint.
 func (r *guestPolicySyncRequest) guestIntent(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) (
 	*policysync.PolicySyncGuestIntent, error) {
+	if r.item.Spec.GuestPVCUID == "" || r.item.Spec.GuestPVCUID != string(pvc.UID) ||
+		(r.item.Status.GuestPVCName != "" && r.item.Status.GuestPVCName != pvc.Name) ||
+		(r.item.Status.GuestPVCNamespace != "" && r.item.Status.GuestPVCNamespace != pvc.Namespace) {
+		return nil, errors.New("guest claim no longer matches the claim identified during the scan")
+	}
 	raw, exists := r.pvc.Annotations[common.AnnPolicySyncGuestIntent]
 	if !exists {
+		if common.HasGuestModification(pv, r.hint.SweepUID) {
+			return nil, errors.New("missing Supervisor intent after pvCSI prepared the guest change")
+		}
 		return nil, nil
 	}
 	intent, err := policysync.ParsePolicySyncGuestIntent(raw)

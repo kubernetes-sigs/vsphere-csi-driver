@@ -31,19 +31,39 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
 
+// A retained guest PV can outlive its claim. Preserve the claim identity
+// separately from the fact that a volume has guest references.
+type guestVolumeMetadata struct {
+	clusterID, namespace, name, uid string
+	ambiguous                       bool
+}
+
 // listGuestVolumeNames finds Supervisor PVCs already referenced by guest metadata.
 // Statically registered volumes may have metadata before pvCSI backfills the PVC's markers.
-func listGuestVolumeNames(ctx context.Context, reader client.Reader, namespace string) (map[string]struct{}, error) {
+func listGuestVolumeNames(ctx context.Context, reader client.Reader, namespace string) (
+	map[string]guestVolumeMetadata, error) {
 	list := &metadata.CnsVolumeMetadataList{}
 	if err := reader.List(ctx, list, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("failed to list guest volume metadata in namespace %q: %w", namespace, err)
 	}
-	names := make(map[string]struct{})
+	names := make(map[string]guestVolumeMetadata)
 	for _, item := range list.Items {
-		if item.Spec.GuestClusterID != "" {
-			for _, name := range item.Spec.VolumeNames {
-				names[name] = struct{}{}
+		spec := &item.Spec
+		for _, name := range spec.VolumeNames {
+			info, seen := names[name]
+			if spec.GuestClusterID == "" || (seen && info.clusterID != spec.GuestClusterID) {
+				info.ambiguous = true
 			}
+			info.clusterID = spec.GuestClusterID
+			if spec.EntityType == metadata.CnsOperatorEntityTypePVC {
+				uid, ok := strings.CutPrefix(item.Name, spec.GuestClusterID+"-")
+				if !ok || uid == "" || info.uid != "" || len(spec.VolumeNames) != 1 ||
+					item.DeletionTimestamp != nil || spec.EntityName == "" || spec.Namespace == "" {
+					info.ambiguous = true
+				}
+				info.uid, info.name, info.namespace = uid, spec.EntityName, spec.Namespace
+			}
+			names[name] = info
 		}
 	}
 	return names, nil

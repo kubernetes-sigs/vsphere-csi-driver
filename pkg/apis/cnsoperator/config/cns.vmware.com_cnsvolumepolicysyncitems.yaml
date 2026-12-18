@@ -91,6 +91,10 @@ spec:
               guestClusterID:
                 description: GuestClusterID is the VKS cluster UID.
                 type: string
+              guestPVCUID:
+                description: GuestPVCUID identifies the guest claim observed in CnsVolumeMetadata
+                  at scan time.
+                type: string
               previousVAC:
                 description: |-
                   PreviousVAC is the PVC's spec.volumeAttributesClassName at scan time. It is empty when
@@ -138,8 +142,8 @@ spec:
               guestPVCNamespace:
                 description: |-
                   GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
-                  PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
-                  them in every result and the guest-reported value wins.
+                  PVC. The scan reads the guest-cluster-pvc annotation and requires matching
+                  CnsVolumeMetadata for a planned guest item. The spec pins the claim UID.
                 maxLength: 63
                 type: string
               hintWrittenTime:

@@ -874,6 +874,33 @@ webhooks:
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail
+  # Status updates can persist metadata. Keep ordinary status writes independent
+  # of webhook availability, including on PVCs that already carry a sweep record.
+  - name: pvc-status.validation.csi.vsphere.vmware.com
+    clientConfig:
+      service:
+        name: vmware-system-csi-webhook-service
+        namespace: vmware-system-csi
+        path: "/validate"
+    rules:
+      - apiGroups:   [""]
+        apiVersions: ["v1"]
+        operations:  ["UPDATE"]
+        resources:   ["persistentvolumeclaims/status"]
+        scope: "Namespaced"
+    matchConditions:
+      # Optional lookups distinguish a missing key from an empty value.
+      - name: policy-sync-metadata-changed
+        expression: >-
+          ['cns.vmware.com/volume-policy-synced-by', 'cns.vmware.com/volume-policy-synced-by-uid',
+           'cns.vmware.com/policy-sync-target', 'cns.vmware.com/policy-sync-guest-intent',
+           'cns.vmware.com/policy-sync-result'].exists(key,
+            object.metadata.?annotations[?key] != oldObject.metadata.?annotations[?key]) ||
+          object.metadata.?labels[?'cns.vmware.com/policy-sync-pending'] !=
+          oldObject.metadata.?labels[?'cns.vmware.com/policy-sync-pending']
+    sideEffects: None
+    admissionReviewVersions: ["v1"]
+    failurePolicy: Fail
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
@@ -937,6 +964,9 @@ apiVersion: rbac.authorization.k8s.io/v1
 metadata:
   name: vsphere-csi-webhook-cluster-role
 rules:
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncs", "cnsvolumepolicysyncitems"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["persistentvolumes", "persistentvolumeclaims"]
     verbs: ["get", "list", "watch"]

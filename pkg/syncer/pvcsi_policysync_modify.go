@@ -86,7 +86,7 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, name string) err
 	if err != nil {
 		return err
 	}
-	currentMapping := guestPolicySyncVACMapping(currentClass)
+	currentMapping := common.GuestSupervisorVAC(currentClass)
 	atTarget := currentMapping == request.hint.TargetVAC
 	target := currentClass
 	if !atTarget {
@@ -290,30 +290,13 @@ func (w *guestPolicySyncWatcher) getGuestVAC(ctx context.Context, name string) (
 	return vac, err
 }
 
-func guestPolicySyncVACMapping(vac *storagev1.VolumeAttributesClass) string {
-	if vac == nil || vac.DriverName != common.VSphereCSIDriverName || vac.DeletionTimestamp != nil {
-		return ""
-	}
-	var target string
-	found := false
-	for key, value := range vac.Parameters {
-		if strings.EqualFold(key, common.AttributeSupervisorVolumeAttributesClass) {
-			if found && value != target {
-				return ""
-			}
-			target, found = value, true
-		}
-	}
-	return target
-}
-
 func selectGuestPolicySyncVAC(classes []storagev1.VolumeAttributesClass, target string) (
 	*storagev1.VolumeAttributesClass, string) {
 	var match *storagev1.VolumeAttributesClass
 	ambiguous := false
 	for i := range classes {
 		vac := &classes[i]
-		if guestPolicySyncVACMapping(vac) != target {
+		if common.GuestSupervisorVAC(vac) != target {
 			continue
 		}
 		if vac.Name == target {
@@ -373,30 +356,29 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 	if attached {
 		return w.reportFailure(ctx, request, livePVC, policysync.ReasonAttached, "guest PV has a VolumeAttachment")
 	}
-	live, err := w.readRequest(ctx, request.pvc.Name)
-	if err != nil || !request.sameRequest(live) {
+	live, err := w.liveGuestPatchRequest(ctx, request, livePVC, target)
+	if err != nil || live == nil {
 		return err
 	}
-	old, malformed := live.result()
-	if live.hintError != nil || !live.hasExpectedVAC() || old != nil || malformed ||
-		live.pvc.Annotations[common.AnnPolicySyncGuestIntent] == "" ||
-		live.item.Status.State != policysync.VolumeSyncStateAwaitingGuest {
-		return nil
-	}
-	if live.hasConflictingModification() {
-		return w.writeResult(ctx, live, livePVC, policysync.PolicySyncResultFailed, policysync.ReasonModifyInProgress,
-			"Supervisor PVC has a conflicting modification or migration")
-	}
-
-	matches, err := w.guestVACUnchanged(ctx, target, live.hint.TargetVAC)
-	if err != nil {
+	// Preserve the backing identity before the guest change queues a resizer
+	// request. The Supervisor hint may be gone by the time the RPC arrives.
+	if _, err := common.PinGuestModification(ctx, w.guest, pv, live.pvc, live.hint.TargetVAC,
+		live.hint.SweepUID, live.item.Spec.ToStoragePolicyID); err != nil {
+		if errors.Is(err, common.ErrGuestModifySuperseded) {
+			return w.reportFailure(ctx, request, livePVC, policysync.ReasonStaleSupervisorHint, err.Error())
+		}
+		if reason := permanentGuestPatchFailure(err); reason != "" {
+			return w.reportFailure(ctx, request, livePVC, reason, err.Error())
+		}
 		return err
 	}
-	if !matches {
-		return w.writeResult(ctx, live, livePVC, policysync.PolicySyncResultFailed, policysync.ReasonStaleSupervisorHint,
-			"guest VAC changed before policy sync patch")
-	}
 
+	// The PV patch is a separate API write. Check for cancellation, a
+	// competing modification, or a replaced VAC before modifying the PVC.
+	live, err = w.liveGuestPatchRequest(ctx, request, livePVC, target)
+	if err != nil || live == nil {
+		return err
+	}
 	patch, err := guestPolicySyncPVCPatch(livePVC, map[string]string{
 		common.AnnVolumePolicySync:            request.hint.Sweep,
 		common.AnnVolumePolicySyncUID:         request.hint.SweepUID,
@@ -410,8 +392,8 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 	}
 	updated, err := w.guest.CoreV1().PersistentVolumeClaims(livePVC.Namespace).Patch(
 		ctx, livePVC.Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{})
-	if isPermanentGuestWebhookDenial(err) {
-		return w.reportFailure(ctx, request, livePVC, policysync.ReasonGuestWebhookDenied, err.Error())
+	if reason := permanentGuestPatchFailure(err); reason != "" {
+		return w.reportFailure(ctx, request, livePVC, reason, err.Error())
 	}
 	if err != nil {
 		return err
@@ -424,6 +406,36 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 			"Requested VolumeAttributesClass %q for policy sync sweep %q", target.Name, request.hint.Sweep)
 	}
 	return w.reportGuestVAC(ctx, request, updated, target)
+}
+
+func (w *guestPolicySyncWatcher) liveGuestPatchRequest(ctx context.Context, request *guestPolicySyncRequest,
+	livePVC *corev1.PersistentVolumeClaim, target *storagev1.VolumeAttributesClass) (*guestPolicySyncRequest, error) {
+	live, err := w.readRequest(ctx, request.pvc.Name)
+	if err != nil || !request.sameRequest(live) {
+		return nil, err
+	}
+	old, malformed := live.result()
+	if live.hintError != nil || !live.hasExpectedVAC() || old != nil || malformed ||
+		live.pvc.Annotations[common.AnnPolicySyncGuestIntent] == "" ||
+		live.item.Status.State != policysync.VolumeSyncStateAwaitingGuest {
+		return nil, nil
+	}
+	if live.hasConflictingModification() {
+		return nil, w.writeResult(ctx, live, livePVC, policysync.PolicySyncResultFailed, policysync.ReasonModifyInProgress,
+			"Supervisor PVC has a conflicting modification or migration")
+	}
+
+	matches, err := w.policySyncVACsUnchanged(ctx, target, live)
+	if err != nil {
+		return nil, err
+	}
+	if !matches {
+		return nil, w.writeResult(ctx, live, livePVC, policysync.PolicySyncResultFailed,
+			policysync.ReasonStaleSupervisorHint,
+			"guest or Supervisor VAC changed before policy sync patch")
+	}
+
+	return live, nil
 }
 
 func (w *guestPolicySyncWatcher) reportGuestVAC(ctx context.Context, request *guestPolicySyncRequest,
@@ -440,11 +452,7 @@ func (w *guestPolicySyncWatcher) reportGuestVAC(ctx context.Context, request *gu
 		}
 		return w.reportFailure(ctx, request, pvc, policysync.ReasonInfeasible, message)
 	}
-	previous, _ := request.result()
 	settled := crypto.IsVACPolicyEffective(pvc)
-	if previous != nil && !settled && guestResultMatchesClaim(previous, pvc) {
-		return nil
-	}
 	live, err := w.readRequest(ctx, request.pvc.Name)
 	if err != nil || !request.sameRequest(live) {
 		return err
@@ -456,33 +464,53 @@ func (w *guestPolicySyncWatcher) reportGuestVAC(ctx context.Context, request *gu
 		return w.writeResult(ctx, live, pvc, policysync.PolicySyncResultFailed, policysync.ReasonStaleSupervisorHint,
 			"guest PVC has already converged and will not request a Supervisor VAC change")
 	}
-	matches, err := w.guestVACUnchanged(ctx, guestVAC, live.hint.TargetVAC)
+	matches, err := w.policySyncVACsUnchanged(ctx, guestVAC, live)
 	if err != nil {
 		return err
 	}
 	if !matches {
 		return w.writeResult(ctx, live, pvc, policysync.PolicySyncResultFailed, policysync.ReasonStaleSupervisorHint,
-			"guest VAC changed before policy sync acknowledgement")
+			"guest or Supervisor VAC changed before policy sync acknowledgement")
 	}
 	return w.writeResult(ctx, live, pvc, policysync.PolicySyncResultApplied, "", "")
 }
 
-func (w *guestPolicySyncWatcher) guestVACUnchanged(ctx context.Context, expected *storagev1.VolumeAttributesClass,
-	target string) (bool, error) {
+func (w *guestPolicySyncWatcher) policySyncVACsUnchanged(ctx context.Context, expected *storagev1.VolumeAttributesClass,
+	request *guestPolicySyncRequest) (bool, error) {
+	target := request.hint.TargetVAC
+	supervisor, err := w.supervisor.StorageV1().VolumeAttributesClasses().Get(ctx, target, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil || !common.PolicySyncVACMatches(supervisor, request.item.Spec.ToStoragePolicyID) {
+		return false, err
+	}
 	vac, err := w.getGuestVAC(ctx, expected.Name)
-	return vac != nil && vac.UID == expected.UID && guestPolicySyncVACMapping(vac) == target, err
+	return vac != nil && vac.UID == expected.UID && common.GuestSupervisorVAC(vac) == target, err
 }
 
-func isPermanentGuestWebhookDenial(err error) bool {
+func permanentGuestPatchFailure(err error) string {
+	if apierrors.IsRequestEntityTooLargeError(err) {
+		return policysync.ReasonPatchFailed
+	}
 	if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) {
-		return false
+		return ""
 	}
 	webhook, explanation := common.AdmissionWebhookDenial(err)
+	if webhook == "" {
+		// Native validation failures include the total PVC annotation size limit.
+		if apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+			return policysync.ReasonPatchFailed
+		}
+		return ""
+	}
 	// The guest validator rejects requests when it cannot read policy or discovery data.
 	// Retry those dependency failures so the same request can recover.
-	return webhook != "" &&
-		!strings.Contains(explanation, "failed to determine whether the VolumeAttributesClass API is served") &&
-		!strings.Contains(explanation, "compatibility check failed (host-local policy restrictions)")
+	if strings.Contains(explanation, "failed to determine whether the VolumeAttributesClass API is served") ||
+		strings.Contains(explanation, "compatibility check failed (host-local policy restrictions)") {
+		return ""
+	}
+	return policysync.ReasonGuestWebhookDenied
 }
 
 func (w *guestPolicySyncWatcher) reportFailure(ctx context.Context, request *guestPolicySyncRequest,

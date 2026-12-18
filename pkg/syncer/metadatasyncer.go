@@ -3222,7 +3222,7 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create supervisorClient. Error: %+v", err)
 		}
-		metadataSyncer.replaceGuestSupervisorClients(supervisorClient, cnsClient)
+		metadataSyncer.replaceGuestSupervisorClients(cfg, supervisorClient, cnsClient)
 	}
 
 	if metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload &&
