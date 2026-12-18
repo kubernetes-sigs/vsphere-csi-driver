@@ -2103,6 +2103,36 @@ func (c *controller) getDatastoresForHostLocalLinkedClone(ctx context.Context, r
 	return []*cnsvsphere.DatastoreInfo{datastoreInfo}, nil
 }
 
+// createCNSVolumeInfoForFileVolume creates the CNSVolumeInfo CR for a newly created legacy vSAN file
+// service volume, in the same way CreateVolume does for block volumes. It is best effort and only logs a
+// failure, because the CNS volume already exists and the CSI full sync backfills a missing CR.
+func createCNSVolumeInfoForFileVolume(ctx context.Context, volumeID string, params map[string]string,
+	storagePolicyID, vCenter string, volSizeBytes int64) {
+	log := logger.GetLogger(ctx)
+	pvcNamespace, ok := params[common.AttributePvcNamespace]
+	if !ok {
+		log.Warnf("skipping the CnsVolumeInfo CR for volumeID %q due to missing pvc namespace "+
+			"in the CreateVolume request parameters", volumeID)
+		return
+	}
+	scName, ok := params[common.AttributeStorageClassName]
+	if !ok {
+		log.Warnf("skipping the CnsVolumeInfo CR for volumeID %q due to missing storage class name "+
+			"in the CreateVolume request parameters", volumeID)
+		return
+	}
+	capacity := resource.NewQuantity(volSizeBytes, resource.BinarySI)
+	// File volumes are never linked clones, and createFileVolume rejects VolumeAttributesClass, so the
+	// linked-clone flag is false and there is no VAC name.
+	err := volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeID, pvcNamespace,
+		storagePolicyID, scName, "", vCenter, capacity, false)
+	if err != nil {
+		log.Warnf("failed to store volumeID %q pvcNamespace %q StoragePolicyID %q StorageClassName %q "+
+			"and vCenter %q in CNSVolumeInfo CR. Error: %+v",
+			volumeID, pvcNamespace, storagePolicyID, scName, vCenter, err)
+	}
+}
+
 // createFileVolume creates a file volume based on the CreateVolumeRequest.
 func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 	isWorkloadDomainIsolationEnabled bool) (
@@ -2426,6 +2456,17 @@ func (c *controller) createFileVolume(ctx context.Context, req *csi.CreateVolume
 				}
 			}
 		}
+	}
+
+	// Create the CNSVolumeInfo CR now, as the block path does, instead of waiting for the next CSI full
+	// sync (every 30 minutes by default) to backfill it. The syncer reads the CR to decrease the
+	// StoragePolicyUsage "used" when the PV is deleted, and operations that look the volume up through
+	// the CR, such as expand, fail until it exists. It is created last, after the accessible topology
+	// is resolved, so the cleanup above for an InvalidTopologyProvisioningError has no CR to leave behind.
+	// If it cannot be created, the CSI full sync backfills it.
+	if isPodVMOnStretchSupervisorFSSEnabled {
+		createCNSVolumeInfoForFileVolume(ctx, volumeInfo.VolumeID.Id, req.Parameters, storagePolicyID,
+			vc.Config.Host.String(), volSizeBytes)
 	}
 
 	return resp, "", nil
