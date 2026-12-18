@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/task"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 	vim25types "github.com/vmware/govmomi/vim25/types"
@@ -553,7 +555,7 @@ func createFCDSoapFault(fault vim25types.AnyType, msg string) error {
 	return soap.WrapSoapFault(f)
 }
 
-func TestTranslateVslmError(t *testing.T) {
+func TestTranslateCbtVslmError(t *testing.T) {
 	ctx := context.Background()
 	ctx = logger.NewContextWithLogger(ctx)
 
@@ -566,6 +568,11 @@ func TestTranslateVslmError(t *testing.T) {
 			name:     "nil error",
 			err:      nil,
 			wantCode: codes.OK,
+		},
+		{
+			name:     "SOAP NotSupported",
+			err:      createFCDSoapFault(vim25types.NotSupported{}, "no supporting host"),
+			wantCode: codes.Internal,
 		},
 		{
 			name: "SOAP FileFault with noTrack",
@@ -714,7 +721,7 @@ func TestTranslateVslmError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := TranslateVslmError(ctx, tt.err)
+			err := TranslateCbtVslmError(ctx, tt.err)
 
 			if tt.err == nil {
 				if err != nil {
@@ -724,7 +731,8 @@ func TestTranslateVslmError(t *testing.T) {
 			}
 
 			if status.Code(err) != tt.wantCode {
-				t.Errorf("TranslateVslmError() returned code %v, want %v. Error: %v", status.Code(err), tt.wantCode, err)
+				t.Errorf("TranslateCbtVslmError() returned code %v, want %v. Error: %v",
+					status.Code(err), tt.wantCode, err)
 			}
 		})
 	}
@@ -745,94 +753,82 @@ func TestConnectVirtualCenter(t *testing.T) {
 }
 
 func TestQueryFCDAllocatedBlocks(t *testing.T) {
-	ctx := context.Background()
-	ctx = logger.NewContextWithLogger(ctx)
-
-	orig := QueryChangedDiskAreasHook
-	defer func() { QueryChangedDiskAreasHook = orig }()
+	ctx := logger.NewContextWithLogger(context.Background())
+	originalAllocated, originalChanged := QueryAllocatedDiskAreasHook, QueryChangedDiskAreasHook
+	t.Cleanup(func() {
+		QueryAllocatedDiskAreasHook, QueryChangedDiskAreasHook = originalAllocated, originalChanged
+	})
 
 	m := withVC(&defaultManager{}, &cnsvsphere.VirtualCenter{})
-
-	QueryChangedDiskAreasHook = func(
-		ctx context.Context,
-		vcenter *cnsvsphere.VirtualCenter,
-		volumeID, snapshotID vim25types.ID,
-		startingOffset int64,
-		changeID string,
-	) (*vim25types.DiskChangeInfo, error) {
-		assert.Equal(t, "*", changeID)
-		return &vim25types.DiskChangeInfo{
-			StartOffset: 0,
-			Length:      12288,
-			ChangedArea: []vim25types.DiskChangeExtent{
-				{Start: 0, Length: 4096},
-				{Start: 8192, Length: 4096},
-			},
-		}, nil
+	const offset = 8192
+	page := &vim25types.DiskChangeInfo{
+		StartOffset: offset,
+		Length:      8192,
+		ChangedArea: []vim25types.DiskChangeExtent{{Start: offset + 4096, Length: 4096}},
 	}
-	areas, next, err := m.QueryFCDAllocatedBlocks(ctx, "vol", "snap", 0)
-	assert.NoError(t, err)
-	assert.Len(t, areas, 2)
-	assert.Equal(t, uint64(12288), next)
-
-	QueryChangedDiskAreasHook = func(
-		ctx context.Context,
-		vcenter *cnsvsphere.VirtualCenter,
-		volumeID, snapshotID vim25types.ID,
-		startingOffset int64,
-		changeID string,
-	) (*vim25types.DiskChangeInfo, error) {
-		return &vim25types.DiskChangeInfo{
-			StartOffset: 0,
-			Length:      8192,
-			ChangedArea: []vim25types.DiskChangeExtent{
-				{Start: 0, Length: 4096},
-				{Start: 4096, Length: 4096},
-			},
-		}, nil
+	notSupported := createFCDSoapFault(vim25types.NotSupported{}, "no supporting host")
+	tests := []struct {
+		name      string
+		nativeErr error
+		wantCode  codes.Code
+	}{
+		{name: "not supported", nativeErr: notSupported, wantCode: codes.Unimplemented},
+		{
+			name: "CNS result with NotSupported cause",
+			nativeErr: soap.WrapVimFault(&cnstypes.CnsFault{MethodFault: vim25types.MethodFault{
+				FaultCause: &vim25types.LocalizedMethodFault{Fault: &vim25types.NotSupported{}},
+			}}),
+			wantCode: codes.Unimplemented,
+		},
+		{
+			name: "CNS task with an invalid start offset",
+			nativeErr: task.Error{LocalizedMethodFault: &vim25types.LocalizedMethodFault{
+				Fault: &vim25types.InvalidArgument{InvalidProperty: "startOffset"},
+			}},
+			wantCode: codes.OutOfRange,
+		},
+		{name: "native success"},
+		{name: "method not found", nativeErr: createFCDSoapFault(vim25types.MethodNotFound{}, ""),
+			wantCode: codes.Internal},
+		{name: "transport error", nativeErr: fmt.Errorf("connection closed: NotSupported"),
+			wantCode: codes.Internal},
+		{name: "other SOAP fault", nativeErr: createFCDSoapFault(vim25types.NotFound{}, "NotSupported"),
+			wantCode: codes.NotFound},
 	}
-	areas, next, err = m.QueryFCDAllocatedBlocks(ctx, "vol", "snap", 0)
-	assert.NoError(t, err)
-	assert.Len(t, areas, 2)
-	assert.Equal(t, uint64(8192), next)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nativeCalls := 0
+			QueryAllocatedDiskAreasHook = func(_ context.Context, vc *cnsvsphere.VirtualCenter,
+				vol cnstypes.CnsVolumeId, snap cnstypes.CnsSnapshotId, start int64) (*vim25types.DiskChangeInfo, error) {
+				nativeCalls++
+				assert.Same(t, m.vc(), vc)
+				assert.Equal(t, cnstypes.CnsVolumeId{Id: "vol"}, vol)
+				assert.Equal(t, cnstypes.CnsSnapshotId{Id: "snap"}, snap)
+				assert.Equal(t, int64(offset), start)
+				return page, tt.nativeErr
+			}
+			QueryChangedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+				_, _ vim25types.ID, _ int64, _ string) (*vim25types.DiskChangeInfo, error) {
+				t.Fatal("allocated-area lookup called QueryChangedDiskAreas")
+				return nil, nil
+			}
 
-	QueryChangedDiskAreasHook = func(
-		ctx context.Context,
-		vcenter *cnsvsphere.VirtualCenter,
-		volumeID, snapshotID vim25types.ID,
-		startingOffset int64,
-		changeID string,
-	) (*vim25types.DiskChangeInfo, error) {
-		return &vim25types.DiskChangeInfo{
-			StartOffset: 0,
-			Length:      12288,
-			ChangedArea: []vim25types.DiskChangeExtent{
-				{Start: 0, Length: 4096},
-				{Start: 4096, Length: 4096},
-				{Start: 8192, Length: 4096},
-			},
-		}, nil
+			areas, next, err := m.QueryFCDAllocatedBlocks(ctx, "vol", "snap", offset)
+			assert.Equal(t, 1, nativeCalls)
+			require.Equal(t, tt.wantCode, status.Code(err), "query error: %v", err)
+			if err == nil {
+				assert.Equal(t, []DiskArea{{Offset: offset + 4096, Length: 4096}}, areas)
+				assert.Equal(t, uint64(offset+8192), next)
+			} else {
+				assert.Empty(t, areas)
+				assert.Zero(t, next)
+			}
+		})
 	}
-	areas, next, err = m.QueryFCDAllocatedBlocks(ctx, "vol", "snap", 0)
-	assert.NoError(t, err)
-	assert.Len(t, areas, 3)
-	assert.Equal(t, uint64(12288), next)
-
-	QueryChangedDiskAreasHook = func(
-		ctx context.Context,
-		vcenter *cnsvsphere.VirtualCenter,
-		volumeID, snapshotID vim25types.ID,
-		startingOffset int64,
-		changeID string,
-	) (*vim25types.DiskChangeInfo, error) {
-		return nil, fmt.Errorf("vslm down")
-	}
-	_, _, err = m.QueryFCDAllocatedBlocks(ctx, "v", "s", 0)
-	assert.Error(t, err)
 
 	mNil := &defaultManager{}
-	_, _, err = mNil.QueryFCDAllocatedBlocks(ctx, "v", "s", 0)
-	assert.Error(t, err)
+	_, _, err := mNil.QueryFCDAllocatedBlocks(ctx, "vol", "snap", offset)
+	require.Error(t, err)
 }
 
 func TestQueryFCDChangedBlocks(t *testing.T) {

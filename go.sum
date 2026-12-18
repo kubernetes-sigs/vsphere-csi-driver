@@ -201,8 +201,8 @@ github.com/vmware-tanzu/vm-operator/api v1.9.1-0.20260423003402-51227659e236 h1:
 github.com/vmware-tanzu/vm-operator/api v1.9.1-0.20260423003402-51227659e236/go.mod h1:nWTPpxfe4gHuuYuFcrs86+NMxfkqPk3a3IlvI8TCWak=
 github.com/vmware-tanzu/vm-operator/external/byok v0.0.0-20260626202036-4f3bb257838c h1:E9XvcuEJ3CbrWzD+/2UaLkmOKqiM3VrjFwwfHaiGjcA=
 github.com/vmware-tanzu/vm-operator/external/byok v0.0.0-20260626202036-4f3bb257838c/go.mod h1:8tiuyYslzjLIUmOlXZuGKQdQP2ZgWGCVhVeyptmZYnk=
-github.com/vmware/govmomi v0.57.0-alpha.0.0.20261215041807-242f85d8a805 h1:DNdhNGooqyYjlyVRo++n2FGS+m4oTA1Bm9qcFzXHAs4=
-github.com/vmware/govmomi v0.57.0-alpha.0.0.20261215041807-242f85d8a805/go.mod h1:XI+N/NkdbIz5rOAVzfg4wbNJVj2CXUAZmzEEA7RCMh4=
+github.com/vmware/govmomi v0.57.0-alpha.0.0.20261217184448-7148084157ae h1:UAjOKNWcqDULD2QQ16U3sTWi/jFT7HFZ48QTM1Uq3mE=
+github.com/vmware/govmomi v0.57.0-alpha.0.0.20261217184448-7148084157ae/go.mod h1:XI+N/NkdbIz5rOAVzfg4wbNJVj2CXUAZmzEEA7RCMh4=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=

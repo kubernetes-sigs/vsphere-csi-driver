@@ -19,10 +19,12 @@ package wcp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/task"
 	"github.com/vmware/govmomi/vim25/soap"
 	vim25types "github.com/vmware/govmomi/vim25/types"
 	"google.golang.org/grpc"
@@ -45,10 +47,11 @@ const (
 
 type mockAllocatedServer struct {
 	grpc.ServerStream
-	ctx       context.Context
-	t         *testing.T
-	sendCount int
-	allBlocks []*csi.BlockMetadata
+	ctx        context.Context
+	t          *testing.T
+	sendCount  int
+	batchSizes []int
+	allBlocks  []*csi.BlockMetadata
 }
 
 func (m *mockAllocatedServer) Context() context.Context {
@@ -57,6 +60,7 @@ func (m *mockAllocatedServer) Context() context.Context {
 
 func (m *mockAllocatedServer) Send(resp *csi.GetMetadataAllocatedResponse) error {
 	m.sendCount++
+	m.batchSizes = append(m.batchSizes, len(resp.BlockMetadata))
 	m.allBlocks = append(m.allBlocks, resp.BlockMetadata...)
 	if m.t != nil && resp.BlockMetadataType != csi.BlockMetadataType_VARIABLE_LENGTH {
 		m.t.Errorf("Expected BlockMetadataType to be %v, got %v",
@@ -473,12 +477,12 @@ func TestGetMetadataAllocated_Success(t *testing.T) {
 	}
 	volID := respCreate.Volume.VolumeId
 
-	origHook := cnsvolume.QueryChangedDiskAreasHook
-	defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()
+	origHook := cnsvolume.QueryAllocatedDiskAreasHook
+	defer func() { cnsvolume.QueryAllocatedDiskAreasHook = origHook }()
 
-	cnsvolume.QueryChangedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
-		volumeID vim25types.ID, snapshotID vim25types.ID, startingOffset int64,
-		changeID string) (*vim25types.DiskChangeInfo, error) {
+	cnsvolume.QueryAllocatedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
+		volumeID cnstypes.CnsVolumeId, snapshotID cnstypes.CnsSnapshotId,
+		startingOffset int64) (*vim25types.DiskChangeInfo, error) {
 		// Only return areas that start at or after startingOffset so the
 		// pagination loop terminates correctly.
 		all := []vim25types.DiskChangeExtent{
@@ -597,11 +601,11 @@ func makeFCDSoapFault(fault vim25types.AnyType, msg string) error {
 	return soap.WrapSoapFault(f)
 }
 
-// TestVslmErrorToCSICode locks in the unit-level mapping used by the wcp
+// TestCbtQueryErrorToCSICode locks in the unit-level mapping used by the wcp
 // controller when wrapping VSLM errors: it must surface any explicit gRPC
 // status code from the inner error (e.g. FailedPrecondition / OutOfRange /
 // NotFound) and only fall back to Internal for plain errors.
-func TestVslmErrorToCSICode(t *testing.T) {
+func TestCbtQueryErrorToCSICode(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
@@ -617,19 +621,18 @@ func TestVslmErrorToCSICode(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := vslmErrorToCSICode(tt.err); got != tt.want {
-				t.Errorf("vslmErrorToCSICode(%v) = %v, want %v", tt.err, got, tt.want)
+			if got := cbtQueryErrorToCSICode(tt.err); got != tt.want {
+				t.Errorf("cbtQueryErrorToCSICode(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}
 }
 
 // runVSLMErrorPropagationCase asserts that the wcp controller propagates the
-// gRPC status code produced by volume.TranslateVslmError end-to-end (instead
+// gRPC status code produced by the CNS or VSLM CBT error translator end-to-end (instead
 // of overwriting it with codes.Internal).
 //
-// Each case: stub QueryChangedDiskAreasHook to return a SOAP fault, then drive
-// either GetMetadataAllocated or GetMetadataDelta and assert status.Code(err).
+// Inject a SOAP fault into the VSLM call used by the RPC and check the returned gRPC status.
 func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.AnyType,
 	faultMsg string, isDelta bool, wantCode codes.Code) {
 	t.Run(name, func(t *testing.T) {
@@ -661,15 +664,14 @@ func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.
 		}
 		volID := respCreate.Volume.VolumeId
 
-		origHook := cnsvolume.QueryChangedDiskAreasHook
-		defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()
-		cnsvolume.QueryChangedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
-			volumeID vim25types.ID, snapshotID vim25types.ID, startingOffset int64,
-			changeID string) (*vim25types.DiskChangeInfo, error) {
-			return nil, makeFCDSoapFault(vimFault, faultMsg)
-		}
-
+		fault := makeFCDSoapFault(vimFault, faultMsg)
 		if isDelta {
+			origHook := cnsvolume.QueryChangedDiskAreasHook
+			defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()
+			cnsvolume.QueryChangedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+				_, _ vim25types.ID, _ int64, _ string) (*vim25types.DiskChangeInfo, error) {
+				return nil, fault
+			}
 			req := &csi.GetMetadataDeltaRequest{
 				BaseSnapshotId:   testValidChangeID,
 				TargetSnapshotId: volID + "+snapshot-456",
@@ -677,6 +679,12 @@ func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.
 			}
 			err = ct.controller.GetMetadataDelta(req, &mockDeltaServer{ctx: ctx})
 		} else {
+			origHook := cnsvolume.QueryAllocatedDiskAreasHook
+			defer func() { cnsvolume.QueryAllocatedDiskAreasHook = origHook }()
+			cnsvolume.QueryAllocatedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+				_ cnstypes.CnsVolumeId, _ cnstypes.CnsSnapshotId, _ int64) (*vim25types.DiskChangeInfo, error) {
+				return nil, fault
+			}
 			req := &csi.GetMetadataAllocatedRequest{
 				SnapshotId: volID + "+snapshot-456",
 				MaxResults: 1,
@@ -695,7 +703,7 @@ func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.
 
 // TestGetMetadataAllocated_PreservesVSLMErrorCode verifies that for
 // GetMetadataAllocated the controller surfaces the gRPC code chosen by
-// volume.TranslateVslmError instead of clobbering it with codes.Internal.
+// volume.TranslateCbtCnsError instead of clobbering it with codes.Internal.
 func TestGetMetadataAllocated_PreservesVSLMErrorCode(t *testing.T) {
 	// noTrack -> CBT not enabled -> FailedPrecondition.
 	runVSLMErrorPropagationCase(t, "FailedPrecondition_noTrack",
@@ -801,40 +809,61 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 	}
 	volID := respCreate.Volume.VolumeId
 
-	origHook := cnsvolume.QueryChangedDiskAreasHook
-	defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()
+	originalAllocated, originalChanged := cnsvolume.QueryAllocatedDiskAreasHook, cnsvolume.QueryChangedDiskAreasHook
+	t.Cleanup(func() {
+		cnsvolume.QueryAllocatedDiskAreasHook, cnsvolume.QueryChangedDiskAreasHook = originalAllocated, originalChanged
+	})
 
-	// Stub the hook to return areas in multiple pages to exercise VADP pagination.
-	// With maxResults=1 the controller will also batch the returned areas,
-	// issuing 3 separate server.Send() calls.
-	cnsvolume.QueryChangedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
-		volumeID vim25types.ID, snapshotID vim25types.ID, startingOffset int64,
-		changeID string) (*vim25types.DiskChangeInfo, error) {
-
-		var area []vim25types.DiskChangeExtent
-		var length int64
-
+	var nativeOffsets []int64
+	cnsvolume.QueryAllocatedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ cnstypes.CnsVolumeId, _ cnstypes.CnsSnapshotId, startingOffset int64) (*vim25types.DiskChangeInfo, error) {
+		nativeOffsets = append(nativeOffsets, startingOffset)
 		switch startingOffset {
 		case 0:
-			area = []vim25types.DiskChangeExtent{
-				{Start: 0, Length: 4096},
-				{Start: 4096, Length: 4096},
-			}
-			length = 8192
-		case 8192:
-			area = []vim25types.DiskChangeExtent{
-				{Start: 8192, Length: 4096},
-			}
-			length = volumeCapacityBytes - 8192
+			return &vim25types.DiskChangeInfo{Length: 4096}, nil
+		case 4096:
+			return &vim25types.DiskChangeInfo{
+				StartOffset: startingOffset,
+				Length:      8192,
+				ChangedArea: []vim25types.DiskChangeExtent{
+					{Start: 4096, Length: 4096},
+					{Start: 8192, Length: 4096},
+				},
+			}, nil
+		case 12288:
+			return nil, task.Error{LocalizedMethodFault: &vim25types.LocalizedMethodFault{
+				Fault: &vim25types.NotSupported{}, LocalizedMessage: "no supporting host",
+			}}
 		default:
-			area = nil
-			length = volumeCapacityBytes - startingOffset
+			t.Fatalf("Unexpected allocated disk area offset %d", startingOffset)
+			return nil, nil
 		}
+	}
 
+	var legacyOffsets []int64
+	var legacyErr error
+	cnsvolume.QueryChangedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		volumeID, snapshotID vim25types.ID, startingOffset int64, changeID string) (*vim25types.DiskChangeInfo, error) {
+		legacyOffsets = append(legacyOffsets, startingOffset)
+		if volumeID.Id != volID || snapshotID.Id != "snapshot-pagination" || changeID != "*" {
+			t.Fatalf("Unexpected fallback request for volume %q, snapshot %q, offset %d, change ID %q",
+				volumeID.Id, snapshotID.Id, startingOffset, changeID)
+		}
+		if legacyErr != nil {
+			return nil, legacyErr
+		}
+		nextOffset := volumeCapacityBytes
+		switch startingOffset {
+		case 12288:
+			nextOffset = 16384
+		case 16384:
+		default:
+			t.Fatalf("Unexpected legacy disk area offset %d", startingOffset)
+		}
 		return &vim25types.DiskChangeInfo{
 			StartOffset: startingOffset,
-			Length:      length,
-			ChangedArea: area,
+			Length:      nextOffset - startingOffset,
+			ChangedArea: []vim25types.DiskChangeExtent{{Start: startingOffset, Length: 4096}},
 		}, nil
 	}
 
@@ -848,11 +877,42 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 		t.Fatalf("GetMetadataAllocated returned unexpected error: %v", err)
 	}
 
-	if srv.sendCount != 3 {
-		t.Errorf("Expected 3 server.Send() calls (one per block batch), got %d", srv.sendCount)
+	if want := []int64{0, 4096, 12288}; !slices.Equal(nativeOffsets, want) {
+		t.Errorf("Native query offsets = %v, want %v", nativeOffsets, want)
 	}
-	if len(srv.allBlocks) != 3 {
-		t.Errorf("Expected 3 total BlockMetadata entries, got %d", len(srv.allBlocks))
+	if want := []int64{12288, 16384}; !slices.Equal(legacyOffsets, want) {
+		t.Errorf("Legacy query offsets = %v, want %v", legacyOffsets, want)
+	}
+	if srv.sendCount != 4 {
+		t.Errorf("Expected 4 server.Send() calls (one per block batch), got %d", srv.sendCount)
+	}
+	for i, size := range srv.batchSizes {
+		if size != 1 {
+			t.Errorf("Batch %d: expected one block, got %d", i, size)
+		}
+	}
+	wantOffsets := []int64{4096, 8192, 12288, 16384}
+	if len(srv.allBlocks) != len(wantOffsets) {
+		t.Fatalf("Expected %d total BlockMetadata entries, got %d", len(wantOffsets), len(srv.allBlocks))
+	}
+	for i, block := range srv.allBlocks {
+		if block.GetByteOffset() != wantOffsets[i] || block.GetSizeBytes() != 4096 {
+			t.Errorf("Block %d: expected offset %d and size 4096, got offset %d and size %d",
+				i, wantOffsets[i], block.GetByteOffset(), block.GetSizeBytes())
+		}
+	}
+
+	// A new stream tries the native method again and surfaces any legacy query failure.
+	nativeOffsets, legacyOffsets = nil, nil
+	legacyErr = makeFCDSoapFault(vim25types.InvalidArgument{InvalidProperty: "startOffset"}, "")
+	req.StartingOffset = 12288
+	err = ct.controller.GetMetadataAllocated(req, &mockAllocatedServer{ctx: ctx, t: t})
+	if status.Code(err) != codes.OutOfRange {
+		t.Errorf("Expected OutOfRange from the legacy query, got %v", err)
+	}
+	if want := []int64{12288}; !slices.Equal(nativeOffsets, want) || !slices.Equal(legacyOffsets, want) {
+		t.Errorf("Second stream queried native offsets %v and legacy offsets %v, want %v for both",
+			nativeOffsets, legacyOffsets, want)
 	}
 }
 
