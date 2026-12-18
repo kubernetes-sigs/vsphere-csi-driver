@@ -124,7 +124,7 @@ func GetSharedToken(ctx context.Context, options SharedTokenOptions) (string, er
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("invalid vc session manager response: %s", resp.Status)
+		return "", fmt.Errorf("vc-session-manager at %q returned HTTP status %s", options.URL, resp.Status)
 	}
 
 	token := &SharedSessionResponse{}
@@ -134,7 +134,7 @@ func GetSharedToken(ctx context.Context, options SharedTokenOptions) (string, er
 	}
 
 	if token.Token == "" {
-		return "", fmt.Errorf("returned vc session token is empty")
+		return "", fmt.Errorf("vc-session-manager at %q returned an empty session token", options.URL)
 	}
 	return token.Token, nil
 }

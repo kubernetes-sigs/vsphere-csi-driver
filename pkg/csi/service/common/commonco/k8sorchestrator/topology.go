@@ -869,7 +869,7 @@ func addResourceVersion(patchBytes []byte, resourceVersion string) ([]byte, erro
 	var patchMap map[string]interface{}
 	err := json.Unmarshal(patchBytes, &patchMap)
 	if err != nil {
-		return nil, fmt.Errorf("error unmarshalling patch with %v", err)
+		return nil, fmt.Errorf("failed to unmarshal the CSINodeTopology patch: %v", err)
 	}
 	u := unstructured.Unstructured{Object: patchMap}
 	a, err := apiMeta.Accessor(&u)
@@ -947,7 +947,7 @@ func createCSINodeTopologyInstance(ctx context.Context,
 	err = volTopology.csiNodeTopologyK8sClient.Create(ctx, csiNodeTopologySpec)
 	if err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			msg := fmt.Sprintf("failed to create CSINodeTopology CR. Error: %+v", err)
+			msg := fmt.Sprintf("failed to create CSINodeTopology CR for node %q. Error: %+v", nodeInfo.NodeName, err)
 			return errors.New(msg)
 		} else {
 			log.Infof("CSINodeTopology instance already exists for NodeName: %q", nodeInfo.NodeName)
