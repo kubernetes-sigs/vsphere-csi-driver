@@ -104,6 +104,11 @@ var (
 	// There is a separate lock for each VC.
 	volumeOperationsLock map[commontypes.FQDN]*sync.Mutex
 
+	// volumeOperationsLockMapMu guards writes to the volumeOperationsLock map and the reads
+	// of LockVolumeOperations. The CNS operator controllers start alongside the metadata
+	// syncer and may look up a lock while the map is being created.
+	volumeOperationsLockMapMu sync.RWMutex
+
 	// volumeInfoCrDeletionMap tracks CRs for volumes that exist in
 	// the cluster but the corresponding PV for that volume does not exist.
 	// A separate map is maintained for each VC.

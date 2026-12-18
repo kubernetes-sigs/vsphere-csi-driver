@@ -3,7 +3,9 @@ package common
 import (
 	"context"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/stretchr/testify/assert"
@@ -717,4 +719,67 @@ func TestIsExpansionRequiredFileVolume(t *testing.T) {
 			&fakeQueryVolumeManager{result: &cnstypes.CnsQueryResult{}})
 		assert.Error(t, err)
 	})
+}
+
+// fakeSnapshotQueryManager answers QuerySnapshots and QueryAllVolume the way CNS does: the IDs in
+// the results are lower case, whatever case the query used. Any other Manager method panics.
+type fakeSnapshotQueryManager struct {
+	cnsvolume.Manager
+	volumeID   string
+	snapshotID string
+	sizeMB     int64
+}
+
+func (f *fakeSnapshotQueryManager) QuerySnapshots(_ context.Context, _ cnstypes.CnsSnapshotQueryFilter) (
+	*cnstypes.CnsSnapshotQueryResult, error) {
+	return &cnstypes.CnsSnapshotQueryResult{
+		Entries: []cnstypes.CnsSnapshotQueryResultEntry{{
+			Snapshot: cnstypes.CnsSnapshot{
+				SnapshotId: cnstypes.CnsSnapshotId{Id: f.snapshotID},
+				VolumeId:   cnstypes.CnsVolumeId{Id: f.volumeID},
+				CreateTime: time.Now(),
+			},
+		}},
+		Cursor: cnstypes.CnsCursor{Offset: 1, TotalRecords: 1},
+	}, nil
+}
+
+func (f *fakeSnapshotQueryManager) QueryAllVolume(_ context.Context, _ cnstypes.CnsQueryFilter,
+	_ cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
+	return &cnstypes.CnsQueryResult{
+		Volumes: []cnstypes.CnsVolume{{
+			VolumeId:   cnstypes.CnsVolumeId{Id: f.volumeID},
+			VolumeType: BlockVolumeType,
+			BackingObjectDetails: &cnstypes.CnsBlockBackingDetails{
+				CnsBackingObjectDetails: cnstypes.CnsBackingObjectDetails{CapacityInMb: f.sizeMB},
+			},
+		}},
+	}, nil
+}
+
+// A static VolumeSnapshotContent handle can be written in any case. CNS returns the volume in
+// lower case, so the size lookup must not depend on the case of the handle.
+func TestQueryVolumeSnapshotMatchesHandleInAnyCase(t *testing.T) {
+	const volumeID = "70b8d205-f9c4-46ce-9dc1-6e81a5a52d7a"
+	const snapshotID = "853c0002-1547-46c8-87ba-763c3f8fd2c0"
+	m := &fakeSnapshotQueryManager{volumeID: volumeID, snapshotID: snapshotID, sizeMB: 1024}
+	tests := []struct {
+		name   string
+		volID  string
+		snapID string
+	}{
+		{"lowercase", volumeID, snapshotID},
+		{"uppercase", strings.ToUpper(volumeID), strings.ToUpper(snapshotID)},
+		{"mixed case", strings.ToUpper(volumeID[:18]) + volumeID[18:], snapshotID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snapshots, err := QueryVolumeSnapshot(context.Background(), m, tt.volID, tt.snapID, 10)
+			require.NoError(t, err)
+			require.Len(t, snapshots, 1)
+			assert.Equal(t, 1024*MbInBytes, snapshots[0].SizeBytes)
+			// The CSI snapshot ID keeps the handle as written.
+			assert.Equal(t, tt.volID+VSphereCSISnapshotIdDelimiter+tt.snapID, snapshots[0].SnapshotId)
+		})
+	}
 }

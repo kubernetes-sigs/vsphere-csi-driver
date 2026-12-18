@@ -75,7 +75,7 @@ func TestExpandAlreadyAtRequestedSize(t *testing.T) {
 	t.Run("no stored operation: nothing is created", func(t *testing.T) {
 		ctx := logger.NewContextWithLogger(context.Background())
 		store := &recordingOperationStore{}
-		faultType, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, volumeID, 1024, params, false)
+		faultType, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, nil, volumeID, 1024, params, false)
 		require.NoError(t, err)
 		assert.Empty(t, faultType)
 		assert.Empty(t, store.stored)
@@ -84,7 +84,7 @@ func TestExpandAlreadyAtRequestedSize(t *testing.T) {
 	t.Run("stale in-progress operation without a task is completed", func(t *testing.T) {
 		ctx := logger.NewContextWithLogger(context.Background())
 		store := &recordingOperationStore{details: operationWithStatus(taskInvocationStatusInProgress, "")}
-		_, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, volumeID, 1024, params, false)
+		_, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, nil, volumeID, 1024, params, false)
 		require.NoError(t, err)
 		require.Len(t, store.stored, 1)
 		assert.Equal(t, taskInvocationStatusSuccess, store.stored[0].OperationDetails.TaskStatus)
@@ -95,7 +95,7 @@ func TestExpandAlreadyAtRequestedSize(t *testing.T) {
 			ctx := logger.NewContextWithLogger(context.Background())
 			// A smaller recorded capacity makes the Success record skip the "already expanded" shortcut.
 			store := &recordingOperationStore{details: operationWithStatus(status, "")}
-			_, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, volumeID, 2048, params, false)
+			_, err := newManager(store).expandVolumeWithImprovedIdempotency(ctx, nil, nil, volumeID, 2048, params, false)
 			require.NoError(t, err, status)
 			assert.Empty(t, store.stored, status)
 		}

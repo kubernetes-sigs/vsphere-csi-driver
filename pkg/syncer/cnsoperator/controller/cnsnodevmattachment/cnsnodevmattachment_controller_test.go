@@ -978,7 +978,7 @@ func TestRemoveFinalizerFromPVCWithUsedByAnnotations(t *testing.T) {
 				Build()
 
 			// Call removeFinalizerFromPVC
-			faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
+			faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, nil, pvc, "test-node-uuid")
 
 			// Should never return an error
 			assert.NoError(t, err)
@@ -1037,7 +1037,7 @@ func TestRemoveFinalizerFromPVCPersistsToAPIServer(t *testing.T) {
 		WithObjects(pvc).
 		Build()
 
-	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, nil, pvc, "test-node-uuid")
 	require.NoError(t, err)
 	assert.Empty(t, faultType)
 
@@ -1072,7 +1072,7 @@ func TestRemoveFinalizerFromPVCUsesAPIServerCopy(t *testing.T) {
 	cached := stored.DeepCopy()
 	cached.Annotations = nil
 
-	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, cached)
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, nil, cached, "test-node-uuid")
 	require.NoError(t, err)
 	assert.Empty(t, faultType)
 
@@ -1097,7 +1097,7 @@ func TestRemoveFinalizerFromPVCNotFoundOnAPIServer(t *testing.T) {
 			Finalizers: []string{cnsoptypes.CNSPvcFinalizer},
 		},
 	}
-	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, pvc)
+	faultType, err := removeFinalizerFromPVC(ctx, fakeClient, fakeClient, nil, pvc, "test-node-uuid")
 	require.NoError(t, err)
 	assert.Empty(t, faultType)
 }

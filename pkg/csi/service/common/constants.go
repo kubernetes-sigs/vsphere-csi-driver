@@ -90,6 +90,10 @@ const (
 	// case-insensitive parameter names received in CreateVolumeRequest.
 	AttributeHostLocalPolicy = "hostlocalpolicy"
 
+	// AnnHostLocalPolicy is "true" on StorageClasses and VolumeAttributesClasses
+	// backed by a host-local storage policy.
+	AnnHostLocalPolicy = "cns.vmware.com/hostLocalPolicy"
+
 	// AttributePvName represents the name of the PV
 	AttributePvName = "csi.storage.k8s.io/pv/name"
 
@@ -784,6 +788,54 @@ const (
 	// MigrationCRKindVolume is the value of AnnMigrationCRKind for detached PVCs.
 	// The Mobility Operator handles detached PVCs via the VolumeMigration CR.
 	MigrationCRKindVolume = "VolumeMigration"
+	// LabelManagedBySPC is set by the Mobility Operator on a migration CR managed by a
+	// StoragePolicyChange, with the SPC name as the label value.
+	LabelManagedBySPC = "mobility-operator.vmware.com/managed-by-spc"
+
+	// CNSBatchRelocatePolicySync is the WCP capability of a Supervisor that supports syncing the
+	// Kubernetes view of a volume's storage policy after a CNS batch relocate: the
+	// CnsVolumePolicySync controller, its CRDs, and the hint handling on Supervisor PVCs. WCP
+	// sets it at build time; there is no vCenter side switch.
+	//
+	// It is in WCPFeatureStatesSupportsLateEnablement, which only makes IsFSSEnabled re-read the
+	// Capabilities CR while the capability is false. The syncer, on the Supervisor and in pvCSI,
+	// reads it once at startup into syncer.IsCNSBatchRelocatePolicySyncEnabled and starts
+	// HandleLateEnablementOfCapability while it is false, so the syncer restarts when WCP turns it
+	// on. On the Supervisor, InitWorkloadPolicySyncCapabilities does this before the CNS operator starts.
+	// Consumers read that cached value, never IsFSSEnabled per PVC: each check of a false value
+	// is a GET on the Capabilities CR.
+	CNSBatchRelocatePolicySync = "supports_CNS_batch_relocate_policy_sync"
+	// CNSBatchRelocatePolicySyncFSS is the pvCSI FSS paired with CNSBatchRelocatePolicySync. The
+	// hint watcher in a VKS cluster runs only when both are enabled.
+	CNSBatchRelocatePolicySyncFSS = "CNS_BATCH_RELOCATE_POLICY_SYNC"
+
+	// AnnVolumePolicySync is set by a CnsVolumePolicySync sweep on the PVC it changed, with the
+	// name of the sweep as the value, so the change can be traced. It is set on the Supervisor
+	// PVC for a Supervisor PVC, and by pvCSI on the guest PVC for a VKS-backed PVC. Its key differs
+	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
+	// so a label selector on PVCs never matches it.
+	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
+	// AnnVolumePolicySyncUID identifies which sweep patched a Supervisor PVC, even if the name is reused.
+	AnnVolumePolicySyncUID = "cns.vmware.com/volume-policy-synced-by-uid"
+	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
+	// pvCSI applied a sweep's hint.
+	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"
+	// LabelPolicySyncPending is set to "true" on a Supervisor PVC that backs a VKS guest PVC
+	// while a sweep's hint is on it. A hint is JSON and cannot be a label, so the label exists
+	// only so that pvCSI can run one cheap, filtered watch instead of reading every PVC.
+	LabelPolicySyncPending = "cns.vmware.com/policy-sync-pending"
+	// AnnPolicySyncTarget is the Supervisor PVC annotation that carries the hint (a JSON
+	// PolicySyncHint). Only the Supervisor CSI service account may write it.
+	AnnPolicySyncTarget = "cns.vmware.com/policy-sync-target"
+	// AnnPolicySyncResult is the Supervisor PVC annotation that carries pvCSI's result for a hint
+	// (a JSON PolicySyncResult). Only the pvCSI service account of the owning VKS cluster, or the
+	// Supervisor CSI service account when it cleans up, may write it.
+	AnnPolicySyncResult = "cns.vmware.com/policy-sync-result"
+	// AnnPolicySyncOptOut opts a guest PVC, or a whole guest namespace, out of hints from the
+	// Supervisor when its value is PolicySyncOptOutDisabled.
+	AnnPolicySyncOptOut = "cns.vmware.com/policy-sync"
+	// PolicySyncOptOutDisabled is the AnnPolicySyncOptOut value that opts out.
+	PolicySyncOptOutDisabled = "disabled"
 
 	// AnnVMDeleteProtectionCleared is set on a PVC after the keepAfterDeleteVm
 	// control flag has been cleared due to VM ownerRef presence. This prevents
@@ -814,6 +866,12 @@ const (
 	// and PodVM v2 are both enabled; rejected otherwise.
 	AttributeHostLocalTopology = "cns.vmware.com/host-local-topology"
 
+	// CnsVolumeAffinity is the WCP capability that indicates the vCenter accepts and
+	// returns the affinity (zones and host) of a volume in the CNS volume metadata. When it
+	// is enabled on the supervisor, the syncer records a volume's zones from the PV node
+	// affinity in CNS so that clients need not infer them from the datastore.
+	CnsVolumeAffinity = "supports_cns_volume_affinity"
+
 	// PodVMV2Support indicates Supervisor support for cluster-backed virtual nodes.
 	PodVMV2Support = "supports_podvm_v2"
 	// PodVMV2SupportFSS is the pvCSI FSS paired with PodVMV2Support on the supervisor.
@@ -841,6 +899,13 @@ const (
 	// the Supervisor supports attached-disk snapshot protection. Each CSI process reads it
 	// once at startup and restarts through late enablement when it turns on.
 	SupportsAttachedDiskSnapshotProtection = "supports_attached_disk_snapshot_protection"
+
+	// AttachedVolumeSnapshotProtection is the CSI-internal FSS, in the csi-feature-states
+	// ConfigMap, that gates attached-disk snapshot protection together with the
+	// SupportsAttachedDiskSnapshotProtection capability. The feature is on only when both are on.
+	// Each CSI process reads it once at startup, so a change takes effect on the next restart.
+	// It is not a WCP capability, so it is deliberately absent from WCPFeatureStates.
+	AttachedVolumeSnapshotProtection = "attached-volume-snapshot-protection"
 
 	// VKSRegisterVolume is the guest-cluster FSS that gates the VKSRegisterVolume
 	// operator. Requires the flag to be true in both the guest PVCSI ConfigMap and the
@@ -875,11 +940,13 @@ var WCPFeatureStates = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	CnsVolumeAffinity:                       {},
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
 	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
+	CNSBatchRelocatePolicySync:              {},
 }
 
 // WCPFeatureStatesSupportsLateEnablement contains capabilities that can be enabled later
@@ -901,11 +968,13 @@ var WCPFeatureStatesSupportsLateEnablement = map[string]struct{}{
 	SupportsPerNamespaceNetworkProviders:    {},
 	VMPVCStoragePolicyMutability:            {},
 	HostLocalStorageSupport:                 {},
+	CnsVolumeAffinity:                       {},
 	PodVMV2Support:                          {},
 	VSphereDPLPModernApp:                    {},
 	SupportsSnapServiceLocalProtection:      {},
 	SupportsAttachedDiskSnapshotProtection:  {},
 	SupportsSelfManagedMode:                 {},
+	CNSBatchRelocatePolicySync:              {},
 }
 
 // WCPFeatureAssociatedWithPVCSI contains FSS name used in PVCSI and associated WCP Capability name on a
@@ -921,4 +990,5 @@ var WCPFeatureStateAssociatedWithPVCSI = map[string]string{
 	HostLocalStorageSupportFSS:              HostLocalStorageSupport,
 	PodVMV2SupportFSS:                       PodVMV2Support,
 	SupportsExposingStoragePolicyAttributes: SupportsExposingStoragePolicyAttributes,
+	CNSBatchRelocatePolicySyncFSS:           CNSBatchRelocatePolicySync,
 }

@@ -222,33 +222,35 @@ func updateQueryResult(ctx context.Context, vc *cnsvsphere.VirtualCenter, res *c
 }
 
 // setupConnection connects to CNS and updates VSphereUser to session user.
+//
+// It returns the CNS client the caller must use for the create; see ConnectCnsClient.
 func setupConnection(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
-	spec *cnstypes.CnsVolumeCreateSpec) error {
+	spec *cnstypes.CnsVolumeCreateSpec) (*cns.Client, error) {
 	log := logger.GetLogger(ctx)
 	// Set up the VC connection.
-	err := virtualCenter.ConnectCns(ctx)
+	vimClient, cnsClient, err := virtualCenter.ConnectCnsClients(ctx)
 	if err != nil {
 		log.Errorf("ConnectCns failed with err: %+v", err)
-		return err
+		return nil, err
 	}
 	// If the VSphereUser in the CreateSpec is different from session user,
 	// update the CreateSpec.
-	s, err := virtualCenter.Client.SessionManager.UserSession(ctx)
+	s, err := vimClient.SessionManager.UserSession(ctx)
 	if err != nil {
 		log.Errorf("failed to get usersession with err: %v", err)
-		return err
+		return nil, err
 	}
 	// Refer to this issue - https://github.com/vmware/govmomi/issues/2922
 	// Session Manager -> UserSession can return nil user session with nil error
 	// so handling the case for nil session.
 	if s == nil {
-		return errors.New("nil session obtained from session manager")
+		return nil, errors.New("nil session obtained from session manager")
 	}
 	if s.UserName != spec.Metadata.ContainerCluster.VSphereUser {
 		log.Debugf("Update VSphereUser from %s to %s", spec.Metadata.ContainerCluster.VSphereUser, s.UserName)
 		spec.Metadata.ContainerCluster.VSphereUser = s.UserName
 	}
-	return nil
+	return cnsClient, nil
 }
 
 // getPendingCreateVolumeTaskFromMap returns the CreateVolume task for a volume
@@ -269,7 +271,7 @@ func getPendingCreateVolumeTaskFromMap(ctx context.Context, volNameFromInputSpec
 
 // invokeCNSCreateVolume truncates the input volume name and invokes a
 // CreateVolume operation for that volume on CNS.
-func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	spec *cnstypes.CnsVolumeCreateSpec) (*object.Task, error) {
 	var cnsCreateSpecList []cnstypes.CnsVolumeCreateSpec
 	log := logger.GetLogger(ctx)
@@ -282,7 +284,7 @@ func invokeCNSCreateVolume(ctx context.Context, virtualCenter *cnsvsphere.Virtua
 		log.Debugf("CNS Create Volume is called with %v", spew.Sdump(*spec))
 	}
 	cnsCreateSpecList = append(cnsCreateSpecList, *spec)
-	task, err := virtualCenter.CnsClient.CreateVolume(ctx, cnsCreateSpecList)
+	task, err := cnsClient.CreateVolume(ctx, cnsCreateSpecList)
 	if err != nil {
 		log.Errorf("CNS CreateVolume failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err
@@ -423,7 +425,16 @@ func getCnsVolumeInfoFromTaskResult(ctx context.Context, virtualCenter *cnsvsphe
 				} else {
 					datastoreMoRef = &placementResult.Datastore
 					var dsMo mo.Datastore
-					pc := property.DefaultCollector(virtualCenter.Client.Client)
+					// Read under ClientMutex: Disconnect can set virtualCenter.Client to nil at any
+					// time. The extra hold is a pointer read, next to a vCenter round trip.
+					vimClient := virtualCenter.VimClient()
+					if vimClient == nil {
+						err := fmt.Errorf("vCenter %q has no active client to read the datastore of volume %q",
+							virtualCenter.Config.Host, volumeID.Id)
+						log.Error(err)
+						return nil, csifault.CSIInternalFault, err
+					}
+					pc := property.DefaultCollector(vimClient)
 					err := pc.RetrieveOne(ctx, *datastoreMoRef, []string{"summary"}, &dsMo)
 					faultType := ""
 					if err != nil {
@@ -505,8 +516,11 @@ func ExtractFaultTypeFromVolumeResponseResult(ctx context.Context,
 	return ""
 }
 
-// invokeCNSCreateSnapshot invokes CreateSnapshot operation for that volume on CNS.
-func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+// invokeCNSCreateSnapshot is replaced in unit tests.
+var invokeCNSCreateSnapshot = callCNSCreateSnapshot
+
+// callCNSCreateSnapshot invokes CreateSnapshot operation for that volume on CNS.
+func callCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	volumeID string, snapshotName string, snapshotID string) (*object.Task, error) {
 	log := logger.GetLogger(ctx)
 	var cnsSnapshotCreateSpecList []cnstypes.CnsSnapshotCreateSpec
@@ -523,7 +537,7 @@ func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 
 	log.Infof("Calling CnsClient.CreateSnapshots: VolumeID [%q] Description [%q]"+
 		" cnsSnapshotCreateSpecList [%#v]", volumeID, snapshotName, cnsSnapshotCreateSpecList)
-	task, err := virtualCenter.CnsClient.CreateSnapshots(ctx, cnsSnapshotCreateSpecList)
+	task, err := cnsClient.CreateSnapshots(ctx, cnsSnapshotCreateSpecList)
 	if err != nil {
 		log.Errorf("CNS CreateSnapshots failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err
@@ -533,7 +547,7 @@ func invokeCNSCreateSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 }
 
 // invokeCNSDeleteSnapshot invokes DeleteSnapshot operation for that volume on CNS.
-func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter,
+func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, cnsClient *cns.Client,
 	volumeID string, snapshotID string) (*object.Task, error) {
 	log := logger.GetLogger(ctx)
 	var cnsSnapshotDeleteSpecList []cnstypes.CnsSnapshotDeleteSpec
@@ -550,7 +564,7 @@ func invokeCNSDeleteSnapshot(ctx context.Context, virtualCenter *cnsvsphere.Virt
 	// Call the CNS DeleteSnapshots
 	log.Infof("Calling CnsClient.DeleteSnapshots: VolumeID [%q] SnapshotID [%q] "+
 		"cnsSnapshotDeleteSpecList [%#v]", volumeID, snapshotID, cnsSnapshotDeleteSpec)
-	deleteSnapshotsTask, err := virtualCenter.CnsClient.DeleteSnapshots(ctx, cnsSnapshotDeleteSpecList)
+	deleteSnapshotsTask, err := cnsClient.DeleteSnapshots(ctx, cnsSnapshotDeleteSpecList)
 	if err != nil {
 		log.Errorf("CNS DeleteSnapshots failed from vCenter %q with err: %v", virtualCenter.Config.Host, err)
 		return nil, err
@@ -638,8 +652,14 @@ func validateSnapshotDeleted(ctx context.Context, m *defaultManager, vc *cnsvsph
 	return cnsvsphere.IsCnsSnapshotNotFoundError(soap.WrapVimFault(faultInQuerySnapshotResult))
 }
 
+// lookupCreatedSnapshot is replaced in unit tests.
+var lookupCreatedSnapshot = queryCreatedSnapshotByName
+
+// queryCreatedSnapshotByName looks for the snapshot named snapshotName on the volume. found is false only when
+// CNS answered and the snapshot is not there. A failed query returns an error, because then nothing is known
+// about the snapshot.
 func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsvsphere.VirtualCenter, volumeID string,
-	snapshotName string) (*cnstypes.CnsSnapshot, bool) {
+	snapshotName string) (snapshot *cnstypes.CnsSnapshot, found bool, err error) {
 	log := logger.GetLogger(ctx)
 
 	snapshotQuerySpec := cnstypes.CnsSnapshotQuerySpec{
@@ -657,23 +677,22 @@ func queryCreatedSnapshotByName(ctx context.Context, m *defaultManager, vc *cnsv
 
 	snapshotQueryResult, err := m.querySnapshots(ctx, vc, snapshotQueryFilter)
 	if err != nil {
-		log.Errorf("querySnapshots failed for snapshotQueryFilter: %v. Err=%+v", snapshotQueryFilter, err)
-		return nil, false
+		return nil, false, fmt.Errorf("failed to query the snapshots of volume %q: %w", volumeID, err)
 	}
 	if snapshotQueryResult == nil {
 		log.Info("Observed empty SnapshotQueryResult")
-		return nil, false
+		return nil, false, nil
 	}
 	if len(snapshotQueryResult.Entries) == 0 {
 		log.Infof("QuerySnapshots retrieved no results for the spec: %+v", snapshotQuerySpec)
-		return nil, false
+		return nil, false, nil
 	}
 	for _, snapshotInfo := range snapshotQueryResult.Entries {
 		if snapshotInfo.Snapshot.Description == snapshotName {
-			return &snapshotInfo.Snapshot, true
+			return &snapshotInfo.Snapshot, true, nil
 		}
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // IsNotFoundFault returns true if a given faultType value is vim.fault.NotFound

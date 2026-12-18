@@ -1018,11 +1018,12 @@ func QueryVolumeSnapshot(ctx context.Context, volManager cnsvolume.Manager, volI
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := cnsVolumeDetailsMap[volID]; !ok {
+	volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, volID)
+	if !ok {
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,
 			"cns query volume did not retrieve the volume: %s", volID)
 	}
-	snapshotSizeInMB := cnsVolumeDetailsMap[volID].SizeInMB
+	snapshotSizeInMB := volumeDetail.SizeInMB
 	snapshotsInfo := snapshotResult.Snapshot
 	snapshotCreateTimeInProto := timestamppb.New(snapshotsInfo.CreateTime)
 	csiSnapshotInfo := &csi.Snapshot{
@@ -1085,11 +1086,12 @@ func QueryAllVolumeSnapshots(ctx context.Context, volManager cnsvolume.Manager, 
 	for _, queryResult := range queryResultEntries {
 		snapshotCreateTimeInProto := timestamppb.New(queryResult.Snapshot.CreateTime)
 		csiSnapshotId := queryResult.Snapshot.VolumeId.Id + VSphereCSISnapshotIdDelimiter + queryResult.Snapshot.SnapshotId.Id
-		if _, ok := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, queryResult.Snapshot.VolumeId.Id)
+		if !ok {
 			return nil, "", logger.LogNewErrorCodef(log, codes.Internal,
 				"cns query volume did not return the volume: %s", queryResult.Snapshot.VolumeId.Id)
 		}
-		csiSnapshotSize := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id].SizeInMB * MbInBytes
+		csiSnapshotSize := volumeDetail.SizeInMB * MbInBytes
 		csiSnapshotInfo := &csi.Snapshot{
 			SnapshotId:     csiSnapshotId,
 			SourceVolumeId: queryResult.Snapshot.VolumeId.Id,
@@ -1153,11 +1155,12 @@ func QueryVolumeSnapshotsByVolumeID(ctx context.Context, volManager cnsvolume.Ma
 		}
 		snapshotCreateTimeInProto := timestamppb.New(queryResult.Snapshot.CreateTime)
 		csiSnapshotId := queryResult.Snapshot.VolumeId.Id + VSphereCSISnapshotIdDelimiter + queryResult.Snapshot.SnapshotId.Id
-		if _, ok := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, queryResult.Snapshot.VolumeId.Id)
+		if !ok {
 			return nil, "", logger.LogNewErrorCodef(log, codes.Internal,
 				"cns query volume did not return the volume: %s", queryResult.Snapshot.VolumeId.Id)
 		}
-		csiSnapshotSize := cnsVolumeDetailsMap[queryResult.Snapshot.VolumeId.Id].SizeInMB * MbInBytes
+		csiSnapshotSize := volumeDetail.SizeInMB * MbInBytes
 		csiSnapshotInfo := &csi.Snapshot{
 			SnapshotId:     csiSnapshotId,
 			SourceVolumeId: queryResult.Snapshot.VolumeId.Id,

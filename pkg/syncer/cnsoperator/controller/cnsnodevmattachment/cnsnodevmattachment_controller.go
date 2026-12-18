@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -43,6 +44,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	v1a1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	cnsnode "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/node"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -161,13 +163,14 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	}
 
 	recorder := eventBroadcaster.NewRecorder(mgr.GetScheme(), v1.EventSource{Component: cnsoperatorapis.GroupName})
-	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, recorder, cbtClient))
+	return add(mgr, newReconciler(mgr, configInfo, volumeManager, vmOperatorClient, recorder, cbtClient,
+		k8sclient))
 }
 
 // newReconciler returns a new reconcile.Reconciler
 func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 	volumeManager volumes.Manager, vmOperatorClient client.Client,
-	recorder record.EventRecorder, cbtClient client.Client) reconcile.Reconciler {
+	recorder record.EventRecorder, cbtClient client.Client, k8sClient kubernetes.Interface) reconcile.Reconciler {
 	ctx, _ := logger.GetNewContextWithLogger()
 	return &ReconcileCnsNodeVMAttachment{
 		client:           mgr.GetClient(),
@@ -179,6 +182,7 @@ func newReconciler(mgr manager.Manager, configInfo *config.ConfigurationInfo,
 		recorder:         recorder,
 		cbtClient:        cbtClient,
 		apiReader:        mgr.GetAPIReader(),
+		k8sClient:        k8sClient,
 	}
 }
 
@@ -224,6 +228,9 @@ type ReconcileCnsNodeVMAttachment struct {
 	// cbtClient is set when isCSIBackupAPIEnabled (CSI_Backup_API FSS on); used for
 	// namespace-scoped CBTConfig lookups before attach.
 	cbtClient client.Client
+	// k8sClient patches PVC annotations. It is used to remove the usedby-legacy annotation of
+	// an attachment before the PVC finalizer is removed.
+	k8sClient kubernetes.Interface
 }
 
 // Reconcile reads that state of the cluster for a CnsNodeVMAttachment object
@@ -645,7 +652,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				}
 				var faulttype string
 				if !pvcDeleted {
-					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
+					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, r.k8sClient,
+						pvc, nodeUUID)
 					if err != nil {
 						msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 							cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -691,7 +699,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 				if cnsvsphere.IsManagedObjectNotFound(detachErr, nodeVM.VirtualMachine.Reference()) {
 					msg := fmt.Sprintf("Found a managed object not found fault for vm: %+v", nodeVM)
 					if !pvcDeleted {
-						faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
+						faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, r.k8sClient,
+							pvc, nodeUUID)
 						if err != nil {
 							msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 								cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -719,7 +728,8 @@ func (r *ReconcileCnsNodeVMAttachment) Reconcile(ctx context.Context,
 					cnsVolumeID, instance.Spec.NodeUUID, detachErr)
 			} else {
 				if !pvcDeleted {
-					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, pvc)
+					faulttype, err = removeFinalizerFromPVC(internalCtx, r.client, r.apiReader, r.k8sClient,
+						pvc, nodeUUID)
 					if err != nil {
 						msg := fmt.Sprintf("failed to remove %q finalizer on the PVC with volumename: %q on namespace: %q. Err: %+v",
 							cnsoptypes.CNSPvcFinalizer, instance.Spec.VolumeName, instance.Namespace, err)
@@ -909,13 +919,50 @@ func pvcHasUsedByAnnotaion(ctx context.Context, pvc *v1.PersistentVolumeClaim) b
 	return false
 }
 
+// removeLegacyUsedByAnnotation removes the usedby-legacy annotation of the attachment to the VM with the given
+// BIOS UUID from the PVC, and from the local copy of it. The PVC must be a fresh copy from the API server, read
+// while holding the PVC lock. Nothing is patched when the annotation is not on the PVC, which is the usual case:
+// the annotation exists only for attachments that the backfill converted. A PVC that is already gone is success.
+func removeLegacyUsedByAnnotation(ctx context.Context, k8sClient kubernetes.Interface,
+	pvc *v1.PersistentVolumeClaim, nodeUUID string) error {
+	log := logger.GetLogger(ctx)
+
+	key, err := attachintent.UsedByLegacyKey(nodeUUID)
+	if err != nil {
+		// The backfill could not have written a key for this node UUID, so there is nothing to remove.
+		log.Warnf("Cannot build the usedby-legacy annotation key for node UUID %q on PVC %s/%s, skipping its removal. "+
+			"Err: %v", nodeUUID, pvc.Namespace, pvc.Name, err)
+		return nil
+	}
+	if _, found := pvc.Annotations[key]; !found {
+		log.Infof("PVC %s/%s has no annotation %q, nothing to remove", pvc.Namespace, pvc.Name, key)
+		return nil
+	}
+
+	log.Infof("Removing annotation %q from PVC %s/%s before its finalizer is removed", key, pvc.Namespace, pvc.Name)
+	err = k8s.PatchPVCAnnotations(ctx, k8sClient, pvc.Namespace, pvc.Name,
+		k8s.PVCAnnotationPatch{Remove: []string{key}})
+	if err != nil && !apierrors.IsNotFound(err) {
+		log.Errorf("Failed to remove annotation %q from PVC %s/%s, the finalizer is kept and the detach is retried. "+
+			"Err: %v", key, pvc.Namespace, pvc.Name, err)
+		return err
+	}
+	delete(pvc.Annotations, key)
+	return nil
+}
+
 // removeFinalizerFromPVC will remove the CNS Finalizer, cns.vmware.com/pvc-protection,
 // from a given PersistentVolumeClaim. It holds the PVC lock and decides from a copy read
 // from the API server, because the PVC passed in comes from the informer cache and can
 // miss a usedby annotation that the batch attach controller has just written.
 // The finalizer is removed on pvc, so callers see the change.
+//
+// Before that it removes the usedby-legacy annotation that belongs to nodeUUID, even when another
+// annotation keeps the finalizer in place. The annotation is removed under the same PVC lock that the
+// attach-state backfill holds when it writes the key, so a write that races with this detach is ordered
+// before the removal and cannot be left behind.
 func removeFinalizerFromPVC(ctx context.Context, client client.Client, apiReader client.Reader,
-	pvc *v1.PersistentVolumeClaim) (string, error) {
+	k8sClient kubernetes.Interface, pvc *v1.PersistentVolumeClaim, nodeUUID string) (string, error) {
 	log := logger.GetLogger(ctx)
 
 	defer pvclock.LockPVC(ctx, pvc.Namespace, pvc.Name)()
@@ -932,6 +979,10 @@ func removeFinalizerFromPVC(ctx context.Context, client client.Client, apiReader
 		return csifault.CSIApiServerOperationFault, err
 	}
 	latest.DeepCopyInto(pvc)
+
+	if err := removeLegacyUsedByAnnotation(ctx, k8sClient, pvc, nodeUUID); err != nil {
+		return csifault.CSIApiServerOperationFault, err
+	}
 
 	// Before proceeding with finalizer removal, check if PVC has any used-by annotations
 	if pvcHasUsedByAnnotaion(ctx, pvc) {

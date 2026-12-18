@@ -218,29 +218,17 @@ func (r *reconciler) recordEncryptionClassNotApplied(pvc *corev1.PersistentVolum
 		encClassName, crypto.PVCEncryptionClassAnnotationName)
 }
 
-// isVACChangePending reports whether the PVC requests a VolumeAttributesClass that has not
-// yet taken effect and whose change is not settled: the resizer hasn't picked it up yet, or
-// reports it Pending or InProgress. A change rejected as Infeasible is settled. Only applies
-// when VAC-based storage-policy mutability is enabled; otherwise the VAC never drives the
-// volume's policy and must not block encryption.
+// isVACChangePending reports whether the PVC requests a VolumeAttributesClass whose change is
+// not settled; see crypto.IsVACChangePending. Only applies when VAC-based storage-policy
+// mutability is enabled; otherwise the VAC never drives the volume's policy and must not
+// block encryption.
 func (r *reconciler) isVACChangePending(ctx context.Context, pvc *corev1.PersistentVolumeClaim) bool {
 	if pvc.Spec.VolumeAttributesClassName == nil ||
 		*pvc.Spec.VolumeAttributesClassName == "" ||
-		!commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, csicommon.VMPVCStoragePolicyMutability) ||
-		crypto.IsVACPolicyEffective(pvc) {
+		!commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, csicommon.VMPVCStoragePolicyMutability) {
 		return false
 	}
-
-	// Infeasible means the change to this VAC was rejected, so the volume keeps its previous
-	// policy. The external-resizer only retries it from its slow-retry queue (see
-	// ControllerModifyVolume), so treat it as settled rather than blocking encryption
-	// indefinitely; if a retry does go through, the status leaves Infeasible and the change is
-	// pending again. An Infeasible status for an earlier VAC is not settled: the VAC has since
-	// been edited and the new change hasn't started yet.
-	modifyStatus := pvc.Status.ModifyVolumeStatus
-	return modifyStatus == nil ||
-		modifyStatus.Status != corev1.PersistentVolumeClaimModifyVolumeInfeasible ||
-		modifyStatus.TargetVolumeAttributesClassName != *pvc.Spec.VolumeAttributesClassName
+	return crypto.IsVACChangePending(pvc)
 }
 
 // isEncryptedStoragePolicyForPVC determines whether the storage policy currently backing

@@ -49,6 +49,7 @@ import (
 	cbtconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cbtconfig/v1alpha1"
 	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
 	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -122,8 +123,9 @@ var (
 	// parameter are rejected with Unimplemented.
 	isHostLocalStorageSupportEnabled bool
 	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
-	// capability value read once at controller startup. The controller restarts through late
-	// enablement when the capability turns on, so no RPC sees the value change mid-operation.
+	// capability and the attached-volume-snapshot-protection FSS, both read once at controller startup.
+	// The controller restarts through late enablement when the capability turns on, and the FSS takes
+	// effect on restart, so no RPC sees the value change mid-operation.
 	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
@@ -174,6 +176,8 @@ type controller struct {
 	fileVolumeClient ctrlclient.Client
 	manager          *common.Manager
 	snapshotLockMgr  *snapshotLockManager
+	// backfillDone reports whether the attach-state backfill has finished. It is set in Init.
+	backfillDone *attachintent.BackfillDoneReader
 }
 
 // New creates a CNS controller.
@@ -292,9 +296,11 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.HostLocalStorageSupport, "", "")
 	}
-	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+	isAttachedDiskSnapshotCapabilityEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 		common.SupportsAttachedDiskSnapshotProtection)
-	if !isAttachedDiskSnapshotProtectionEnabled {
+	isAttachedDiskSnapshotProtectionEnabled = isAttachedDiskSnapshotCapabilityEnabled &&
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection)
+	if !isAttachedDiskSnapshotCapabilityEnabled {
 		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, cnstypes.CnsClusterFlavorWorkload,
 			common.SupportsAttachedDiskSnapshotProtection, "", "")
 	}
@@ -362,6 +368,7 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		log.Errorf("failed to create Kubernetes client. err=%v", err)
 		return err
 	}
+	c.backfillDone = attachintent.NewBackfillDoneReader(c.k8sClient, cnsconfig.GetCSINamespace())
 	log.Info("Initialized Kubernetes client")
 	c.capabilitiesClient, err = k8s.NewClientForGroup(ctx, cfg, wcpcapapis.GroupName)
 	if err != nil {
@@ -1271,11 +1278,12 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			log.Errorf("failed to retrieve the volume: %s details. err: %+v", cnsVolumeID, err)
 			return nil, csifault.CSIInternalFault, err
 		}
-		if _, ok := cnsVolumeDetailsMap[cnsVolumeID]; !ok {
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, cnsVolumeID)
+		if !ok {
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
 				"CNS query did not return the source volume %s of snapshot %s", cnsVolumeID, contentSourceSnapshotID)
 		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[cnsVolumeID].SizeInMB
+		snapshotSizeInMB := volumeDetail.SizeInMB
 		snapshotSizeInBytes := snapshotSizeInMB * common.MbInBytes
 		if volSizeBytes != snapshotSizeInBytes {
 			return nil, csifault.CSIInvalidArgumentFault, logger.LogNewErrorCodef(log, codes.InvalidArgument,
@@ -3095,25 +3103,11 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 				"validation for CreateSnapshot Request: %+v has failed. Error: %v",
 				logger.RedactCSIRequest(req), err)
 		}
-		volumeID := req.GetSourceVolumeId()
+		// Sent to CNS in lower case, the case CNS stores it in, so a volumeHandle written in
+		// capital letters is found even by a CNS that matches IDs exactly.
+		volumeID := common.CanonicalVolumeID(req.GetSourceVolumeId())
 		volumeType = prometheus.PrometheusBlockVolumeType
-		// Query capacity in MB for block volume snapshot
-		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
-		cnsVolumeDetailsMap, err := utils.QueryVolumeDetailsUtil(ctx, c.manager.VolumeManager, volumeIds)
-		if err != nil {
-			return nil, err
-		}
-		if _, ok := cnsVolumeDetailsMap[volumeID]; !ok {
-			return nil, logger.LogNewErrorCodef(log, codes.Internal,
-				"cns query volume did not return the volume: %s", volumeID)
-		}
-		snapshotSizeInMB := cnsVolumeDetailsMap[volumeID].SizeInMB
-
-		if cnsVolumeDetailsMap[volumeID].VolumeType != common.BlockVolumeType {
-			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"queried volume doesn't have the expected volume type. Expected VolumeType: %v. "+
-					"Queried VolumeType: %v", volumeType, cnsVolumeDetailsMap[volumeID].VolumeType)
-		}
+		protectionOn := isSnapshotProtectionOn(ctx)
 
 		// Extract namespace from request parameters
 		volumeSnapshotNamespace := req.Parameters[common.VolumeSnapshotNamespaceKey]
@@ -3125,7 +3119,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		// Get snapshot limit from namespace ConfigMap
 		snapshotLimit, err := getSnapshotLimitForNamespace(ctx, c.k8sClient, volumeSnapshotNamespace)
 		if err != nil {
-			return nil, logger.LogNewErrorCodef(log, codes.Internal,
+			return nil, snapshotStepError(ctx, protectionOn, err,
 				"failed to get snapshot limit for namespace %q: %v", volumeSnapshotNamespace, err)
 		}
 		log.Infof("Snapshot limit for namespace %q is set to %d", volumeSnapshotNamespace, snapshotLimit)
@@ -3134,24 +3128,55 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		c.acquireSnapshotLock(ctx, volumeID)
 		defer c.releaseSnapshotLock(ctx, volumeID)
 
-		// Query existing snapshots for this volume
-		snapshotList, _, err := common.QueryVolumeSnapshotsByVolumeID(ctx, c.manager.VolumeManager, volumeID,
-			common.QuerySnapshotLimit)
-		if err != nil {
-			return nil, logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query snapshots for volume %q: %v", volumeID, err)
+		// With attached-disk snapshot protection on, a snapshot that cannot be admitted is turned away here,
+		// before any CNS query. The marker that records the admission is written after the limit check.
+		var admission *snapshotAdmission
+		if protectionOn {
+			admission, err = c.beginSnapshotAdmission(ctx, req, volumeID)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		// Check if the limit is exceeded
-		currentSnapshotCount := len(snapshotList)
-		if currentSnapshotCount >= snapshotLimit {
-			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"the number of snapshots (%d) on the source volume %s has reached or exceeded "+
-					"the configured maximum (%d) for namespace %s",
-				currentSnapshotCount, volumeID, snapshotLimit, volumeSnapshotNamespace)
+		// Query capacity in MB for block volume snapshot
+		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
+		cnsVolumeDetailsMap, err := utils.QueryVolumeDetailsUtil(ctx, c.manager.VolumeManager, volumeIds)
+		if err != nil {
+			if protectionOn {
+				// The marker of an admitted retry may already be on the PVC, so the failure must not be final.
+				return nil, snapshotStepError(ctx, protectionOn, err,
+					"failed to query the details of volume %q: %v", volumeID, err)
+			}
+			return nil, err
 		}
-		log.Infof("Current snapshot count for volume %q is %d, within limit of %d",
-			volumeID, currentSnapshotCount, snapshotLimit)
+		volumeDetail, ok := utils.GetVolumeDetails(cnsVolumeDetailsMap, volumeID)
+		if !ok {
+			return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				"cns query volume did not return the volume: %s", volumeID)
+		}
+		snapshotSizeInMB := volumeDetail.SizeInMB
+
+		if volumeDetail.VolumeType != common.BlockVolumeType {
+			return nil, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
+				"queried volume doesn't have the expected volume type. Expected VolumeType: %v. "+
+					"Queried VolumeType: %v", volumeType, volumeDetail.VolumeType)
+		}
+
+		// A retry of an admitted snapshot may already have its snapshot in CNS, and the limit check would count
+		// it and reject the retry.
+		if admission != nil && admission.isAlreadyAdmitted() {
+			log.Infof("Snapshot marker %q is already on the PVC of volume %q, skipping the snapshot limit check",
+				admission.markerKey, volumeID)
+		} else if err := c.checkSnapshotLimit(ctx, volumeID, req.Name, volumeSnapshotNamespace, snapshotLimit,
+			protectionOn); err != nil {
+			return nil, err
+		}
+
+		if admission != nil {
+			if err := admission.admit(ctx, c.k8sClient); err != nil {
+				return nil, err
+			}
+		}
 
 		// the returned snapshotID below is a combination of CNS VolumeID and CNS SnapshotID concatenated by the "+"
 		// sign. That is, a string of "<UUID>+<UUID>". Because, all other CNS snapshot APIs still require both
@@ -3167,7 +3192,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 		if isStorageQuotaM2FSSEnabled {
 			cnsVolumeInfo, err = volumeInfoService.GetVolumeInfoForVolumeID(ctx, volumeID)
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, snapshotStepError(ctx, protectionOn, err,
 					"failed to retrieve cnsVolumeInfo for volume: %s Error: %+v", volumeID, err)
 			}
 			// Reserve the snapshot against the VAC-keyed StoragePolicyUsage once the volume has one.
@@ -3186,12 +3211,17 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 					IsCSITransactionSupportEnabled: isFCDTransactionSupportEnabled,
 				})
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, c.cnsSnapshotFailure(ctx, protectionOn, admission, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 			// cnsVolumeInfo was read before the snapshot was created, so its resourceVersion guards the write.
 			err = c.updateCNSVolumeInfoSnapshotDetails(ctx, volumeID, cnsVolumeInfo, cnsSnapshotInfo)
 			if err != nil {
+				if protectionOn {
+					// The snapshot exists, but its marker stays until the retry finishes the bookkeeping.
+					return nil, snapshotStepError(ctx, protectionOn, err,
+						"failed to record snapshot %q of volume %q, retry later: %v", snapshotID, volumeID, err)
+				}
 				return nil, err
 			}
 			log.Infof("successfully updated aggregated snapshot capacity for volume %q and snapshot %q",
@@ -3200,7 +3230,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			snapshotID, cnsSnapshotInfo, err = common.CreateSnapshotUtil(ctx, c.manager.VolumeManager,
 				volumeID, req.Name, nil)
 			if err != nil {
-				return nil, logger.LogNewErrorCodef(log, codes.Internal,
+				return nil, c.cnsSnapshotFailure(ctx, protectionOn, admission, err,
 					"failed to create snapshot on volume %q with error: %v", volumeID, err)
 			}
 		}
@@ -3209,7 +3239,7 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			Snapshot: &csi.Snapshot{
 				SizeBytes:      snapshotSizeInMB * common.MbInBytes,
 				SnapshotId:     snapshotID,
-				SourceVolumeId: volumeID,
+				SourceVolumeId: req.GetSourceVolumeId(),
 				CreationTime:   snapshotCreateTimeInProto,
 				ReadyToUse:     true,
 			},
@@ -3233,6 +3263,10 @@ func (c *controller) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshot
 			log.Warnf("The snapshot: %s was created successfully, but failed to annotate volumesnapshot %s/%s"+
 				"with annotation %s:%s. Error: %v", snapshotID, volumeSnapshotNamespace,
 				volumeSnapshotName, common.VolumeSnapshotInfoKey, snapshotID, err)
+		}
+		// The final result is returned only after the marker is gone. Until then the request is retried.
+		if err := admission.removeMarker(ctx, c.k8sClient); err != nil {
+			return nil, err
 		}
 		return createSnapshotResponse, nil
 	}

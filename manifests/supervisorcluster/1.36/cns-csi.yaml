@@ -74,6 +74,12 @@ rules:
     resources: ["cnsregistervolumes", "cnsregistervolumes/status", "cnsunregistervolumes", "cnsunregistervolumes/status"]
     verbs: ["get", "list", "watch", "update", "delete", "patch"]
   - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncs", "cnsvolumepolicysyncs/status", "cnsvolumepolicysyncs/finalizers"]
+    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncitems"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["cns.vmware.com"]
     resources: ["triggercsifullsyncs"]
     verbs: ["create", "get", "update", "watch", "list"]
   - apiGroups: ["cns.vmware.com"]
@@ -182,7 +188,7 @@ rules:
     resources: ["certificates/status"]
     verbs: ["get", "list", "watch", "update"]
   - apiGroups: ["mobility-operator.vmware.com"]
-    resources: ["virtualmachineinframigrations", "volumemigrations"]
+    resources: ["virtualmachineinframigrations", "volumemigrations", "storagepolicychanges"]
     verbs: ["get", "list", "watch"]
 ---
 kind: ClusterRoleBinding
@@ -221,6 +227,12 @@ rules:
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsregistervolumes", "cnsunregistervolumes"]
     verbs: ["get", "list", "create", "delete", "watch"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncitems"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "list", "update", "delete"]
@@ -364,7 +376,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: csi-provisioner
-          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.3.0_vmware.8
+          image: localhost:5000/vmware/csi-provisioner/csi-provisioner:v6.4.1_vmware.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -611,7 +623,7 @@ spec:
               name: k8s-cloud-operator-server-certs
               readOnly: true
         - name: csi-snapshotter
-          image: localhost:5000/vmware.io/csi-snapshotter:v8.2.0_vmware.1
+          image: localhost:5000/vmware.io/csi-snapshotter:v8.7.1_vmware.1
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -683,6 +695,7 @@ data:
   "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "improved-volume-visibility": "true"
   "vks-register-volume": "false"
+  "attached-volume-snapshot-protection": "true" # Gates attached-disk snapshot protection together with the supports_attached_disk_snapshot_protection capability
 kind: ConfigMap
 metadata:
   name: csi-feature-states

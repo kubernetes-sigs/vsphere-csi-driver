@@ -1639,6 +1639,82 @@ func TestCreateBlockVolumeSnapshot(t *testing.T) {
 	}
 }
 
+// TestSnapshotWithUpperCaseHandles writes the volume and snapshot handles in capital letters, as a
+// user may for a static PV or a pre-provisioned VolumeSnapshotContent. The CNS simulator matches IDs
+// exactly, like a vCenter without the CNS case-insensitive lookup, so this passes only if CSI sends
+// the IDs to CNS in lower case.
+func TestSnapshotWithUpperCaseHandles(t *testing.T) {
+	ct := getControllerTest(t)
+
+	params := make(map[string]string)
+	if v := os.Getenv("VSPHERE_DATASTORE_URL"); v != "" {
+		params[common.AttributeDatastoreURL] = v
+	}
+	reqCreate := &csi.CreateVolumeRequest{
+		Name: testVolumeName + "-" + uuid.New().String(),
+		CapacityRange: &csi.CapacityRange{
+			RequiredBytes: 1 * common.GbInBytes,
+		},
+		Parameters: params,
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{
+				AccessMode: &csi.VolumeCapability_AccessMode{
+					Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				},
+			},
+		},
+	}
+	respCreate, err := ct.controller.CreateVolume(ctx, reqCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volID := respCreate.Volume.VolumeId
+	upperVolID := strings.ToUpper(volID)
+	if upperVolID == volID {
+		t.Fatalf("volume ID %q has no letters to change case", volID)
+	}
+	defer func() {
+		if _, err := ct.controller.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volID}); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	respSnap, err := ct.controller.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+		SourceVolumeId: upperVolID,
+		Name:           "snapshot-" + uuid.New().String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshot with source volume %q failed: %v", upperVolID, err)
+	}
+	snapID := respSnap.Snapshot.SnapshotId
+	if snapID != strings.ToLower(snapID) {
+		t.Fatalf("snapshot handle %q is not in lower case", snapID)
+	}
+	if respSnap.Snapshot.SourceVolumeId != upperVolID {
+		t.Fatalf("SourceVolumeId = %q, want the requested %q", respSnap.Snapshot.SourceVolumeId, upperVolID)
+	}
+	upperSnapID := strings.ToUpper(snapID)
+
+	respList, err := ct.controller.ListSnapshots(ctx, &csi.ListSnapshotsRequest{SnapshotId: upperSnapID})
+	if err != nil {
+		t.Fatalf("ListSnapshots for %q failed: %v", upperSnapID, err)
+	}
+	if len(respList.Entries) != 1 || respList.Entries[0].Snapshot.SnapshotId != snapID {
+		t.Fatalf("ListSnapshots for %q returned %+v, want one entry %q", upperSnapID, respList.Entries, snapID)
+	}
+
+	if _, err := ct.controller.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: upperSnapID}); err != nil {
+		t.Fatalf("DeleteSnapshot %q failed: %v", upperSnapID, err)
+	}
+	respList, err = ct.controller.ListSnapshots(ctx, &csi.ListSnapshotsRequest{SourceVolumeId: volID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(respList.Entries) != 0 {
+		t.Fatalf("snapshot %q still listed after DeleteSnapshot %q: %+v", snapID, upperSnapID, respList.Entries)
+	}
+}
+
 func TestCreateVolumeFromSnapshot(t *testing.T) {
 	ct := getControllerTest(t)
 

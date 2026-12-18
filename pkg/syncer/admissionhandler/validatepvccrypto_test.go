@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
 
 func newCryptoTestPVC(t *testing.T, encClassName string, labels map[string]string) []byte {
@@ -683,6 +684,283 @@ func TestValidatePVCRequestForCryptoCreateWithVAC(t *testing.T) {
 			}
 			if tt.encryptedTargetVAC == nil {
 				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageProfile", mock.Anything, mock.Anything)
+			}
+		})
+	}
+}
+
+func TestValidateLinkedCloneCrypto(t *testing.T) {
+	ctx := context.Background()
+
+	origLinkedCloneEnabled := featureIsLinkedCloneSupportEnabled
+	origVACPolicyMutabilityEnabled := featureIsVACPolicyMutabilityEnabled
+	featureIsLinkedCloneSupportEnabled = true
+	defer func() {
+		featureIsLinkedCloneSupportEnabled = origLinkedCloneEnabled
+		featureIsVACPolicyMutabilityEnabled = origVACPolicyMutabilityEnabled
+	}()
+
+	// newClonePVC returns a linked clone PVC of VolumeSnapshot vs-1. An empty volumeName means
+	// the PVC is not bound yet.
+	newClonePVC := func(linkedClone bool, vacName *string, volumeName string) *corev1.PersistentVolumeClaim {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "lc-pvc",
+				Namespace:   "default",
+				Annotations: map[string]string{},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName:          ptr.To("clone-sc"),
+				VolumeAttributesClassName: vacName,
+				VolumeName:                volumeName,
+				DataSource: &corev1.TypedLocalObjectReference{
+					APIGroup: ptr.To(common.VolumeSnapshotApiGroup),
+					Kind:     "VolumeSnapshot",
+					Name:     "vs-1",
+				},
+			},
+		}
+		if linkedClone {
+			pvc.Annotations[common.AnnKeyLinkedClone] = "true"
+		}
+		return pvc
+	}
+	marshal := func(pvc *corev1.PersistentVolumeClaim) []byte {
+		raw, err := json.Marshal(pvc)
+		assert.NoError(t, err)
+		return raw
+	}
+	newSourcePVC := func(vacName *string, modifyStatus *corev1.ModifyVolumeStatus) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "source-pvc", Namespace: "default"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName:          ptr.To("source-sc"),
+				VolumeAttributesClassName: vacName,
+			},
+			Status: corev1.PersistentVolumeClaimStatus{ModifyVolumeStatus: modifyStatus},
+		}
+	}
+	sourceSC := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "source-sc"},
+		Provisioner: "csi.vsphere.vmware.com",
+	}
+	pendingChange := &corev1.ModifyVolumeStatus{
+		TargetVolumeAttributesClassName: "enc-vac",
+		Status:                          corev1.PersistentVolumeClaimModifyVolumeInProgress,
+	}
+	infeasibleChange := &corev1.ModifyVolumeStatus{
+		TargetVolumeAttributesClassName: "enc-vac",
+		Status:                          corev1.PersistentVolumeClaimModifyVolumeInfeasible,
+	}
+
+	tests := []struct {
+		name              string
+		vacFeatureEnabled bool
+		operation         admissionv1.Operation
+		oldPVC            *corev1.PersistentVolumeClaim // only for an Update
+		pvc               *corev1.PersistentVolumeClaim
+		sourcePVC         *corev1.PersistentVolumeClaim // nil means the source PVC must not be looked up
+		sourcePVCErr      error
+		sourceSCDeleted   bool
+		sourceEncrypted   *bool // nil means the source StorageClass must not be checked
+		cloneSCEncrypted  *bool // nil means the clone StorageClass must not be checked
+		vacProfiles       map[string]bool
+		expectedAllowed   bool
+	}{
+		{
+			name:            "Non linked clone PVC is allowed without validation",
+			operation:       admissionv1.Create,
+			pvc:             newClonePVC(false, nil, ""),
+			expectedAllowed: true,
+		},
+		{
+			name:            "Unencrypted source allows any linked clone StorageClass",
+			operation:       admissionv1.Create,
+			pvc:             newClonePVC(true, nil, ""),
+			sourcePVC:       newSourcePVC(nil, nil),
+			sourceEncrypted: ptr.To(false),
+			expectedAllowed: true,
+		},
+		{
+			name:             "Encrypted source and encrypted linked clone StorageClass is allowed",
+			operation:        admissionv1.Create,
+			pvc:              newClonePVC(true, nil, ""),
+			sourcePVC:        newSourcePVC(nil, nil),
+			sourceEncrypted:  ptr.To(true),
+			cloneSCEncrypted: ptr.To(true),
+			expectedAllowed:  true,
+		},
+		{
+			name:             "Encrypted source and unencrypted linked clone StorageClass is denied",
+			operation:        admissionv1.Create,
+			pvc:              newClonePVC(true, nil, ""),
+			sourcePVC:        newSourcePVC(nil, nil),
+			sourceEncrypted:  ptr.To(true),
+			cloneSCEncrypted: ptr.To(false),
+			expectedAllowed:  false,
+		},
+		{
+			name:            "Failure to retrieve the source PVC is denied",
+			operation:       admissionv1.Create,
+			pvc:             newClonePVC(true, nil, ""),
+			sourcePVCErr:    errors.New("not found"),
+			expectedAllowed: false,
+		},
+		{
+			name:            "Deleted source StorageClass is denied",
+			operation:       admissionv1.Create,
+			pvc:             newClonePVC(true, nil, ""),
+			sourcePVC:       newSourcePVC(nil, nil),
+			sourceSCDeleted: true,
+			sourceEncrypted: ptr.To(false),
+			expectedAllowed: false,
+		},
+		{
+			name:              "Unsettled policy change of the source PVC is denied",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Create,
+			pvc:               newClonePVC(true, nil, ""),
+			sourcePVC:         newSourcePVC(ptr.To("enc-vac"), pendingChange),
+			expectedAllowed:   false,
+		},
+		{
+			name:              "Policy change of the source PVC that is not picked up yet is denied",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Create,
+			pvc:               newClonePVC(true, nil, ""),
+			sourcePVC:         newSourcePVC(ptr.To("enc-vac"), nil),
+			expectedAllowed:   false,
+		},
+		{
+			name:              "Infeasible policy change of the source PVC counts as settled",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Create,
+			pvc:               newClonePVC(true, nil, ""),
+			sourcePVC:         newSourcePVC(ptr.To("enc-vac"), infeasibleChange),
+			sourceEncrypted:   ptr.To(true),
+			cloneSCEncrypted:  ptr.To(true),
+			expectedAllowed:   true,
+		},
+		{
+			name:            "Policy change of the source PVC is ignored when VolumeAttributesClass mutability is off",
+			operation:       admissionv1.Create,
+			pvc:             newClonePVC(true, nil, ""),
+			sourcePVC:       newSourcePVC(ptr.To("enc-vac"), pendingChange),
+			sourceEncrypted: ptr.To(false),
+			expectedAllowed: true,
+		},
+		{
+			name:              "Unbound linked clone switched to an unencrypted VolumeAttributesClass is denied",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Update,
+			oldPVC:            newClonePVC(true, ptr.To("enc-vac"), ""),
+			pvc:               newClonePVC(true, ptr.To("plain-vac"), ""),
+			sourcePVC:         newSourcePVC(nil, nil),
+			sourceEncrypted:   ptr.To(true),
+			vacProfiles:       map[string]bool{"plain-profile": false},
+			expectedAllowed:   false,
+		},
+		{
+			name:              "Unbound linked clone switched to an encrypted VolumeAttributesClass is allowed",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Update,
+			oldPVC:            newClonePVC(true, ptr.To("plain-vac"), ""),
+			pvc:               newClonePVC(true, ptr.To("enc-vac"), ""),
+			sourcePVC:         newSourcePVC(nil, nil),
+			sourceEncrypted:   ptr.To(true),
+			vacProfiles:       map[string]bool{"enc-profile": true},
+			expectedAllowed:   true,
+		},
+		{
+			name:              "Unbound linked clone switched to no VolumeAttributesClass falls back to its StorageClass",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Update,
+			oldPVC:            newClonePVC(true, ptr.To("enc-vac"), ""),
+			pvc:               newClonePVC(true, ptr.To(""), ""),
+			sourcePVC:         newSourcePVC(nil, nil),
+			sourceEncrypted:   ptr.To(true),
+			cloneSCEncrypted:  ptr.To(false),
+			expectedAllowed:   false,
+		},
+		{
+			name:              "Bound linked clone switched to an unencrypted VolumeAttributesClass is not checked",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Update,
+			oldPVC:            newClonePVC(true, ptr.To("enc-vac"), "pv-1"),
+			pvc:               newClonePVC(true, ptr.To("plain-vac"), "pv-1"),
+			expectedAllowed:   true,
+		},
+		{
+			name:              "Update of an unbound linked clone that keeps its VolumeAttributesClass is not checked",
+			vacFeatureEnabled: true,
+			operation:         admissionv1.Update,
+			oldPVC:            newClonePVC(true, ptr.To("enc-vac"), ""),
+			pvc:               newClonePVC(true, ptr.To("enc-vac"), ""),
+			expectedAllowed:   true,
+		},
+		{
+			name:            "Update is not checked when VolumeAttributesClass mutability is off",
+			operation:       admissionv1.Update,
+			oldPVC:          newClonePVC(true, ptr.To("enc-vac"), ""),
+			pvc:             newClonePVC(true, ptr.To("plain-vac"), ""),
+			expectedAllowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featureIsVACPolicyMutabilityEnabled = tt.vacFeatureEnabled
+
+			objs := []client.Object{
+				newCryptoTestVAC("enc-vac", "enc-profile"),
+				newCryptoTestVAC("plain-vac", "plain-profile"),
+			}
+			if !tt.sourceSCDeleted {
+				objs = append(objs, sourceSC.DeepCopy())
+			}
+			mockCryptoClient := newCryptoTestMockClient(false, objs...)
+			mockCOInterface := &MockCOCommonInterface{}
+
+			if tt.sourcePVCErr != nil {
+				mockCOInterface.On("GetVolumeSnapshotPVCSource", ctx, "default", "vs-1").
+					Return(nil, tt.sourcePVCErr)
+			}
+			if tt.sourcePVC != nil {
+				mockCOInterface.On("GetVolumeSnapshotPVCSource", ctx, "default", "vs-1").Return(tt.sourcePVC, nil)
+			}
+			if tt.sourceEncrypted != nil {
+				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "source-sc").
+					Return(*tt.sourceEncrypted, "", nil)
+			}
+			if tt.cloneSCEncrypted != nil {
+				mockCryptoClient.On("IsEncryptedStorageClass", mock.Anything, "clone-sc").
+					Return(*tt.cloneSCEncrypted, "", nil)
+			}
+			for profileID, encrypted := range tt.vacProfiles {
+				mockCryptoClient.On("IsEncryptedStorageProfile", mock.Anything, profileID).Return(encrypted, nil)
+			}
+
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
+					Operation: tt.operation,
+					Object:    runtime.RawExtension{Raw: marshal(tt.pvc)},
+				},
+			}
+			if tt.oldPVC != nil {
+				req.OldObject = runtime.RawExtension{Raw: marshal(tt.oldPVC)}
+			}
+
+			resp := validateLinkedCloneCrypto(ctx, mockCryptoClient, mockCOInterface, req)
+			assert.Equal(t, tt.expectedAllowed, resp.Allowed, resp.Result)
+			mockCOInterface.AssertExpectations(t)
+			mockCryptoClient.AssertExpectations(t)
+			if tt.sourcePVC == nil && tt.sourcePVCErr == nil {
+				mockCOInterface.AssertNotCalled(t, "GetVolumeSnapshotPVCSource", mock.Anything, mock.Anything,
+					mock.Anything)
+			}
+			if tt.cloneSCEncrypted == nil {
+				mockCryptoClient.AssertNotCalled(t, "IsEncryptedStorageClass", mock.Anything, "clone-sc")
 			}
 		})
 	}

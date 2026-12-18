@@ -52,9 +52,6 @@ const (
 		"the host-local storage policy compatibility check could not be completed"
 )
 
-// hostLocalStorageClassAnn is "true" on StorageClasses/VACs backed by a host local policy.
-const hostLocalStorageClassAnn = "cns.vmware.com/hostLocalPolicy"
-
 // vacAPIGroupVersion is the GA VolumeAttributesClass API version required for VAC-based
 // modification to be supported. VAC-based modification is only supported on Kubernetes 1.34+
 // guest clusters serving the GA API; pre-1.34 guests serving only the beta storage.k8s.io/v1beta1
@@ -445,11 +442,11 @@ func deniedResp(reason string) *admissionv1.AdmissionResponse {
 }
 
 func isVACHostLocal(vac *storagev1.VolumeAttributesClass) bool {
-	return vac.GetAnnotations()[hostLocalStorageClassAnn] == "true"
+	return vac.GetAnnotations()[common.AnnHostLocalPolicy] == "true"
 }
 
 func isStorageClassHostLocal(sc *storagev1.StorageClass) bool {
-	return sc.GetAnnotations()[hostLocalStorageClassAnn] == "true"
+	return sc.GetAnnotations()[common.AnnHostLocalPolicy] == "true"
 }
 
 // validateVACCompatibility returns true if the current VAC (or StorageClass, if there is no VAC)
@@ -858,19 +855,11 @@ func validateGuestPVCOperation(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 		}
 
-		// Compare svStorageClass values
+		// A linked clone may use a different storage policy than its source, e.g. a thin
+		// policy for a thick source, since FCD rejects a linked clone with a thick policy.
 		if sourceSvStorageClass != linkedCloneSvStorageClass {
-			errMsg := fmt.Sprintf("StorageClass svStorageClass mismatch, Namespace: %s, "+
-				"LinkedClone StorageClass: %s (svStorageClass: %s), "+
-				"source PVC StorageClass: %s (svStorageClass: %s)",
-				sourcePVC.Namespace, *linkedClonePVCStorageClassName, linkedCloneSvStorageClass,
-				*sourcePVCStorageClassName, sourceSvStorageClass)
-			return &admissionv1.AdmissionResponse{
-				Allowed: false,
-				Result: &metav1.Status{
-					Message: errMsg,
-				},
-			}
+			log.Infof("LinkedClone PVC %s/%s uses svStorageClass %s, source PVC %s uses svStorageClass %s",
+				pvc.Namespace, pvc.Name, linkedCloneSvStorageClass, sourcePVC.Name, sourceSvStorageClass)
 		}
 
 		// the size should be same

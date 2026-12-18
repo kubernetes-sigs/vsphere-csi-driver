@@ -280,10 +280,16 @@ func TestConnectRecreatesStaleDependentClients(t *testing.T) {
 
 	assert.NotSame(t, originalClient, vc.Client,
 		"the session was invalid, so connect() should have built a fresh client")
-	require.NotNil(t, vc.CnsClient)
-	assert.NotSame(t, staleCnsClient, vc.CnsClient,
+	assert.Nil(t, vc.CnsClient, "connect() drops the CnsClient bound to the old session; it "+
+		"does not rebuild it under ClientMutex")
+
+	cnsClient, err := vc.ConnectCnsClient(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, cnsClient)
+	assert.NotSame(t, staleCnsClient, cnsClient,
 		"CnsClient must be rebuilt on the fresh vim25 client, not left bound to the one "+
 			"that existed before the disruption")
+	assert.Same(t, vc.CnsClient, cnsClient)
 }
 
 // TestDisconnectClearsDependentClients covers the second path to the same

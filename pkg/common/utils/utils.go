@@ -20,6 +20,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"strings"
 
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	cnstypes "github.com/vmware/govmomi/cns/types"
@@ -225,6 +226,7 @@ type CnsVolumeDetails struct {
 
 // QueryVolumeDetailsUtil queries Capacity in MB and datastore URL for the source volume with expected volume type.
 // Follows CNS guidelines: uses batching for large volume sets (>1000 volumes)
+// The returned map is keyed by the lower-case volume ID; look an ID up with GetVolumeDetails.
 func QueryVolumeDetailsUtil(ctx context.Context, m cnsvolume.Manager, volumeIds []cnstypes.CnsVolumeId) (
 	map[string]*CnsVolumeDetails, error) {
 	log := logger.GetLogger(ctx)
@@ -282,9 +284,17 @@ func QueryVolumeDetailsUtil(ctx context.Context, m cnsvolume.Manager, volumeIds 
 			DatastoreUrl: datastoreUrl,
 			VolumeType:   volumeType,
 		}
-		volumeDetailsMap[volumeId.Id] = volumeDetails
+		volumeDetailsMap[strings.ToLower(volumeId.Id)] = volumeDetails
 	}
 	return volumeDetailsMap, nil
+}
+
+// GetVolumeDetails returns the entry for volumeID in a map returned by QueryVolumeDetailsUtil.
+// CNS treats volume IDs as case insensitive and returns them in lower case, while an ID taken
+// from a PV volumeHandle or a snapshot handle may be written in another case.
+func GetVolumeDetails(volumeDetailsMap map[string]*CnsVolumeDetails, volumeID string) (*CnsVolumeDetails, bool) {
+	details, ok := volumeDetailsMap[strings.ToLower(volumeID)]
+	return details, ok
 }
 
 // LogoutAllvCenterSessions will logout all vCenter sessions and disconnect vCenter client

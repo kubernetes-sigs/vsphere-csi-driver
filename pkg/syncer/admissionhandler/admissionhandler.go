@@ -179,6 +179,11 @@ func StartWebhookServer(ctx context.Context, enableWebhookClientCertVerification
 			&featureIsVsanFileVolumeServiceEnabled)
 		initWorkloadFSSFlag(ctx, containerOrchestratorUtility, common.SupportsAttachedDiskSnapshotProtection,
 			&featureIsAttachedDiskSnapshotProtectionEnabled)
+		// The capability alone is not enough: the CSI-internal FSS must be on too, and so must batch
+		// attach (shared disk), which the protection relies on.
+		featureIsAttachedDiskSnapshotProtectionEnabled = featureIsAttachedDiskSnapshotProtectionEnabled &&
+			containerOrchestratorUtility.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection) &&
+			featureIsSharedDiskEnabled
 		if err := startCNSCSIWebhookManager(ctx, enableWebhookClientCertVerification,
 			containerOrchestratorUtility); err != nil {
 			return fmt.Errorf("unable to run the webhook manager: %w", err)

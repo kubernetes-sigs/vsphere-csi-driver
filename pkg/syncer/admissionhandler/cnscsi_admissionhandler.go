@@ -241,6 +241,10 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 			if !resp.Allowed {
 				return
 			}
+			resp = validateLinkedCloneCrypto(ctx, h.CryptoClient, h.coCommonInterface, req)
+			if !resp.Allowed {
+				return
+			}
 		}
 		if featureGateTKGSHaEnabled {
 			resp = validatePVCAnnotationForTKGSHA(ctx, req)

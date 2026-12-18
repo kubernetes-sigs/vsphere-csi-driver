@@ -346,6 +346,10 @@ func ConvertVolumeHealthStatus(ctx context.Context, volID string, volHealthStatu
 
 // ParseCSISnapshotID parses the SnapshotID from CSI RPC such as DeleteSnapshot, CreateVolume from snapshot
 // into a pair of CNS VolumeID and CNS SnapshotID.
+// Both IDs are returned in lower case (see CanonicalVolumeID). A user may write a pre-provisioned
+// snapshot handle in capital letters, and a vCenter whose CNS matches IDs exactly would then not
+// find the volume or snapshot. CNS stores and returns these IDs in lower case, so the lower-case
+// form names the same volume and snapshot on every vCenter version.
 func ParseCSISnapshotID(csiSnapshotID string) (string, string, error) {
 	if csiSnapshotID == "" {
 		return "", "", errors.New("snapshot ID must not be empty; expected format <volumeID>+<snapshotID>")
@@ -359,8 +363,8 @@ func ParseCSISnapshotID(csiSnapshotID string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid snapshot ID %q: expected format <volumeID>+<snapshotID>", csiSnapshotID)
 	}
 
-	cnsVolumeID := IDs[0]
-	cnsSnapshotID := IDs[1]
+	cnsVolumeID := CanonicalVolumeID(IDs[0])
+	cnsSnapshotID := CanonicalVolumeID(IDs[1])
 
 	return cnsVolumeID, cnsSnapshotID, nil
 }
@@ -763,4 +767,14 @@ func GetStoragePolicyIDFromParams(params map[string]string) string {
 // annotation, but its volume is not a linked clone.
 func IsLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
 	return pvc != nil && pvc.Annotations[AnnKeyLinkedCloneFallback] == "true"
+}
+
+// IsStorageQuotaWebhookDenial reports whether err is a Forbidden error returned by the supervisor
+// storage quota admission webhooks (validate-quota-on-create.k8s.io / validate-quota-on-update.k8s.io).
+func IsStorageQuotaWebhookDenial(err error) bool {
+	if err == nil || !apierrors.IsForbidden(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "validate-quota-on-") && strings.Contains(msg, "denied the request")
 }

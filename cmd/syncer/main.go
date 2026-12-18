@@ -401,6 +401,13 @@ func initSyncerComponents(ctx context.Context, clusterFlavor cnstypes.CnsCluster
 			}
 		}
 
+		// Latch Workload policy-sync capabilities once before launching InitCnsOperator and
+		// InitMetadataSyncer so both goroutines observe the exact same values for late-enabled
+		// capabilities and only one late-enablement watcher is started per capability.
+		if clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+			syncer.InitWorkloadPolicySyncCapabilities(ctx)
+		}
+
 		go func() {
 			defer func() {
 				log.Info("Cleaning up vc sessions cns operator")

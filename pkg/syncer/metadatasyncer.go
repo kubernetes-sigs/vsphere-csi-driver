@@ -111,11 +111,6 @@ var (
 	// isSharedDiskEnabled is true if shared disks are supported on the supervisor cluster
 	isSharedDiskEnabled bool
 
-	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
-	// capability value read once at syncer startup. The syncer restarts through late enablement
-	// when the capability turns on, so no code path sees the value change mid-operation.
-	isAttachedDiskSnapshotProtectionEnabled bool
-
 	// cnsvolumeoperationrequestInitialSyncComplete tracks whether the initial cache sync
 	// for CnsVolumeOperationRequest informer is complete. This prevents quota double-counting
 	// during syncer restarts when existing CRs trigger AddFunc events. int32 is used to avoid
@@ -135,10 +130,31 @@ var (
 	// Supervisor and the FSS name only resolves on a Guest, so a single hardcoded name silently
 	// evaluates to false on the other flavor.
 	IsVMPVCStoragePolicyMutabilityEnabled bool
+	// IsCNSBatchRelocatePolicySyncEnabled is true when the CNS batch relocate policy sync is
+	// enabled: on the Supervisor the CNSBatchRelocatePolicySync WCP capability (the
+	// CnsVolumePolicySync controller); on a Guest additionally the paired
+	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
+	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
+	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
+	// restarts the syncer, which then reads it as true. On the Supervisor,
+	// InitWorkloadPolicySyncCapabilities sets it before the CNS operator starts.
+	// On a Guest, InitMetadataSyncer sets it.
+	IsCNSBatchRelocatePolicySyncEnabled bool
+	workloadPolicySyncCapsMu            sync.Mutex
+	workloadPolicySyncCapsLatched       bool
 	// IsCSITransactionSupportEnabled is true when csi-transaction-support FSS is enabled.
 	IsCSITransactionSupportEnabled bool
 	// IsMultipleClustersPerVsphereZoneFSSEnabled is true when supports_multiple_clusters_per_zone FSS is enabled
 	IsMultipleClustersPerVsphereZoneFSSEnabled bool
+	// IsCnsVolumeAffinityEnabled is true when the supports_cns_volume_affinity capability is
+	// enabled. It is latched at startup: the syncer restarts when the capability flips to
+	// enabled, so event handlers read this value instead of calling IsFSSEnabled, which
+	// re-reads the capabilities CR on every call for late-enablement capabilities.
+	IsCnsVolumeAffinityEnabled bool
+	// IsHostLocalStorageEnabled is true when the supports_host_local_storage capability is
+	// enabled. Together with IsCnsVolumeAffinityEnabled it lets the syncer send the host of
+	// a host-local volume. It is latched at startup for the same reason.
+	IsHostLocalStorageEnabled bool
 	// ResourceAPIgroupPVC is an empty string as PVC belongs to the core resource group denoted by `""`.
 	ResourceAPIgroupPVC = ""
 
@@ -179,6 +195,32 @@ const (
 // newInformer returns uninitialized metadataSyncInformer.
 func newInformer() *metadataSyncInformer {
 	return &metadataSyncInformer{}
+}
+
+// InitWorkloadPolicySyncCapabilities latches the Workload capabilities that gate the
+// CnsVolumePolicySync controller and VAC mutability once at startup and starts a
+// HandleLateEnablementOfCapability watcher for whichever is currently disabled. Calling it before
+// launching InitCnsOperator and InitMetadataSyncer ensures both goroutines see identical values
+// instead of re-reading late-enabled capabilities independently.
+func InitWorkloadPolicySyncCapabilities(ctx context.Context) {
+	workloadPolicySyncCapsMu.Lock()
+	defer workloadPolicySyncCapsMu.Unlock()
+	if workloadPolicySyncCapsLatched {
+		return
+	}
+	IsVMPVCStoragePolicyMutabilityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.VMPVCStoragePolicyMutability)
+	if !IsVMPVCStoragePolicyMutabilityEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+			cnstypes.CnsClusterFlavorWorkload, common.VMPVCStoragePolicyMutability, "", "")
+	}
+	IsCNSBatchRelocatePolicySyncEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.CNSBatchRelocatePolicySync)
+	if !IsCNSBatchRelocatePolicySyncEnabled {
+		go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+			cnstypes.CnsClusterFlavorWorkload, common.CNSBatchRelocatePolicySync, "", "")
+	}
+	workloadPolicySyncCapsLatched = true
 }
 
 // getFullSyncIntervalInMin returns the FullSyncInterval.
@@ -425,9 +467,20 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		// HostLocalStorageSupport gates host-local volume registration via CNSRegisterVolume. If the
 		// capability is not enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities
 		// CR and restart the syncer container when it flips to enabled so the feature becomes active.
-		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.HostLocalStorageSupport) {
+		IsHostLocalStorageEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.HostLocalStorageSupport)
+		if !IsHostLocalStorageEnabled {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.HostLocalStorageSupport, "", "")
+		}
+		// CnsVolumeAffinity gates sending the volume affinity to CNS. If the capability is not
+		// enabled yet (e.g. VC upgraded before the supervisor), poll the capabilities CR and restart
+		// the syncer container when it flips to enabled so the feature becomes active.
+		IsCnsVolumeAffinityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.CnsVolumeAffinity)
+		if !IsCnsVolumeAffinityEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
+				common.CnsVolumeAffinity, "", "")
 		}
 		// PodVMV2Support selects, at startup, the VirtualNode host-ownership inventory and the
 		// CSINode topology keys for VirtualNodes. Restart the syncer when it flips to enabled.
@@ -450,9 +503,11 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SupportsSnapServiceLocalProtection, "", "")
 		}
-		isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		// Only the capability can turn on later. The attached-volume-snapshot-protection FSS is read at
+		// startup by the code that uses it, and takes effect on restart.
+		isAttachedDiskSnapshotCapabilityEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
 			common.SupportsAttachedDiskSnapshotProtection)
-		if !isAttachedDiskSnapshotProtectionEnabled {
+		if !isAttachedDiskSnapshotCapabilityEnabled {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
 				clusterFlavor, common.SupportsAttachedDiskSnapshotProtection, "", "")
 		}
@@ -462,12 +517,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.VsanFileVolumeService, "", "")
 		}
-		IsVMPVCStoragePolicyMutabilityEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-			common.VMPVCStoragePolicyMutability)
-		if !IsVMPVCStoragePolicyMutabilityEnabled {
-			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
-				common.VMPVCStoragePolicyMutability, "", "")
-		}
+		InitWorkloadPolicySyncCapabilities(ctx)
 		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsExposingStoragePolicyAttributes) {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,
 				common.SupportsExposingStoragePolicyAttributes, "", "")
@@ -553,6 +603,21 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 				clusterFlavor, common.VMPVCStoragePolicyMutability,
 				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
 		}
+		// The policy sync hint watcher needs the pvCSI FSS and the Supervisor capability. As with
+		// VM/PVC storage-policy mutability, both are looked up by the pvCSI FSS name, which
+		// IsFSSEnabled maps to the capability on the Supervisor.
+		policySyncPVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(
+			ctx, common.CNSBatchRelocatePolicySyncFSS)
+		policySyncCapability := commonco.ContainerOrchestratorUtility.IsFSSEnabled(
+			ctx, common.CNSBatchRelocatePolicySyncFSS)
+		IsCNSBatchRelocatePolicySyncEnabled = policySyncPVCSIFSS && policySyncCapability
+		// Start the late enablement watcher only if the pvCSI FSS is enabled, but the current
+		// Supervisor capability is disabled.
+		if policySyncPVCSIFSS && !policySyncCapability {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+				clusterFlavor, common.CNSBatchRelocatePolicySync,
+				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
+		}
 		// Full-sync backfill and the CSINodeTopology reconciler read the HostLocalStorage + PodVM v2
 		// check from cached capabilities, and the reconciler latches it at startup. Restart the syncer
 		// when a capability it still needs is enabled, so a guest upgraded before its Supervisor picks it up.
@@ -571,7 +636,9 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	// Initialize cnsCreationMap used by Full Sync.
 	cnsCreationMap = make(map[commontypes.FQDN]map[string]bool)
 	// Initialize volumeOperationsLock map
+	volumeOperationsLockMapMu.Lock()
 	volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	volumeOperationsLockMapMu.Unlock()
 	// Initialize volumeInfoCrDeletionMap used by Full Sync.
 	volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 
@@ -3290,9 +3357,6 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if volumeInfoCrDeletionMap == nil {
 		volumeInfoCrDeletionMap = make(map[commontypes.FQDN]map[string]bool)
 	}
-	if volumeOperationsLock == nil {
-		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
-	}
 	if _, ok := cnsDeletionMap[host]; !ok {
 		cnsDeletionMap[host] = make(map[string]bool)
 	}
@@ -3305,9 +3369,33 @@ func initFullSyncStateForHost(host commontypes.FQDN) {
 	if _, ok := volumeInfoCrDeletionMap[host]; !ok {
 		volumeInfoCrDeletionMap[host] = make(map[string]bool)
 	}
+	volumeOperationsLockMapMu.Lock()
+	defer volumeOperationsLockMapMu.Unlock()
+	if volumeOperationsLock == nil {
+		volumeOperationsLock = make(map[commontypes.FQDN]*sync.Mutex)
+	}
 	if _, ok := volumeOperationsLock[host]; !ok {
 		volumeOperationsLock[host] = &sync.Mutex{}
 	}
+}
+
+// LockVolumeOperations takes the volume operations lock of vCenter host and returns the
+// function that releases it. The metadata syncer and full sync update CNS under this lock.
+// A controller outside this package that removes a volume from CNS takes it around the
+// removal, so that an update built while the volume was still registered cannot reach
+// CNS after the removal and register the volume again.
+//
+// Until full sync state exists for host, nothing updates CNS under the lock, so there is
+// nothing to wait for and the returned function does nothing.
+func LockVolumeOperations(host commontypes.FQDN) (unlock func()) {
+	volumeOperationsLockMapMu.RLock()
+	lock := volumeOperationsLock[host]
+	volumeOperationsLockMapMu.RUnlock()
+	if lock == nil {
+		return func() {}
+	}
+	lock.Lock()
+	return lock.Unlock
 }
 
 // pvcAdded handles PVC add events. On Supervisor cluster, this clears the
@@ -4259,6 +4347,14 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			vcHostObj.User, metadataSyncer.clusterFlavor,
 			metadataSyncer.configInfo.GetCfg().Global.ClusterDistribution)
 	}
+	// CNS records the host of a dynamically provisioned host-local volume from the
+	// placement result, so the update for such a PV sends only its zones. A PV that CSI
+	// did not provision, such as one created by CnsRegisterVolume, has no placement
+	// result, so its host comes from the PV node affinity.
+	var hostMoIDs map[string]string
+	if !isdynamicCSIPV {
+		hostMoIDs = getHostMoIDsForAffinity(ctx, metadataSyncer)
+	}
 	// Call UpdateVolumeMetadata for all other cases.
 	updateSpec := &cnstypes.CnsVolumeMetadataUpdateSpec{
 		VolumeId: cnstypes.CnsVolumeId{
@@ -4268,6 +4364,7 @@ func csiPVUpdated(ctx context.Context, newPv *v1.PersistentVolume, oldPv *v1.Per
 			ContainerCluster:      containerCluster,
 			ContainerClusterArray: []cnstypes.CnsContainerCluster{containerCluster},
 			EntityMetadata:        metadataList,
+			Affinity:              getCnsVolumeAffinity(newPv, metadataSyncer.clusterFlavor, hostMoIDs),
 		},
 	}
 

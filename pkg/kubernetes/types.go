@@ -17,6 +17,8 @@ limitations under the License.
 package kubernetes
 
 import (
+	"sync"
+
 	"github.com/kubernetes-csi/external-snapshotter/client/v8/informers/externalversions"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
@@ -70,6 +72,8 @@ type InformerManager struct {
 	// Function to determine if pvInformer has been synced
 	pvSynced cache.InformerSynced
 
+	// pvcMu protects initialization of the PVC informer and its sync callback.
+	pvcMu sync.Mutex
 	// PVC informer
 	pvcInformer cache.SharedInformer
 	// Function to determine if pvcInformer has been synced
