@@ -29,7 +29,9 @@ import (
 	"github.com/davecgh/go-spew/spew"
 	"github.com/vmware/govmomi/cns"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/task"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
 	vim25types "github.com/vmware/govmomi/vim25/types"
@@ -177,7 +179,7 @@ type Manager interface {
 	SyncVolume(ctx context.Context, syncVolumeSpecs []cnstypes.CnsSyncVolumeSpec) (string, error)
 	// ReRegisterVolume re-registers a volume to CNS when CnsNotRegisteredFault is encountered
 	ReRegisterVolume(ctx context.Context, volumeID string) error
-	// QueryFCDAllocatedBlocks returns allocated block ranges using FCD VSLM QueryChangedDiskAreas (changeId "*").
+	// QueryFCDAllocatedBlocks returns allocated block ranges for an FCD snapshot.
 	QueryFCDAllocatedBlocks(ctx context.Context, volumeID, snapshotID string,
 		startingOffset uint64) ([]DiskArea, uint64, error)
 	// QueryFCDChangedBlocks returns changed block ranges using FCD VSLM QueryChangedDiskAreas with baseChangeID.
@@ -4844,6 +4846,52 @@ type DiskArea struct {
 	Length uint64
 }
 
+// QueryAllocatedDiskAreasHook calls CNS QueryAllocatedDiskAreas; unit tests may replace it.
+var QueryAllocatedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
+	volumeID cnstypes.CnsVolumeId, snapshotID cnstypes.CnsSnapshotId, startingOffset int64) (
+	*vim25types.DiskChangeInfo, error) {
+	client, err := vcenter.ConnectCnsClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return queryAllocatedDiskAreas(ctx, client, volumeID, snapshotID, startingOffset)
+}
+
+func queryAllocatedDiskAreas(ctx context.Context, client *cns.Client,
+	volumeID cnstypes.CnsVolumeId, snapshotID cnstypes.CnsSnapshotId, startingOffset int64) (
+	*vim25types.DiskChangeInfo, error) {
+	queryTask, err := client.QueryAllocatedDiskAreas(ctx, volumeID, snapshotID, startingOffset, nil)
+	if err != nil {
+		return nil, err
+	}
+	taskInfo, err := cns.GetTaskInfo(ctx, queryTask)
+	if err != nil {
+		return nil, err
+	}
+	if taskInfo == nil {
+		return nil, errors.New("CNS QueryAllocatedDiskAreas returned no task info")
+	}
+	batch, ok := taskInfo.Result.(cnstypes.CnsVolumeOperationBatchResult)
+	if !ok || len(batch.VolumeResults) != 1 {
+		return nil, errors.New("CNS QueryAllocatedDiskAreas task did not return one volume result")
+	}
+	result, ok := batch.VolumeResults[0].(*cnstypes.CnsQueryAllocatedDiskAreasResult)
+	if !ok || result == nil {
+		return nil, fmt.Errorf("unexpected CNS QueryAllocatedDiskAreas result type %T", batch.VolumeResults[0])
+	}
+	if result.Fault != nil {
+		message := task.FaultString(result.Fault)
+		if result.Fault.Fault == nil {
+			return nil, errors.New(message)
+		}
+		return nil, fmt.Errorf("%s: %w", message, soap.WrapVimFault(result.Fault.Fault))
+	}
+	if result.DiskChangeInfo == nil {
+		return nil, errors.New("CNS QueryAllocatedDiskAreas returned no disk change info")
+	}
+	return result.DiskChangeInfo, nil
+}
+
 func runQueryChangedDiskAreasViaVslm(
 	ctx context.Context,
 	vim25Client *vim25.Client,
@@ -4949,9 +4997,14 @@ func (m *defaultManager) queryFCDBlocks(ctx context.Context, volumeID, snapshotI
 	diskChangeInfo, err := QueryChangedDiskAreasHook(
 		ctx, vcenter, vslmVolumeID, vslmSnapshotID, int64(startingOffset), changeID)
 	if err != nil {
-		return nil, 0, TranslateVslmError(ctx, err)
+		return nil, 0, TranslateCbtVslmError(ctx, err)
 	}
 
+	diskAreas, nextOffset := diskAreasFromChangeInfo(diskChangeInfo)
+	return diskAreas, nextOffset, nil
+}
+
+func diskAreasFromChangeInfo(diskChangeInfo *vim25types.DiskChangeInfo) ([]DiskArea, uint64) {
 	var diskAreas []DiskArea
 	for _, area := range diskChangeInfo.ChangedArea {
 		diskAreas = append(diskAreas, DiskArea{
@@ -4960,22 +5013,30 @@ func (m *defaultManager) queryFCDBlocks(ctx context.Context, volumeID, snapshotI
 		})
 	}
 	nextOffset := uint64(diskChangeInfo.StartOffset + diskChangeInfo.Length)
-	return diskAreas, nextOffset, nil
+	return diskAreas, nextOffset
 }
 
-// QueryFCDAllocatedBlocks returns allocated block ranges using FCD VSLM QueryChangedDiskAreas with changeId "*".
+// QueryFCDAllocatedBlocks returns allocated block ranges for an FCD snapshot.
 func (m *defaultManager) QueryFCDAllocatedBlocks(ctx context.Context, volumeID, snapshotID string,
 	startingOffset uint64) ([]DiskArea, uint64, error) {
+	ctx, cancel := ensureOperationContextHasATimeout(ctx)
+	defer cancel()
 	log := logger.GetLogger(ctx)
 	log.Debugf("QueryFCDAllocatedBlocks: volume=%s snapshot=%s offset=%d",
 		volumeID, snapshotID, startingOffset)
 
-	const allocatedChangeID = "*"
-	diskAreas, nextOffset, err := m.queryFCDBlocks(ctx, volumeID, snapshotID, allocatedChangeID, startingOffset)
-	if err == nil {
-		log.Debugf("QueryFCDAllocatedBlocks: returned %d allocated areas, next offset %d", len(diskAreas), nextOffset)
+	vc := m.vc()
+	if err := validateManager(ctx, vc); err != nil {
+		return nil, 0, fmt.Errorf("failed to get vCenter from volume manager: %v", err)
 	}
-	return diskAreas, nextOffset, err
+	diskChangeInfo, err := QueryAllocatedDiskAreasHook(ctx, vc, cnstypes.CnsVolumeId{Id: volumeID},
+		cnstypes.CnsSnapshotId{Id: snapshotID}, int64(startingOffset))
+	if err != nil {
+		return nil, 0, TranslateCbtCnsError(ctx, err)
+	}
+	diskAreas, nextOffset := diskAreasFromChangeInfo(diskChangeInfo)
+	log.Debugf("QueryFCDAllocatedBlocks: returned %d allocated areas, next offset %d", len(diskAreas), nextOffset)
+	return diskAreas, nextOffset, nil
 }
 
 // QueryFCDChangedBlocks returns changed block ranges using FCD VSLM QueryChangedDiskAreas with baseChangeID.
@@ -4992,8 +5053,44 @@ func (m *defaultManager) QueryFCDChangedBlocks(ctx context.Context, volumeID, ta
 	return diskAreas, nextOffset, err
 }
 
-// TranslateVslmError maps VSLM and VADP error codes to standard CSI gRPC error codes.
-func TranslateVslmError(ctx context.Context, err error) error {
+// TranslateCbtVslmError maps legacy VSLM changed-area faults to CSI gRPC error codes.
+func TranslateCbtVslmError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if !soap.IsSoapFault(err) {
+		return logger.LogNewErrorCodef(logger.GetLogger(ctx), codes.Internal, "failed to query changed blocks: %v", err)
+	}
+	var vimFault vim25types.BaseMethodFault
+	// If fault extraction fails, vimFault stays nil and translates to Internal.
+	fault.As(err, &vimFault)
+	return translateCbtVimFault(ctx, vimFault, "changed", err.Error())
+}
+
+// TranslateCbtCnsError maps CNS allocated-area SOAP and task faults to CSI gRPC error codes.
+func TranslateCbtCnsError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	var vimFault vim25types.BaseMethodFault
+	// If fault extraction fails, vimFault stays nil and translates to Internal.
+	fault.As(err, &vimFault)
+	if cnsFault, ok := vimFault.(*cnstypes.CnsFault); ok && cnsFault.FaultCause != nil {
+		vimFault = cnsFault.FaultCause.Fault
+	}
+	switch vimFault.(type) {
+	case *vim25types.NotSupported:
+		return logger.LogNewErrorCodef(logger.GetLogger(ctx), codes.Unimplemented,
+			"disk-area query is not supported: %v", err)
+	case *cnstypes.CnsVolumeNotFoundFault:
+		vimFault = &vim25types.NotFound{}
+	case *cnstypes.CnsSnapshotNotFoundFault:
+		return logger.LogNewErrorCodef(logger.GetLogger(ctx), codes.NotFound, "snapshot not found: %v", err)
+	}
+	return translateCbtVimFault(ctx, vimFault, "allocated", err.Error())
+}
+
+func translateCbtVimFault(ctx context.Context, vimFault vim25types.BaseMethodFault, blockType, errMsg string) error {
 	const (
 		cbtFaultNoTrack         = "vim.hostd.vmsvc.cbt.noTrack"
 		cbtFaultNoEpoch         = "vim.hostd.vmsvc.cbt.noEpoch"
@@ -5006,23 +5103,8 @@ func TranslateVslmError(ctx context.Context, err error) error {
 	)
 
 	log := logger.GetLogger(ctx)
-	if err == nil {
-		return nil
-	}
-
-	errMsg := err.Error()
-
-	if !soap.IsSoapFault(err) {
-		return logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to query changed blocks: %v", err)
-	}
-	fault := soap.ToSoapFault(err).VimFault()
-	if fault == nil {
-		return logger.LogNewErrorCodef(log, codes.Internal,
-			"failed to query changed blocks: %v", err)
-	}
-	switch f := fault.(type) {
-	case vim25types.FileFault:
+	switch f := vimFault.(type) {
+	case *vim25types.FileFault:
 		msgID := ""
 		if len(f.FaultMessage) > 0 {
 			msgID = f.FaultMessage[0].Key
@@ -5038,52 +5120,52 @@ func TranslateVslmError(ctx context.Context, err error) error {
 		switch msgID {
 		case cbtFaultNoTrack:
 			return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"CBT disabled or not enabled. The caller should perform a full backup instead: %v", err)
+				"CBT disabled or not enabled. The caller should perform a full backup instead: %s", errMsg)
 		case cbtFaultNoEpoch:
 			return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-				"Cannot get current epoch when changeId=*. The caller should perform a full backup instead: %v", err)
+				"Cannot get current epoch when changeId=*. The caller should perform a full backup instead: %s", errMsg)
 		case cbtFaultCannotGetChange:
 			if strings.Contains(strings.ToLower(errMsg), "corrupt") {
 				return logger.LogNewErrorCodef(log, codes.FailedPrecondition,
-					"ctk file corrupted. The caller should perform a full backup instead: %v", err)
+					"ctk file corrupted. The caller should perform a full backup instead: %s", errMsg)
 			}
 			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"changeID mismatch. The caller should correct the error and resubmit the call: %v", err)
+				"changeID mismatch. The caller should correct the error and resubmit the call: %s", errMsg)
 		default:
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"vCenter reported an internal error while querying changed blocks: %v", err)
+				"vCenter reported an internal error while querying %s blocks: %s", blockType, errMsg)
 		}
-	case vim25types.SystemError:
+	case *vim25types.SystemError:
 		return logger.LogNewErrorCodef(log, codes.Internal,
-			"Internal system error. CSI driver should retry the operation: %v", err)
-	case vim25types.InvalidArgument:
+			"Internal system error. CSI driver should retry the operation: %s", errMsg)
+	case *vim25types.InvalidArgument:
 		if f.InvalidProperty == propStartOffset || strings.Contains(errMsg, propStartOffset) {
 			return logger.LogNewErrorCodef(log, codes.OutOfRange,
-				"start offset specified beyond volume size. The caller should specify a valid offset: %v", err)
+				"start offset specified beyond volume size. The caller should specify a valid offset: %s", errMsg)
 		}
 		if f.InvalidProperty == propSnapshotID || strings.Contains(errMsg, propSnapshotID) {
 			return logger.LogNewErrorCodef(log, codes.NotFound,
-				"snapshot ID not found for FCD. The caller should re-check that these objects exist: %v", err)
+				"snapshot ID not found for FCD. The caller should re-check that these objects exist: %s", errMsg)
 		}
 		if f.InvalidProperty == propChangeID || strings.Contains(errMsg, propChangeID) {
 			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"invalid format for changeID. The caller should correct the error and resubmit the call: %v", err)
+				"invalid format for changeID. The caller should correct the error and resubmit the call: %s", errMsg)
 		}
 		if f.InvalidProperty == propDeviceKey || strings.Contains(errMsg, propDeviceKey) {
 			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
 				"Device key doesn't exist, Disk has no backing, or Disk backing "+
 					"type doesn't support CBT. The caller should correct the "+
-					"error and resubmit the call: %v", err)
+					"error and resubmit the call: %s", errMsg)
 		}
 		return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-			"invalid argument %s: %v", f.InvalidProperty, err)
-	case vim25types.NotFound:
+			"invalid argument %s: %s", f.InvalidProperty, errMsg)
+	case *vim25types.NotFound:
 		return logger.LogNewErrorCodef(log, codes.NotFound,
-			"FCD not found in VC inventory. The caller should re-check that these objects exist: %v", err)
+			"FCD not found in VC inventory. The caller should re-check that these objects exist: %s", errMsg)
 	}
 
 	return logger.LogNewErrorCodef(log, codes.Internal,
-		"failed to query changed blocks: %v", err)
+		"failed to query %s blocks: %s", blockType, errMsg)
 }
 
 // describeFault returns the fault type, localized message and, when present, the
