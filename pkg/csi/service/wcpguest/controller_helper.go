@@ -850,26 +850,116 @@ func volumeAttachmentName(volumeHandle, driverName, nodeName string) string {
 	return fmt.Sprintf("csi-%x", sha256.Sum256([]byte(volumeHandle+driverName+nodeName)))
 }
 
+// matchedVolumeAttachment remembers, for the duration of one ControllerPublishVolume
+// call, the VolumeAttachment that isAttachStillRequested found by scanning, so
+// that later checks can fetch it by name instead of scanning again.
+type matchedVolumeAttachment struct {
+	name string
+	uid  types.UID
+}
+
 // isAttachStillRequested checks the VolumeAttachment still exists before we add
 // the volume to VirtualMachine.Spec.Volumes. That's desired state vm-operator
 // keeps reconciling regardless of this RPC's outcome, so writing it after the
 // VolumeAttachment is gone would strand the volume attached with nothing left
 // to detach it. Fails open: only a definitive NotFound blocks the attach, so a
 // transient API error or missing RBAC rule doesn't fail a legitimate request.
-func (c *controller) isAttachStillRequested(ctx context.Context, volumeHandle, nodeName string) bool {
+//
+// The VolumeAttachment is first looked up by the name the attach/detach controller
+// would give it. Other clients may create VolumeAttachments for this driver under
+// different names (e.g. Portworx creates "va-pvc-<pv uid>"), so when that name is
+// not found we fall back to matching on attacher, node and the PV's volume handle.
+// Without the fallback every attach driven by such a VolumeAttachment would be
+// reported as no longer requested.
+//
+// The fallback has to list VolumeAttachments and PersistentVolumes, so the match
+// is recorded in matched, which the caller keeps for the whole RPC. Subsequent
+// checks then cost a single GET, and scan again only if that object is gone.
+func (c *controller) isAttachStillRequested(ctx context.Context, volumeHandle, nodeName string,
+	matched *matchedVolumeAttachment) bool {
 	log := logger.GetLogger(ctx)
-	vaName := volumeAttachmentName(volumeHandle, csitypes.Name, nodeName)
-	if _, err := c.guestClient.StorageV1().VolumeAttachments().Get(
-		ctx, vaName, metav1.GetOptions{}); err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Infof("VolumeAttachment %q for volume %q on node %q no longer exists, "+
-				"attach is no longer requested", vaName, volumeHandle, nodeName)
-			return false
+	if matched.name != "" {
+		va, err := c.guestClient.StorageV1().VolumeAttachments().Get(ctx, matched.name, metav1.GetOptions{})
+		if err == nil && va.UID == matched.uid {
+			return true
 		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			log.Warnf("failed to get VolumeAttachment %q for volume %q on node %q, proceeding with attach. Error: %v",
+				matched.name, volumeHandle, nodeName, err)
+			return true
+		}
+		// Deleted, or deleted and recreated under the same name: look again.
+		*matched = matchedVolumeAttachment{}
+	}
+	vaName := volumeAttachmentName(volumeHandle, csitypes.Name, nodeName)
+	_, err := c.guestClient.StorageV1().VolumeAttachments().Get(ctx, vaName, metav1.GetOptions{})
+	if err == nil {
+		return true
+	}
+	if !apierrors.IsNotFound(err) {
 		log.Warnf("failed to get VolumeAttachment %q for volume %q on node %q, proceeding with attach. Error: %v",
 			vaName, volumeHandle, nodeName, err)
+		return true
 	}
-	return true
+	// Scan the apiserver's watch cache first (resourceVersion "0"), which is cheap
+	// but may lag. A miss is confirmed with a consistent read, so that a stale
+	// cache can never make a live request look abandoned.
+	for _, resourceVersion := range []string{"0", ""} {
+		found, err := c.findVolumeAttachmentForVolume(ctx, volumeHandle, nodeName, resourceVersion)
+		if err != nil {
+			log.Warnf("failed to look up a VolumeAttachment by volume %q and node %q, "+
+				"proceeding with attach. Error: %v", volumeHandle, nodeName, err)
+			return true
+		}
+		if found != nil {
+			*matched = *found
+			return true
+		}
+	}
+	log.Infof("VolumeAttachment %q for volume %q on node %q no longer exists, "+
+		"attach is no longer requested", vaName, volumeHandle, nodeName)
+	return false
+}
+
+// findVolumeAttachmentForVolume returns a VolumeAttachment of this driver that
+// targets nodeName and refers to a PersistentVolume whose CSI volume handle is
+// volumeHandle, regardless of the VolumeAttachment's name, or nil if there is
+// none. It issues at most two LIST calls however many VolumeAttachments the node
+// has: PersistentVolumes are listed once rather than fetched per VolumeAttachment.
+func (c *controller) findVolumeAttachmentForVolume(ctx context.Context, volumeHandle, nodeName,
+	resourceVersion string) (*matchedVolumeAttachment, error) {
+	listOptions := metav1.ListOptions{ResourceVersion: resourceVersion}
+	vas, err := c.guestClient.StorageV1().VolumeAttachments().List(ctx, listOptions)
+	if err != nil {
+		return nil, err
+	}
+	// PV name -> VolumeAttachment of this driver on nodeName.
+	candidates := make(map[string]*matchedVolumeAttachment)
+	for i := range vas.Items {
+		va := &vas.Items[i]
+		if va.Spec.Attacher != csitypes.Name || va.Spec.NodeName != nodeName ||
+			va.Spec.Source.PersistentVolumeName == nil {
+			continue
+		}
+		candidates[*va.Spec.Source.PersistentVolumeName] = &matchedVolumeAttachment{name: va.Name, uid: va.UID}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	pvs, err := c.guestClient.CoreV1().PersistentVolumes().List(ctx, listOptions)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pvs.Items {
+		pv := &pvs.Items[i]
+		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csitypes.Name || pv.Spec.CSI.VolumeHandle != volumeHandle {
+			continue
+		}
+		if match, ok := candidates[pv.Name]; ok {
+			return match, nil
+		}
+	}
+	return nil, nil
 }
 
 func constructListSnapshotEntry(vs snap.VolumeSnapshot) *csi.ListSnapshotsResponse_Entry {

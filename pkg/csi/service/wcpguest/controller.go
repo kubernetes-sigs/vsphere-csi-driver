@@ -1277,6 +1277,9 @@ func controllerPublishForBlockVolume(ctx context.Context, req *csi.ControllerPub
 	var isVolumePresentInSpec, isVolumeAttached bool
 	var diskUUID string
 	var err error
+	// Kept for the whole RPC so the staleness guard scans VolumeAttachments at
+	// most once, however many times it is consulted.
+	var matchedVA matchedVolumeAttachment
 
 	virtualMachine := &vmoperatortypes.VirtualMachine{}
 	vmKey := types.NamespacedName{
@@ -1327,7 +1330,7 @@ func controllerPublishForBlockVolume(ctx context.Context, req *csi.ControllerPub
 		// attach is still requested before writing it, so that a request which
 		// became stale while we were retrying cannot leave the volume attached
 		// with no VolumeAttachment left to drive its detach.
-		if !c.isAttachStillRequested(ctx, req.VolumeId, req.NodeId) {
+		if !c.isAttachStillRequested(ctx, req.VolumeId, req.NodeId, &matchedVA) {
 			msg := fmt.Sprintf("attach of volume %q to node %q is no longer requested, "+
 				"not adding it to virtualmachine %q spec", req.VolumeId, req.NodeId, virtualMachine.Name)
 			log.Error(msg)
@@ -1383,7 +1386,7 @@ func controllerPublishForBlockVolume(ctx context.Context, req *csi.ControllerPub
 			var event watch.Event
 			select {
 			case <-staleCheck.C:
-				if c.isAttachStillRequested(ctx, req.VolumeId, req.NodeId) {
+				if c.isAttachStillRequested(ctx, req.VolumeId, req.NodeId, &matchedVA) {
 					continue
 				}
 				msg := fmt.Sprintf("attach of volume %q to node %q is no longer requested while waiting for it "+

@@ -1013,14 +1013,14 @@ func TestIsAttachStillRequested(t *testing.T) {
 			},
 		}
 		c := &controller{guestClient: testclient.NewClientset(va)}
-		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName) {
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
 			t.Error("expected attach to be reported as still requested when the VolumeAttachment exists")
 		}
 	})
 
 	t.Run("VolumeAttachment absent means attach is no longer requested", func(t *testing.T) {
 		c := &controller{guestClient: testclient.NewClientset()}
-		if c.isAttachStillRequested(ctx, volumeHandle, nodeName) {
+		if c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
 			t.Error("expected attach to be reported as no longer requested when the VolumeAttachment is gone")
 		}
 	})
@@ -1033,8 +1033,220 @@ func TestIsAttachStillRequested(t *testing.T) {
 			},
 		}
 		c := &controller{guestClient: testclient.NewClientset(va)}
-		if c.isAttachStillRequested(ctx, volumeHandle, nodeName) {
+		if c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
 			t.Error("expected the guard to ignore a VolumeAttachment belonging to another node")
+		}
+	})
+
+	// Portworx creates VolumeAttachments named "va-pvc-<pv uid>" for this driver.
+	// They must count as a live attach request, otherwise every attach driven by
+	// one is rejected as stale.
+	t.Run("non-hash named VolumeAttachment for the same volume and node is found", func(t *testing.T) {
+		pvName := "pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		pv := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: pvName},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: volumeHandle},
+				},
+			},
+		}
+		va := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: csitypes.Name,
+				NodeName: nodeName,
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+			},
+		}
+		c := &controller{guestClient: testclient.NewClientset(pv, va)}
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
+			t.Error("expected a va-pvc-* VolumeAttachment for the volume and node to count as a live request")
+		}
+	})
+
+	t.Run("non-hash named VolumeAttachment for another node or volume is ignored", func(t *testing.T) {
+		pvName := "pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		otherPVName := "pvc-other"
+		pv := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: pvName},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: volumeHandle},
+				},
+			},
+		}
+		otherPV := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: otherPVName},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: "some-other-handle"},
+				},
+			},
+		}
+		otherNodeVA := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-pvc-other-node"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: csitypes.Name,
+				NodeName: "some-other-node",
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+			},
+		}
+		otherVolumeVA := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-pvc-other-volume"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: csitypes.Name,
+				NodeName: nodeName,
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &otherPVName},
+			},
+		}
+		otherDriverVA := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-pvc-other-driver"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: "other.csi.example.com",
+				NodeName: nodeName,
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+			},
+		}
+		c := &controller{guestClient: testclient.NewClientset(pv, otherPV, otherNodeVA, otherVolumeVA, otherDriverVA)}
+		if c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
+			t.Error("expected VolumeAttachments for another node, volume or driver not to satisfy the guard")
+		}
+	})
+
+	// The by-volume scan lists every VolumeAttachment and PersistentVolume, and the
+	// guard runs on every VM patch attempt and every staleCheck tick. The match is
+	// therefore remembered for the RPC: only the first check may scan, and it must
+	// not fetch PersistentVolumes one by one.
+	t.Run("non-hash named VolumeAttachment is scanned for once per RPC", func(t *testing.T) {
+		pvName := "pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		const vaName = "va-pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		pv := &v1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: pvName},
+			Spec: v1.PersistentVolumeSpec{
+				PersistentVolumeSource: v1.PersistentVolumeSource{
+					CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: volumeHandle},
+				},
+			},
+		}
+		newVA := func(uid string) *storagev1.VolumeAttachment {
+			return &storagev1.VolumeAttachment{
+				ObjectMeta: metav1.ObjectMeta{Name: vaName, UID: types.UID(uid)},
+				Spec: storagev1.VolumeAttachmentSpec{
+					Attacher: csitypes.Name,
+					NodeName: nodeName,
+					Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+				},
+			}
+		}
+		guestClient := testclient.NewClientset(pv, newVA("uid-1"))
+		countActions := func(verb, resource string) int {
+			n := 0
+			for _, action := range guestClient.Actions() {
+				if action.Matches(verb, resource) {
+					n++
+				}
+			}
+			return n
+		}
+		c := &controller{guestClient: guestClient}
+		matched := &matchedVolumeAttachment{}
+
+		for i := 0; i < 5; i++ {
+			if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, matched) {
+				t.Fatalf("check %d: expected the va-pvc-* VolumeAttachment to count as a live request", i)
+			}
+		}
+		if matched.name != vaName || matched.uid != "uid-1" {
+			t.Errorf("expected the matched VolumeAttachment to be remembered, got %+v", *matched)
+		}
+		if got := countActions("list", "volumeattachments"); got != 1 {
+			t.Errorf("expected 1 VolumeAttachment list across 5 checks, got %d", got)
+		}
+		if got := countActions("list", "persistentvolumes"); got != 1 {
+			t.Errorf("expected 1 PersistentVolume list across 5 checks, got %d", got)
+		}
+		if got := countActions("get", "persistentvolumes"); got != 0 {
+			t.Errorf("expected no per-VolumeAttachment PersistentVolume gets, got %d", got)
+		}
+
+		// Deleted and recreated under the same name: the remembered object is gone,
+		// so the guard looks again and picks up the new one.
+		if err := guestClient.StorageV1().VolumeAttachments().Delete(ctx, vaName, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guestClient.StorageV1().VolumeAttachments().Create(
+			ctx, newVA("uid-2"), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, matched) {
+			t.Error("expected the recreated VolumeAttachment to count as a live request")
+		}
+		if matched.uid != "uid-2" {
+			t.Errorf("expected the recreated VolumeAttachment to be remembered, got %+v", *matched)
+		}
+
+		// Deleted for good: the remembered name must not keep the request alive.
+		if err := guestClient.StorageV1().VolumeAttachments().Delete(ctx, vaName, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if c.isAttachStillRequested(ctx, volumeHandle, nodeName, matched) {
+			t.Error("expected attach to be reported as no longer requested once the VolumeAttachment is deleted")
+		}
+	})
+
+	// A miss in the apiserver's watch cache is not proof the VolumeAttachment is
+	// gone, so it has to be confirmed with a consistent read before the attach is
+	// declared stale.
+	t.Run("a miss in the watch cache is confirmed with a consistent list", func(t *testing.T) {
+		guestClient := testclient.NewClientset()
+		var resourceVersions []string
+		guestClient.PrependReactor("list", "volumeattachments",
+			func(action ktesting.Action) (bool, runtime.Object, error) {
+				resourceVersions = append(resourceVersions,
+					action.(ktesting.ListActionImpl).GetListOptions().ResourceVersion)
+				return false, nil, nil
+			})
+		c := &controller{guestClient: guestClient}
+		if c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
+			t.Error("expected attach to be reported as no longer requested when no VolumeAttachment matches")
+		}
+		if len(resourceVersions) != 2 || resourceVersions[0] != "0" || resourceVersions[1] != "" {
+			t.Errorf("expected a watch-cache list followed by a consistent list, got resourceVersions %q",
+				resourceVersions)
+		}
+	})
+
+	t.Run("failure to list PersistentVolumes in the fallback lookup fails open", func(t *testing.T) {
+		pvName := "pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		va := &storagev1.VolumeAttachment{
+			ObjectMeta: metav1.ObjectMeta{Name: "va-pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"},
+			Spec: storagev1.VolumeAttachmentSpec{
+				Attacher: csitypes.Name,
+				NodeName: nodeName,
+				Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+			},
+		}
+		guestClient := testclient.NewClientset(va)
+		guestClient.PrependReactor("list", "persistentvolumes",
+			func(action ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewServiceUnavailable("apiserver is unavailable")
+			})
+		c := &controller{guestClient: guestClient}
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
+			t.Error("expected the guard to fail open when PersistentVolumes cannot be listed")
+		}
+	})
+
+	t.Run("failure of the by-volume fallback lookup fails open", func(t *testing.T) {
+		guestClient := testclient.NewClientset()
+		guestClient.PrependReactor("list", "volumeattachments",
+			func(action ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(storagev1.Resource("volumeattachments"), "", nil)
+			})
+		c := &controller{guestClient: guestClient}
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
+			t.Error("expected the guard to fail open when the fallback list is denied")
 		}
 	})
 
@@ -1049,7 +1261,7 @@ func TestIsAttachStillRequested(t *testing.T) {
 				return true, nil, apierrors.NewServiceUnavailable("apiserver is unavailable")
 			})
 		c := &controller{guestClient: guestClient}
-		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName) {
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
 			t.Error("expected the guard to fail open and allow the attach when the lookup errors")
 		}
 	})
@@ -1062,7 +1274,7 @@ func TestIsAttachStillRequested(t *testing.T) {
 					storagev1.Resource("volumeattachments"), "", nil)
 			})
 		c := &controller{guestClient: guestClient}
-		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName) {
+		if !c.isAttachStillRequested(ctx, volumeHandle, nodeName, &matchedVolumeAttachment{}) {
 			t.Error("expected the guard to fail open when RBAC denies the lookup")
 		}
 	})
@@ -1928,12 +2140,81 @@ func TestControllerUnpublishForBlockVolumeWatchTermination(t *testing.T) {
 // the driver must undo its own spec entry rather than leave vm-operator
 // reconciling an attach no one wants.
 func TestControllerPublishStaleAfterPatch(t *testing.T) {
-	ctx := context.Background()
 	const (
-		namespace    = "test-ns"
 		nodeName     = "test-node"
 		volumeHandle = "test-cluster-uid-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
 	)
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: volumeAttachmentName(volumeHandle, csitypes.Name, nodeName),
+		},
+	}
+	runStaleAfterPatch(t, volumeHandle, nodeName, va.Name, testclient.NewClientset(va), nil)
+}
+
+// TestControllerPublishStaleAfterPatchNonHashVolumeAttachment is
+// TestControllerPublishStaleAfterPatch for a VolumeAttachment that is not named
+// csi-<hash> (Portworx's "va-pvc-<pv uid>"). Such an attach must be let through,
+// must not rescan VolumeAttachments on every staleCheck tick while it waits, and
+// must still be rolled back once its VolumeAttachment is deleted.
+func TestControllerPublishStaleAfterPatchNonHashVolumeAttachment(t *testing.T) {
+	const (
+		nodeName     = "test-node"
+		volumeHandle = "test-cluster-uid-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+		vaName       = "va-pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+	)
+	pvName := "pvc-0dd0bfc4-9996-4070-9716-ddb3d11738ad"
+	pv := &v1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: pvName},
+		Spec: v1.PersistentVolumeSpec{
+			PersistentVolumeSource: v1.PersistentVolumeSource{
+				CSI: &v1.CSIPersistentVolumeSource{Driver: csitypes.Name, VolumeHandle: volumeHandle},
+			},
+		},
+	}
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: vaName, UID: "va-uid"},
+		Spec: storagev1.VolumeAttachmentSpec{
+			Attacher: csitypes.Name,
+			NodeName: nodeName,
+			Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
+		},
+	}
+	guestClient := testclient.NewClientset(pv, va)
+	runStaleAfterPatch(t, volumeHandle, nodeName, vaName, guestClient, func() {
+		// Let the staleCheck ticker fire a good number of times while the
+		// VolumeAttachment still exists, then make sure only the first check
+		// scanned and the rest fetched the remembered VolumeAttachment by name.
+		time.Sleep(500 * time.Millisecond)
+		lists, getsByName := 0, 0
+		for _, action := range guestClient.Actions() {
+			switch {
+			case action.Matches("list", "volumeattachments"):
+				lists++
+			case action.Matches("get", "volumeattachments") &&
+				action.(ktesting.GetAction).GetName() == vaName:
+				getsByName++
+			}
+		}
+		if lists != 1 {
+			t.Errorf("expected 1 VolumeAttachment list while waiting for the attach, got %d", lists)
+		}
+		if getsByName < 2 {
+			t.Errorf("expected repeated staleness checks to get VolumeAttachment %q by name, got %d gets",
+				vaName, getsByName)
+		}
+	})
+}
+
+// runStaleAfterPatch starts an attach of volumeHandle to nodeName that blocks
+// waiting for the disk to be attached, deletes VolumeAttachment vaName once the
+// volume is in VirtualMachine.Spec.Volumes, and verifies the attach is abandoned
+// and rolled back. beforeDelete, if set, runs just before the deletion.
+func runStaleAfterPatch(t *testing.T, volumeHandle, nodeName, vaName string,
+	guestClient *testclient.Clientset, beforeDelete func()) {
+	t.Helper()
+	ctx := context.Background()
+	const namespace = "test-ns"
 
 	scheme := runtime.NewScheme()
 	if err := vmoperatortypes.AddToScheme(scheme); err != nil {
@@ -1944,13 +2225,6 @@ func TestControllerPublishStaleAfterPatch(t *testing.T) {
 	origInterval := attachStillRequestedCheckInterval
 	attachStillRequestedCheckInterval = 50 * time.Millisecond
 	defer func() { attachStillRequestedCheckInterval = origInterval }()
-
-	va := &storagev1.VolumeAttachment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: volumeAttachmentName(volumeHandle, csitypes.Name, nodeName),
-		},
-	}
-	guestClient := testclient.NewClientset(va)
 
 	// VM starts with no volumes; the publish path will patch ours in, then block
 	// waiting for DiskUUID on a watch that never delivers a successful attach.
@@ -2002,9 +2276,13 @@ func TestControllerPublishStaleAfterPatch(t *testing.T) {
 		t.Fatal("expected the volume to be written into VirtualMachine.Spec.Volumes before the VA is deleted")
 	}
 
+	if beforeDelete != nil {
+		beforeDelete()
+	}
+
 	// Now the VolumeAttachment vanishes mid-attach.
 	if err := guestClient.StorageV1().VolumeAttachments().Delete(
-		ctx, va.Name, metav1.DeleteOptions{}); err != nil {
+		ctx, vaName, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("failed to delete VolumeAttachment: %v", err)
 	}
 
