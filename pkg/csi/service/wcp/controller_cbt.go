@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
@@ -38,13 +39,9 @@ const (
 	defaultMaxResults = 10000
 )
 
-// vslmErrorToCSICode returns the gRPC status code from err if it is already a
-// gRPC status error (e.g. one produced by volume.TranslateVslmError, which
-// already classifies VSLM faults as FailedPrecondition / OutOfRange /
-// InvalidArgument / NotFound / Internal). Errors without a status default to
-// codes.Internal. This lets callers wrap with a contextual message without
-// clobbering the original code.
-func vslmErrorToCSICode(err error) codes.Code {
+// cbtQueryErrorToCSICode preserves known gRPC codes from CBT query errors.
+// It returns codes.OK for nil and codes.Internal for unknown codes.
+func cbtQueryErrorToCSICode(err error) codes.Code {
 	if err == nil {
 		return codes.OK
 	}
@@ -54,9 +51,7 @@ func vslmErrorToCSICode(err error) codes.Code {
 	return codes.Internal
 }
 
-// GetMetadataAllocated returns the allocated blocks for a snapshot using FCD VSLM APIs.
-// This implementation uses pure Go through govmomi's VSLM package (no CGO/VDDK required).
-
+// GetMetadataAllocated returns the allocated blocks for a snapshot using CNS with a VSLM fallback.
 func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 	server csi.SnapshotMetadata_GetMetadataAllocatedServer) error {
 
@@ -147,16 +142,31 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		// data is exhausted, sending each batch (bounded by maxResults) as a
 		// separate server.Send() message.
 		//
-		// QueryFCDAllocatedBlocks signals that a batch is not the last one by
-		// returning nextOffset < volumeCapacityBytes. We loop and re-query from nextOffset until
+		// The disk-area query returns nextOffset < volumeCapacityBytes when more disk remains.
+		// We loop and re-query from nextOffset until
 		// nextOffset == volumeCapacityBytes (all blocks delivered).
 		currentOffset := uint64(startingOffset)
 		totalBlocks := 0
+		useLegacyQuery := false
+		volumeManager := c.manager.VolumeManager
 		for {
-			allocatedAreas, nextOffset, err := c.manager.VolumeManager.QueryFCDAllocatedBlocks(
-				ctx, volumeID, cnsSnapshotID, currentOffset)
+			var allocatedAreas []cnsvolume.DiskArea
+			var nextOffset uint64
+			var err error
+			if !useLegacyQuery {
+				allocatedAreas, nextOffset, err = volumeManager.QueryFCDAllocatedBlocks(
+					ctx, volumeID, cnsSnapshotID, currentOffset)
+				if status.Code(err) == codes.Unimplemented {
+					log.Debugf("GetMetadataAllocated: switching to QueryChangedDiskAreas at offset %d", currentOffset)
+					useLegacyQuery = true
+				}
+			}
+			if useLegacyQuery {
+				allocatedAreas, nextOffset, err = volumeManager.QueryFCDChangedBlocks(
+					ctx, volumeID, cnsSnapshotID, "*", currentOffset)
+			}
 			if err != nil {
-				return logger.LogNewErrorCodef(log, vslmErrorToCSICode(err),
+				return logger.LogNewErrorCodef(log, cbtQueryErrorToCSICode(err),
 					"failed to query allocated blocks: %v", err)
 			}
 
@@ -340,7 +350,7 @@ func (c *controller) GetMetadataDelta(req *csi.GetMetadataDeltaRequest,
 			changedAreas, nextOffset, err := c.manager.VolumeManager.QueryFCDChangedBlocks(
 				ctx, volumeID, targetCnsSnapshotID, baseChangeID, currentOffset)
 			if err != nil {
-				return logger.LogNewErrorCodef(log, vslmErrorToCSICode(err),
+				return logger.LogNewErrorCodef(log, cbtQueryErrorToCSICode(err),
 					"failed to query changed blocks: %v", err)
 			}
 

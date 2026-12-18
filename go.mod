@@ -25,7 +25,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/vmware-tanzu/vm-operator/api v1.9.1-0.20260423003402-51227659e236
 	github.com/vmware-tanzu/vm-operator/external/byok v0.0.0-20260626202036-4f3bb257838c
-	github.com/vmware/govmomi v0.57.0-alpha.0.0.20261215041807-242f85d8a805
+	github.com/vmware/govmomi v0.57.0-alpha.0.0.20261217184448-7148084157ae
 	go.uber.org/zap v1.28.0
 	golang.org/x/sync v0.22.0
 	golang.org/x/sys v0.48.0
