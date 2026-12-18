@@ -13,6 +13,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	"sigs.k8s.io/yaml"
 
@@ -33,9 +34,12 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			`"cns.vmware.com/policy-sync-result":"result","cns.vmware.com/volume-policy-synced-by":"sweep",` +
 			`"cns.vmware.com/volume-policy-synced-by-uid":"sweep-uid"},` +
 			`"labels":{"cns.vmware.com/policy-sync-pending":"true"}}}`
-		hintPatch    = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":"new-hint"}}}`
-		resultPatch  = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-result":"applied"}}}`
-		cleanupPatch = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":null,` +
+		hintPatch     = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":"new-hint"}}}`
+		resultPatch   = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-result":"applied"}}}`
+		healthPatch   = `{"metadata":{"annotations":{"volumehealth.storage.kubernetes.io/health":"accessible"}}}`
+		clonePatch    = `{"metadata":{"annotations":{"csi.vsphere.volume/fast-provisioning":"true"}}}`
+		fallbackPatch = `{"metadata":{"annotations":{"csi.vsphere.volume/linked-clone-fallback":"true"}}}`
+		cleanupPatch  = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":null,` +
 			`"cns.vmware.com/policy-sync-result":null},"labels":{"cns.vmware.com/policy-sync-pending":null}}}`
 		restorePatch = `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":null,` +
 			`"cns.vmware.com/volume-policy-synced-by-uid":null,"cns.vmware.com/policy-sync-target":null,` +
@@ -52,9 +56,11 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 	featureGateBlockVolumeSnapshotEnabled, featureGateTKGSHaEnabled = true, true
 	featureIsVACPolicyMutabilityEnabled = true
 	pvcWithSyncMetadata, err := jsonpatch.MergePatch([]byte(plainPVC), []byte(syncMetadata))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	pvcWithProtectedMetadata, err := jsonpatch.MergePatch(pvcWithSyncMetadata,
+		[]byte(`{"metadata":{"annotations":{"volumehealth.storage.kubernetes.io/health":"accessible",`+
+			`"csi.vsphere.volume/fast-provisioning":"true","csi.vsphere.volume/linked-clone-fallback":"true"}}}`))
+	require.NoError(t, err)
 
 	tests := []struct {
 		name         string
@@ -128,8 +134,21 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			name: "allow controller cleanup", username: controller, existing: pvcWithSyncMetadata, patch: cleanupPatch,
 		},
 		{
-			name: "allow result from same namespace pvCSI", username: pvcsiUser,
-			existing: pvcWithSyncMetadata, patch: resultPatch,
+			name: "deny result from same namespace pvCSI", username: pvcsiUser,
+			existing: pvcWithSyncMetadata, patch: resultPatch, deniedKey: common.AnnPolicySyncResult,
+		},
+		{
+			name: "deny result on create from same namespace pvCSI", username: pvcsiUser,
+			operation: admissionv1.Create, patch: resultPatch, deniedKey: common.AnnPolicySyncResult,
+		},
+		{
+			name: "deny result on status from same namespace pvCSI", username: pvcsiUser, subresource: "status",
+			existing: pvcWithSyncMetadata, patch: resultPatch, deniedKey: common.AnnPolicySyncResult,
+		},
+		{
+			name: "deny result removal on status from same namespace pvCSI", username: pvcsiUser, subresource: "status",
+			existing: pvcWithSyncMetadata, deniedKey: common.AnnPolicySyncResult,
+			patch: `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-result":null}}}`,
 		},
 		{
 			name: "deny result from another namespace", username: "system:serviceaccount:other:cluster-pvcsi",
@@ -170,8 +189,37 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			deniedKey: common.LabelPolicySyncPending,
 		},
 		{
-			name: "allow status-only update with policy sync metadata", username: tenantUser, subresource: "status",
-			existing: pvcWithSyncMetadata, patch: `{"status":{"currentVolumeAttributesClassName":"target-vac"}}`,
+			name: "allow status-only update with protected metadata", username: tenantUser, subresource: "status",
+			existing: pvcWithProtectedMetadata, patch: `{"status":{"currentVolumeAttributesClassName":"target-vac"}}`,
+		},
+		{
+			name: "deny volume health on status from a tenant", username: tenantUser, subresource: "status",
+			patch: healthPatch, deniedKey: common.AnnVolumeHealth,
+		},
+		{
+			name: "allow volume health on status from CSI", username: controller, subresource: "status",
+			patch: healthPatch,
+		},
+		{
+			name: "deny linked clone annotation on status", username: tenantUser, subresource: "status",
+			patch: clonePatch, deniedKey: common.AnnKeyLinkedClone,
+		},
+		{
+			name: "deny removing linked clone annotation on status", username: tenantUser, subresource: "status",
+			existing: pvcWithProtectedMetadata, deniedKey: common.AnnKeyLinkedClone,
+			patch: `{"metadata":{"annotations":{"csi.vsphere.volume/fast-provisioning":null}}}`,
+		},
+		{
+			name: "deny linked clone annotation on status from CSI", username: controller, subresource: "status",
+			patch: clonePatch, deniedKey: common.AnnKeyLinkedClone,
+		},
+		{
+			name: "deny linked clone fallback on status from a tenant", username: tenantUser, subresource: "status",
+			patch: fallbackPatch, deniedKey: common.AnnKeyLinkedCloneFallback,
+		},
+		{
+			name: "allow linked clone fallback on status from CSI", username: controller, subresource: "status",
+			patch: fallbackPatch,
 		},
 		{
 			name: "allow resizer status update", username: controller, subresource: "status",
@@ -243,9 +291,16 @@ func TestSupervisorPVCPolicySyncWebhookManifest(t *testing.T) {
 			Scope:       &scope,
 		},
 	}
-	for _, version := range []string{"1.34", "1.35", "1.36"} {
-		t.Run(version, func(t *testing.T) {
-			manifest := filepath.Join("../../../manifests/supervisorcluster", version, "cns-csi.yaml")
+	// Policy sync requires the GA VolumeAttributesClass API in Supervisor 1.34 and later.
+	minimumVersion := version.MustParseGeneric("1.34")
+	checked := 0
+	for _, manifest := range supervisorManifests(t) {
+		supervisorVersion := filepath.Base(filepath.Dir(manifest))
+		if version.MustParseGeneric(supervisorVersion).LessThan(minimumVersion) {
+			continue
+		}
+		checked++
+		t.Run(supervisorVersion, func(t *testing.T) {
 			raw, err := os.ReadFile(manifest)
 			require.NoError(t, err)
 
@@ -281,9 +336,10 @@ func TestSupervisorPVCPolicySyncWebhookManifest(t *testing.T) {
 				require.Equal(t, []admissionregistrationv1.RuleWithOperations{statusRule}, statusHook.Rules)
 				require.Len(t, statusHook.MatchConditions, 1)
 				condition := statusHook.MatchConditions[0]
-				require.Equal(t, "policy-sync-metadata-changed", condition.Name)
+				require.Equal(t, "protected-pvc-metadata-changed", condition.Name)
 				for _, key := range []string{common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID,
-					common.AnnPolicySyncTarget, common.AnnPolicySyncResult, common.LabelPolicySyncPending} {
+					common.AnnPolicySyncTarget, common.AnnPolicySyncResult, common.LabelPolicySyncPending,
+					common.AnnVolumeHealth, common.AnnKeyLinkedClone, common.AnnKeyLinkedCloneFallback} {
 					require.Contains(t, condition.Expression, "'"+key+"'")
 				}
 				return
@@ -291,4 +347,5 @@ func TestSupervisorPVCPolicySyncWebhookManifest(t *testing.T) {
 			t.Fatal("missing validating webhook configuration")
 		})
 	}
+	require.Positive(t, checked, "missing policy sync Supervisor manifests")
 }

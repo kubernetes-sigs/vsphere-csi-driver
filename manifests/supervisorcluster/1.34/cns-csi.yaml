@@ -878,10 +878,12 @@ webhooks:
         scope: "Namespaced"
     matchConditions:
       # Optional lookups distinguish a missing key from an empty value.
-      - name: policy-sync-metadata-changed
+      - name: protected-pvc-metadata-changed
         expression: >-
           ['cns.vmware.com/volume-policy-synced-by', 'cns.vmware.com/volume-policy-synced-by-uid',
-           'cns.vmware.com/policy-sync-target', 'cns.vmware.com/policy-sync-result'].exists(key,
+           'cns.vmware.com/policy-sync-target', 'cns.vmware.com/policy-sync-result',
+           'volumehealth.storage.kubernetes.io/health', 'csi.vsphere.volume/fast-provisioning',
+           'csi.vsphere.volume/linked-clone-fallback'].exists(key,
             object.metadata.?annotations[?key] != oldObject.metadata.?annotations[?key]) ||
           object.metadata.?labels[?'cns.vmware.com/policy-sync-pending'] !=
           oldObject.metadata.?labels[?'cns.vmware.com/policy-sync-pending']

@@ -82,8 +82,9 @@ const (
 )
 
 // PolicySyncResult is the value of the policy-sync-result annotation: what pvCSI did with a hint.
-// A *-pvcsi service account in the PVC namespace may report a result, and the Supervisor CSI
-// controller may clear it. The Supervisor decides success from the Supervisor PVC status.
+// Supervisor admission reserves changes for the Supervisor CSI controller until guest writers
+// can be authorized against the owning VKS cluster. The Supervisor decides success from
+// the Supervisor PVC status.
 //
 // +kubebuilder:object:generate=false
 type PolicySyncResult struct {

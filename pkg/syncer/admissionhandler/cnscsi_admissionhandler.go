@@ -236,13 +236,12 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {
-		resp = validatePVCMetadataForPolicySync(req)
-		// PVC status updates can persist metadata. Apply the policy sync check
-		// and leave the other PVC validators scoped to the main resource.
-		if !resp.Allowed || req.SubResource == "status" {
+		resp = validateSupervisorPVCMetadata(req)
+		if !resp.Allowed {
 			return
 		}
-		if featureGateByokEnabled {
+		statusUpdate := req.SubResource == "status"
+		if !statusUpdate && featureGateByokEnabled {
 			resp = validatePVCRequestForCrypto(ctx, h.CryptoClient, req)
 			if !resp.Allowed {
 				return
@@ -252,18 +251,19 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 				return
 			}
 		}
-		if featureGateTKGSHaEnabled {
+		if !statusUpdate && featureGateTKGSHaEnabled {
 			resp = validatePVCAnnotationForTKGSHA(ctx, req)
 			if !resp.Allowed {
 				return
 			}
 		}
+		// PVC status updates can persist these controller-owned annotations.
 		resp = validatePVCAnnotationForVolumeHealth(ctx, req)
 		if !resp.Allowed {
 			return
 		}
 		resp = validatePVCAnnotationForLinkedCloneFallback(ctx, req)
-		if !resp.Allowed {
+		if !resp.Allowed || statusUpdate {
 			return
 		}
 		if featureIsVsanFileVolumeServiceEnabled {

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,16 +14,13 @@ import (
 
 const supervisorCSIControllerUsername = CSIServiceAccountPrefix + "vsphere-csi-controller"
 
-// validatePVCMetadataForPolicySync reserves the hint, pending label, and sweep
-// annotations for the Supervisor CSI controller. A pvCSI service account in the
-// PVC namespace may also report a result. Reserve these keys even while policy
-// sync is disabled, since the metadata persists across capability changes.
-// Omit them from exported PVCs before restoring a claim. A new PVC must not
-// inherit a previous claim's sweep attribution or pending work.
-func validatePVCMetadataForPolicySync(req admission.Request) admission.Response {
-	username := req.UserInfo.Username
-	if username == supervisorCSIControllerUsername ||
-		(req.Operation != admissionv1.Create && req.Operation != admissionv1.Update) {
+// validateSupervisorPVCMetadata reserves policy sync metadata for the Supervisor
+// CSI controller until guest writers can be authorized against the owning VKS
+// cluster. The reservation survives capability changes. Omit this metadata
+// from exported PVCs before restoring a claim to avoid inheriting pending work
+// or sweep attribution.
+func validateSupervisorPVCMetadata(req admission.Request) admission.Response {
+	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update {
 		return admission.Allowed("")
 	}
 
@@ -38,35 +34,33 @@ func validatePVCMetadataForPolicySync(req admission.Request) admission.Response 
 		}
 	}
 
-	denyChange := func(key string) admission.Response {
-		return admission.Denied(fmt.Sprintf("PVC policy sync metadata %q cannot be changed by user %q", key, username))
+	// The linked clone request is set on the main resource at creation.
+	if req.SubResource == "status" && pvcMetadataChanged(oldPVC.Annotations, newPVC.Annotations, common.AnnKeyLinkedClone) {
+		return admission.Denied(fmt.Sprintf("PVC annotation %q cannot be changed through the status subresource",
+			common.AnnKeyLinkedClone))
 	}
-	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID} {
-		if policySyncMetadataChanged(oldPVC.Annotations, newPVC.Annotations, key) {
+	if req.UserInfo.Username == supervisorCSIControllerUsername {
+		return admission.Allowed("")
+	}
+
+	denyChange := func(key string) admission.Response {
+		return admission.Denied(fmt.Sprintf("PVC policy sync metadata %q cannot be changed by user %q", key,
+			req.UserInfo.Username))
+	}
+	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID,
+		common.AnnPolicySyncResult} {
+		if pvcMetadataChanged(oldPVC.Annotations, newPVC.Annotations, key) {
 			return denyChange(key)
 		}
 	}
-	if policySyncMetadataChanged(oldPVC.Labels, newPVC.Labels, common.LabelPolicySyncPending) {
+	if pvcMetadataChanged(oldPVC.Labels, newPVC.Labels, common.LabelPolicySyncPending) {
 		return denyChange(common.LabelPolicySyncPending)
-	}
-	if policySyncMetadataChanged(oldPVC.Annotations, newPVC.Annotations, common.AnnPolicySyncResult) &&
-		!isPolicySyncResultWriter(username, req.Namespace) {
-		return denyChange(common.AnnPolicySyncResult)
 	}
 	return admission.Allowed("")
 }
 
-func policySyncMetadataChanged(oldMetadata, newMetadata map[string]string, key string) bool {
+func pvcMetadataChanged(oldMetadata, newMetadata map[string]string, key string) bool {
 	oldValue, oldExists := oldMetadata[key]
 	newValue, newExists := newMetadata[key]
 	return oldExists != newExists || oldValue != newValue
-}
-
-func isPolicySyncResultWriter(username, namespace string) bool {
-	if namespace == "" {
-		return false
-	}
-	account, matchesNamespace := strings.CutPrefix(username, "system:serviceaccount:"+namespace+":")
-	clusterName, hasSuffix := strings.CutSuffix(account, "-pvcsi")
-	return matchesNamespace && hasSuffix && clusterName != "" && !strings.Contains(account, ":")
 }
