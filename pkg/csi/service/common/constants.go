@@ -828,8 +828,8 @@ const (
 	// PolicySyncHint). Only the Supervisor CSI service account may write it.
 	AnnPolicySyncTarget = "cns.vmware.com/policy-sync-target"
 	// AnnPolicySyncResult is the Supervisor PVC annotation that carries pvCSI's result for a hint
-	// (a JSON PolicySyncResult). Only the pvCSI service account of the owning VKS cluster, or the
-	// Supervisor CSI service account when it cleans up, may write it.
+	// (a JSON PolicySyncResult). Supervisor admission currently reserves changes for the
+	// Supervisor CSI controller.
 	AnnPolicySyncResult = "cns.vmware.com/policy-sync-result"
 	// AnnPolicySyncOptOut opts a guest PVC, or a whole guest namespace, out of hints from the
 	// Supervisor when its value is PolicySyncOptOutDisabled.

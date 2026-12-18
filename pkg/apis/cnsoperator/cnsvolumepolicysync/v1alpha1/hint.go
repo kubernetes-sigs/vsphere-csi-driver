@@ -42,7 +42,10 @@ const (
 
 // PolicySyncHint is the value of the policy-sync-target annotation: what the Supervisor asks pvCSI
 // to do for the guest PVC behind this Supervisor PVC. It is written only by the Supervisor CSI
-// service account.
+// controller. Before applying a stored hint, the guest sync path must verify that the named sweep
+// is active with the same UID and that a live, non-terminal item matches the Supervisor PVC's UID,
+// guest cluster and target VAC. A valid annotation alone does not establish its origin because it
+// may have been stored before the webhook was installed.
 //
 // +kubebuilder:object:generate=false
 type PolicySyncHint struct {
@@ -79,8 +82,9 @@ const (
 )
 
 // PolicySyncResult is the value of the policy-sync-result annotation: what pvCSI did with a hint.
-// It is written only by the pvCSI service account of the VKS cluster that owns the PVC. There is
-// no Succeeded state: the Supervisor decides success from the Supervisor PVC status.
+// Supervisor admission reserves changes for the Supervisor CSI controller until guest writers
+// can be authorized against the owning VKS cluster. The Supervisor decides success from
+// the Supervisor PVC status.
 //
 // +kubebuilder:object:generate=false
 type PolicySyncResult struct {

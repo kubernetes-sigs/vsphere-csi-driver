@@ -236,7 +236,12 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {
-		if featureGateByokEnabled {
+		resp = validateSupervisorPVCMetadata(req)
+		if !resp.Allowed {
+			return
+		}
+		statusUpdate := req.SubResource == "status"
+		if !statusUpdate && featureGateByokEnabled {
 			resp = validatePVCRequestForCrypto(ctx, h.CryptoClient, req)
 			if !resp.Allowed {
 				return
@@ -246,18 +251,19 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 				return
 			}
 		}
-		if featureGateTKGSHaEnabled {
+		if !statusUpdate && featureGateTKGSHaEnabled {
 			resp = validatePVCAnnotationForTKGSHA(ctx, req)
 			if !resp.Allowed {
 				return
 			}
 		}
+		// PVC status updates can persist these controller-owned annotations.
 		resp = validatePVCAnnotationForVolumeHealth(ctx, req)
 		if !resp.Allowed {
 			return
 		}
 		resp = validatePVCAnnotationForLinkedCloneFallback(ctx, req)
-		if !resp.Allowed {
+		if !resp.Allowed || statusUpdate {
 			return
 		}
 		if featureIsVsanFileVolumeServiceEnabled {
@@ -543,6 +549,9 @@ func (h *CSISupervisorMutationWebhook) mutateNewPVC(ctx context.Context, req adm
 	}
 
 	var wasMutated bool
+	if req.UserInfo.Username != supervisorCSIControllerUsername {
+		wasMutated = stripPolicySyncMetadata(&newPVC.ObjectMeta)
+	}
 
 	if featureGateByokEnabled {
 		if ok, err := setDefaultEncryptionClass(ctx, h.CryptoClient, newPVC); err != nil {
