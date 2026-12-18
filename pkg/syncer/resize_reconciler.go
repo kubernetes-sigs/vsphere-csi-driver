@@ -94,7 +94,8 @@ func newResizeReconciler(
 	_, log := logger.GetNewContextWithLogger()
 	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
 	pvInformer := informerFactory.Core().V1().PersistentVolumes()
-	claimQueue := workqueue.NewNamedRateLimitingQueue(pvcRateLimitter, "resize-pvc")
+	claimQueue := workqueue.NewTypedRateLimitingQueueWithConfig(pvcRateLimitter,
+		workqueue.TypedRateLimitingQueueConfig[any]{Name: "resize-pvc"})
 
 	rc := &resizeReconciler{
 		tkgClient:           tkgClient,

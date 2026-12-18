@@ -41,6 +41,7 @@ import (
 
 	cnsoperatorv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
+	"sigs.k8s.io/vsphere-csi-driver/v3/tests/e2e/logsafe"
 )
 
 const (
@@ -308,11 +309,11 @@ func deleteCnsVolumeAffinityRows(ctx context.Context, volumeIDs []string) error 
 		return err
 	}
 	addr := ip + ":" + port
-	framework.Logf("Invoking command %v on vCenter host %v", cmd, addr)
-	result, err := fssh.SSH(ctx, cmd, addr, framework.TestContext.Provider)
+	framework.Logf("Invoking command %v on vCenter host %v", logsafe.Cmd(cmd), addr)
+	result, err := logsafe.SSH(ctx, cmd, addr, framework.TestContext.Provider)
 	if err != nil || result.Code != 0 {
 		fssh.LogResult(result)
-		return fmt.Errorf("couldn't execute command %s on vCenter host %v: %v", cmd, addr, err)
+		return fmt.Errorf("couldn't execute command %s on vCenter host %v: %v", logsafe.Cmd(cmd), addr, err)
 	}
 	framework.Logf("Command output: %s", result.Stdout)
 	return nil

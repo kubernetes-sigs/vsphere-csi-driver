@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -84,7 +85,7 @@ func detectVKSBackedPVC(pvc *corev1.PersistentVolumeClaim) guestPVCInfo {
 				info.guestCluster = name
 			}
 			if id := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyClusterID]); id != "" &&
-				len(validation.IsValidLabelValue(id)) == 0 {
+				len(content.IsLabelValue(id)) == 0 {
 				info.guestClusterID = id
 			}
 			if ns := strings.TrimSpace(parsed[common.GuestClusterAnnotKeyNamespace]); ns != "" &&

@@ -38,7 +38,7 @@ import (
 	pbmtypes "github.com/vmware/govmomi/pbm/types"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,6 +57,7 @@ import (
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/intreevsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	csitypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/types"
@@ -1200,10 +1201,11 @@ func pvAdded(obj interface{}) {
 	// Add VCP-CSI migrated volumes to the volumeIDToNameMap map.
 	// Since cns query will return all the volumes including the migrated ones, the map would need to be a
 	// union of migrated VCP-CSI volumes and CSI volumes, as well.
-	if pv.Spec.VsphereVolume != nil && isValidMigratedvSphereVolume(context.Background(), pv.ObjectMeta) {
+	if intreevsphere.FromPV(pv) != nil && isValidMigratedvSphereVolume(context.Background(), pv.ObjectMeta) {
 		if pv.Status.Phase == v1.VolumeBound {
-			k8sOrchestratorInstance.volumeIDToNameMap.add(pv.Spec.VsphereVolume.VolumePath, pv.Name)
-			log.Debugf("Migrated pvAdded: Added '%s -> %s' pair to volumeIDToNameMap", pv.Spec.VsphereVolume.VolumePath, pv.Name)
+			k8sOrchestratorInstance.volumeIDToNameMap.add(intreevsphere.FromPV(pv).VolumePath, pv.Name)
+			log.Debugf("Migrated pvAdded: Added '%s -> %s' pair to volumeIDToNameMap",
+				intreevsphere.FromPV(pv).VolumePath, pv.Name)
 		}
 	}
 }
@@ -1248,11 +1250,11 @@ func pvUpdated(oldObj, newObj interface{}) {
 	// Update VCP-CSI migrated volumes to the volumeIDToNameMap map.
 	// Since cns query will return all the volumes including the migrated ones, the map would need to be a
 	// union of migrated VCP-CSI volumes and CSI volumes, as well.
-	if newPv.Spec.VsphereVolume != nil && isValidMigratedvSphereVolume(context.Background(), newPv.ObjectMeta) {
+	if intreevsphere.FromPV(newPv) != nil && isValidMigratedvSphereVolume(context.Background(), newPv.ObjectMeta) {
 		if oldPv.Status.Phase != v1.VolumeBound && newPv.Status.Phase == v1.VolumeBound {
-			k8sOrchestratorInstance.volumeIDToNameMap.add(newPv.Spec.VsphereVolume.VolumePath, newPv.Name)
+			k8sOrchestratorInstance.volumeIDToNameMap.add(intreevsphere.FromPV(newPv).VolumePath, newPv.Name)
 			log.Debugf("Migrated pvUpdated: Added '%s -> %s' pair to volumeIDToNameMap",
-				newPv.Spec.VsphereVolume.VolumePath, newPv.Name)
+				intreevsphere.FromPV(newPv).VolumePath, newPv.Name)
 		}
 	}
 }
@@ -1288,10 +1290,10 @@ func pvDeleted(obj interface{}) {
 			}
 		}
 	}
-	if pv.Spec.VsphereVolume != nil {
-		k8sOrchestratorInstance.volumeIDToNameMap.remove(pv.Spec.VsphereVolume.VolumePath)
+	if intreevsphere.FromPV(pv) != nil {
+		k8sOrchestratorInstance.volumeIDToNameMap.remove(intreevsphere.FromPV(pv).VolumePath)
 		log.Debugf("k8sorchestrator migrated volume: Deleted key %s from volumeIDToNameMap",
-			pv.Spec.VsphereVolume.VolumePath)
+			intreevsphere.FromPV(pv).VolumePath)
 	}
 
 }

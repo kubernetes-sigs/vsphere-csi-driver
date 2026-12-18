@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils/intreevsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 
 	"github.com/davecgh/go-spew/spew"
@@ -75,7 +76,7 @@ var getPVsInBoundAvailableOrReleased = func(ctx context.Context,
 		return nil, err
 	}
 	for _, pv := range allPVs {
-		if (pv.Spec.CSI != nil && pv.Spec.CSI.Driver == csitypes.Name) || (pv.Spec.VsphereVolume != nil &&
+		if (pv.Spec.CSI != nil && pv.Spec.CSI.Driver == csitypes.Name) || (intreevsphere.FromPV(pv) != nil &&
 			isValidvSphereVolume(ctx, pv)) {
 			log.Debugf("FullSync: pv %v is in state %v", pv.Name, pv.Status.Phase)
 			if pv.Status.Phase == v1.VolumeBound || pv.Status.Phase == v1.VolumeAvailable ||
@@ -124,17 +125,17 @@ func fullSyncGetInlineMigratedVolumesInfo(ctx context.Context,
 	for _, pod := range allPods {
 		for _, volume := range pod.Spec.Volumes {
 			// Check if migration is ON and volumes if of type vSphereVolume.
-			if migrationFeatureState && volume.VsphereVolume != nil {
+			if migrationFeatureState && intreevsphere.FromVolume(&volume) != nil {
 				volumeHandle, err := volumeMigrationService.GetVolumeID(ctx,
-					&migration.VolumeSpec{VolumePath: volume.VsphereVolume.VolumePath,
-						StoragePolicyName: volume.VsphereVolume.StoragePolicyName}, true)
+					&migration.VolumeSpec{VolumePath: intreevsphere.FromVolume(&volume).VolumePath,
+						StoragePolicyName: intreevsphere.FromVolume(&volume).StoragePolicyName}, true)
 				if err != nil {
 					log.Warnf(
 						"FullSync: Failed to get VolumeID from volumeMigrationService for volumePath: %s with error %+v",
-						volume.VsphereVolume.VolumePath, err)
+						intreevsphere.FromVolume(&volume).VolumePath, err)
 					continue
 				}
-				inlineVolumes[volumeHandle] = volume.VsphereVolume.VolumePath
+				inlineVolumes[volumeHandle] = intreevsphere.FromVolume(&volume).VolumePath
 			}
 		}
 	}
@@ -162,7 +163,7 @@ func IsValidVolume(ctx context.Context, volume v1.Volume, pod *v1.Pod,
 	}
 	if pv.Spec.CSI == nil {
 		// Verify volume is a in-tree VCP volume.
-		if pv.Spec.VsphereVolume != nil {
+		if intreevsphere.FromPV(pv) != nil {
 			// Check if migration feature switch is enabled.
 			if !isValidvSphereVolume(ctx, pv) {
 				return false, nil, nil
@@ -285,10 +286,10 @@ func isValidvSphereVolumeClaim(ctx context.Context, pvcMetadata metav1.ObjectMet
 func isValidvSphereVolume(ctx context.Context, pv *v1.PersistentVolume) bool {
 	log := logger.GetLogger(ctx)
 	// Check if PV is in-tree Static vSphere PV
-	if pv.Spec.VsphereVolume != nil {
+	if intreevsphere.FromPV(pv) != nil {
 		_, ok := pv.Annotations[common.AnnDynamicallyProvisioned]
 		if !ok {
-			// when pv.Spec.VsphereVolume is not nil and "pv.kubernetes.io/provisioned-by" annotation is not present on the PV
+			// when intreevsphere.FromPV(pv) is not nil and "pv.kubernetes.io/provisioned-by" annotation is not present on the PV
 			// PV is in-tree static vSphere PV
 			log.Debugf("PV: %q is statically created in-tree vSphere volume", pv.Name)
 			return true
@@ -835,7 +836,7 @@ func getPVsInBoundAvailableOrReleasedForVc(ctx context.Context, metadataSyncer *
 	for _, pv := range allPvs {
 		// Check if the PV is an in-tree volume.
 		if pv.Spec.CSI == nil {
-			if pv.Spec.VsphereVolume != nil {
+			if intreevsphere.FromPV(pv) != nil {
 				return nil, logger.LogNewErrorf(log,
 					"In-tree volumes are not supported on a multi VC set up."+
 						"Found in-tree volume %q.", pv.Name)
@@ -1011,7 +1012,7 @@ func createMissingFileVolumeInfoCrs(ctx context.Context, metadataSyncer *metadat
 	fileVolumes := make([]*v1.PersistentVolume, 0)
 	for _, pv := range allPvs {
 		if pv.Spec.CSI == nil {
-			if pv.Spec.VsphereVolume != nil {
+			if intreevsphere.FromPV(pv) != nil {
 				log.Errorf("In-tree volumes are not supported on a multi VC set up."+
 					"Found in-tree volume %s.", pv.Name)
 				return

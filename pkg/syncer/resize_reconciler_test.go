@@ -84,8 +84,8 @@ func createFileSystemResizePendingCondition() v1.PersistentVolumeClaimCondition 
 }
 
 func newTestRateLimitingQueue(name string) workqueue.TypedRateLimitingInterface[any] {
-	return workqueue.NewNamedRateLimitingQueue(
-		workqueue.DefaultTypedControllerRateLimiter[any](), name)
+	return workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[any](), workqueue.TypedRateLimitingQueueConfig[any]{Name: name})
 }
 
 // setupSyncPVCTest creates a reconciler wired to fake clients with the given
