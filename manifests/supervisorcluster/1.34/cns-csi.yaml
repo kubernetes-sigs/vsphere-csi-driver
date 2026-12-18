@@ -849,11 +849,6 @@ webhooks:
         operations:  ["CREATE", "UPDATE", "DELETE"]
         resources:   ["persistentvolumeclaims"]
         scope: "Namespaced"
-      - apiGroups:   [""]
-        apiVersions: ["v1"]
-        operations:  ["UPDATE"]
-        resources:   ["persistentvolumeclaims/status"]
-        scope: "Namespaced"
       - apiGroups:   ["snapshot.storage.k8s.io"]
         apiVersions: ["v1"]
         operations:  ["CREATE", "DELETE"]
@@ -864,6 +859,32 @@ webhooks:
         operations: ["CREATE", "DELETE"]
         resources:   ["cnsfileaccessconfigs"]
         scope:       "Namespaced"
+    sideEffects: None
+    admissionReviewVersions: ["v1"]
+    failurePolicy: Fail
+  # Status updates can persist metadata. Keep ordinary status writes independent
+  # of webhook availability, including on PVCs that already carry a sweep record.
+  - name: pvc-status.validation.csi.vsphere.vmware.com
+    clientConfig:
+      service:
+        name: vmware-system-csi-webhook-service
+        namespace: vmware-system-csi
+        path: "/validate"
+    rules:
+      - apiGroups:   [""]
+        apiVersions: ["v1"]
+        operations:  ["UPDATE"]
+        resources:   ["persistentvolumeclaims/status"]
+        scope: "Namespaced"
+    matchConditions:
+      # Optional lookups distinguish a missing key from an empty value.
+      - name: policy-sync-metadata-changed
+        expression: >-
+          ['cns.vmware.com/volume-policy-synced-by', 'cns.vmware.com/volume-policy-synced-by-uid',
+           'cns.vmware.com/policy-sync-target', 'cns.vmware.com/policy-sync-result'].exists(key,
+            object.metadata.?annotations[?key] != oldObject.metadata.?annotations[?key]) ||
+          object.metadata.?labels[?'cns.vmware.com/policy-sync-pending'] !=
+          oldObject.metadata.?labels[?'cns.vmware.com/policy-sync-pending']
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail

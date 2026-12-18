@@ -19,6 +19,8 @@ const supervisorCSIControllerUsername = CSIServiceAccountPrefix + "vsphere-csi-c
 // annotations for the Supervisor CSI controller. A pvCSI service account in the
 // PVC namespace may also report a result. Reserve these keys even while policy
 // sync is disabled, since the metadata persists across capability changes.
+// Omit them from exported PVCs before restoring a claim. A new PVC must not
+// inherit a previous claim's sweep attribution or pending work.
 func validatePVCMetadataForPolicySync(req admission.Request) admission.Response {
 	username := req.UserInfo.Username
 	if username == supervisorCSIControllerUsername ||

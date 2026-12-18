@@ -23,10 +23,12 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 	const (
 		pvcNamespace = "tenant"
 		tenantUser   = "tenant-user"
+		restoreUser  = "system:serviceaccount:backup:restore-controller"
 		pvcsiUser    = "system:serviceaccount:tenant:cluster-pvcsi"
 		controller   = "system:serviceaccount:vmware-system-csi:vsphere-csi-controller"
-		plainPVC     = `{"metadata":{"namespace":"tenant","name":"claim"},` +
-			`"spec":{"volumeAttributesClassName":"old-vac"}}`
+		plainPVC     = `{"metadata":{"namespace":"tenant","name":"claim","labels":{"app":"db"}},` +
+			`"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}},` +
+			`"volumeAttributesClassName":"old-vac"}}`
 		syncMetadata = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":"hint",` +
 			`"cns.vmware.com/policy-sync-result":"result","cns.vmware.com/volume-policy-synced-by":"sweep",` +
 			`"cns.vmware.com/volume-policy-synced-by-uid":"sweep-uid"},` +
@@ -35,27 +37,48 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 		resultPatch  = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-result":"applied"}}}`
 		cleanupPatch = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":null,` +
 			`"cns.vmware.com/policy-sync-result":null},"labels":{"cns.vmware.com/policy-sync-pending":null}}}`
+		restorePatch = `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":null,` +
+			`"cns.vmware.com/volume-policy-synced-by-uid":null,"cns.vmware.com/policy-sync-target":null,` +
+			`"cns.vmware.com/policy-sync-result":null},"labels":{"cns.vmware.com/policy-sync-pending":null}}}`
 	)
 
-	originalSnapshotGate := featureGateBlockVolumeSnapshotEnabled
-	featureGateBlockVolumeSnapshotEnabled = false
-	t.Cleanup(func() { featureGateBlockVolumeSnapshotEnabled = originalSnapshotGate })
+	// Exercise the Supervisor's normal PVC validators as well as the policy sync check.
+	snapshot, ha := featureGateBlockVolumeSnapshotEnabled, featureGateTKGSHaEnabled
+	mutability, discovery := featureIsVACPolicyMutabilityEnabled, isVolumeAttributesClassServed
+	t.Cleanup(func() {
+		featureGateBlockVolumeSnapshotEnabled, featureGateTKGSHaEnabled = snapshot, ha
+		featureIsVACPolicyMutabilityEnabled, isVolumeAttributesClassServed = mutability, discovery
+	})
+	featureGateBlockVolumeSnapshotEnabled, featureGateTKGSHaEnabled = true, true
+	featureIsVACPolicyMutabilityEnabled = true
 	pvcWithSyncMetadata, err := jsonpatch.MergePatch([]byte(plainPVC), []byte(syncMetadata))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	tests := []struct {
-		name        string
-		username    string
-		operation   admissionv1.Operation
-		subresource string
-		existing    []byte
-		patch       string
-		deniedKey   string
+		name         string
+		username     string
+		operation    admissionv1.Operation
+		subresource  string
+		existing     []byte
+		patch        string
+		deniedKey    string
+		checkVAC     bool
+		vacNotServed bool
 	}{
 		{
 			name: "allow plain create", username: tenantUser, operation: admissionv1.Create, patch: "{}",
+		},
+		{
+			name: "deny restore with exported sweep attribution", username: restoreUser, operation: admissionv1.Create,
+			patch: `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":"sweep",` +
+				`"cns.vmware.com/volume-policy-synced-by-uid":"sweep-uid"}}}`,
+			deniedKey: common.AnnVolumePolicySync,
+		},
+		{
+			name: "allow restore after stripping policy sync metadata", username: restoreUser,
+			operation: admissionv1.Create, existing: pvcWithSyncMetadata, patch: restorePatch,
 		},
 		{
 			name: "deny create with reserved empty value", username: tenantUser, operation: admissionv1.Create,
@@ -96,7 +119,7 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			patch:    hintPatch, deniedKey: common.AnnPolicySyncTarget,
 		},
 		{
-			name: "allow controller sweep patch", username: controller,
+			name: "allow controller sweep patch", username: controller, checkVAC: true,
 			patch: `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":"sweep",` +
 				`"cns.vmware.com/volume-policy-synced-by-uid":"sweep-uid"}},` +
 				`"spec":{"volumeAttributesClassName":"target-vac"}}`,
@@ -121,8 +144,13 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			patch: resultPatch, deniedKey: common.AnnPolicySyncResult,
 		},
 		{
-			name: "allow pvCSI VAC-only merge patch with sync metadata", username: pvcsiUser,
+			name: "allow pvCSI VAC-only merge patch with sync metadata", username: pvcsiUser, checkVAC: true,
 			existing: pvcWithSyncMetadata, patch: `{"spec":{"volumeAttributesClassName":"target-vac"}}`,
+		},
+		{
+			name: "deny pvCSI VAC change when API is not served", username: pvcsiUser,
+			existing: pvcWithSyncMetadata, patch: `{"spec":{"volumeAttributesClassName":"target-vac"}}`,
+			checkVAC: true, vacNotServed: true,
 		},
 		{
 			name: "allow delete with policy sync metadata", username: tenantUser, operation: admissionv1.Delete,
@@ -144,6 +172,10 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 		{
 			name: "allow status-only update with policy sync metadata", username: tenantUser, subresource: "status",
 			existing: pvcWithSyncMetadata, patch: `{"status":{"currentVolumeAttributesClassName":"target-vac"}}`,
+		},
+		{
+			name: "allow resizer status update", username: controller, subresource: "status",
+			existing: pvcWithSyncMetadata, patch: `{"status":{"currentVolumeAttributesClassName":"old-vac"}}`,
 		},
 	}
 
@@ -176,7 +208,19 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			if operation != admissionv1.Create {
 				req.OldObject.Raw = existing
 			}
+			checkedVAC := false
+			isVolumeAttributesClassServed = func(context.Context) (bool, error) {
+				checkedVAC = true
+				return !tt.vacNotServed, nil
+			}
 			resp := webhook.Handle(context.Background(), req)
+			require.Equal(t, tt.checkVAC, checkedVAC, "unexpected VAC discovery behavior")
+			if tt.vacNotServed {
+				require.False(t, resp.Allowed)
+				require.NotNil(t, resp.Result)
+				require.Equal(t, metav1.StatusReason(VACChangeAPINotServedErrorMessage), resp.Result.Reason)
+				return
+			}
 			if tt.deniedKey == "" {
 				if !resp.Allowed {
 					t.Fatalf("expected PVC request to be allowed, got %+v", resp.Result)
@@ -189,8 +233,16 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 }
 
 func TestSupervisorPVCPolicySyncWebhookManifest(t *testing.T) {
-	const validatingWebhookName = "validation.csi.vsphere.vmware.com"
 	scope := admissionregistrationv1.NamespacedScope
+	statusRule := admissionregistrationv1.RuleWithOperations{
+		Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
+		Rule: admissionregistrationv1.Rule{
+			APIGroups:   []string{""},
+			APIVersions: []string{"v1"},
+			Resources:   []string{"persistentvolumeclaims/status"},
+			Scope:       &scope,
+		},
+	}
 	for _, version := range []string{"1.34", "1.35", "1.36"} {
 		t.Run(version, func(t *testing.T) {
 			manifest := filepath.Join("../../../manifests/supervisorcluster", version, "cns-csi.yaml")
@@ -205,28 +257,38 @@ func TestSupervisorPVCPolicySyncWebhookManifest(t *testing.T) {
 				}
 				var config admissionregistrationv1.ValidatingWebhookConfiguration
 				require.NoError(t, yaml.Unmarshal([]byte(doc), &config))
-				for _, hook := range config.Webhooks {
-					if hook.Name != validatingWebhookName {
+				var statusHook *admissionregistrationv1.ValidatingWebhook
+				for i := range config.Webhooks {
+					hook := &config.Webhooks[i]
+					if hook.Name != "pvc-status.validation.csi.vsphere.vmware.com" {
+						for _, rule := range hook.Rules {
+							require.NotContains(t, rule.Resources, "persistentvolumeclaims/status",
+								"avoid an unfiltered second status call")
+						}
 						continue
 					}
-					require.NotNil(t, hook.ClientConfig.Service)
-					require.NotNil(t, hook.ClientConfig.Service.Path)
-					require.Equal(t, ValidationWebhookPath, *hook.ClientConfig.Service.Path)
-					require.NotNil(t, hook.FailurePolicy)
-					require.Equal(t, admissionregistrationv1.Fail, *hook.FailurePolicy)
-					require.Contains(t, hook.Rules, admissionregistrationv1.RuleWithOperations{
-						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update},
-						Rule: admissionregistrationv1.Rule{
-							APIGroups:   []string{""},
-							APIVersions: []string{"v1"},
-							Resources:   []string{"persistentvolumeclaims/status"},
-							Scope:       &scope,
-						},
-					}, "the webhook must receive PVC status updates that can change policy sync metadata")
-					return
+					statusHook = hook
 				}
+				require.NotNil(t, statusHook, "missing policy sync PVC status webhook")
+				service := statusHook.ClientConfig.Service
+				require.NotNil(t, service)
+				require.Equal(t, "vmware-system-csi-webhook-service", service.Name)
+				require.Equal(t, "vmware-system-csi", service.Namespace)
+				require.NotNil(t, service.Path)
+				require.Equal(t, ValidationWebhookPath, *service.Path)
+				require.NotNil(t, statusHook.FailurePolicy)
+				require.Equal(t, admissionregistrationv1.Fail, *statusHook.FailurePolicy)
+				require.Equal(t, []admissionregistrationv1.RuleWithOperations{statusRule}, statusHook.Rules)
+				require.Len(t, statusHook.MatchConditions, 1)
+				condition := statusHook.MatchConditions[0]
+				require.Equal(t, "policy-sync-metadata-changed", condition.Name)
+				for _, key := range []string{common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID,
+					common.AnnPolicySyncTarget, common.AnnPolicySyncResult, common.LabelPolicySyncPending} {
+					require.Contains(t, condition.Expression, "'"+key+"'")
+				}
+				return
 			}
-			t.Fatalf("missing validating webhook %q", validatingWebhookName)
+			t.Fatal("missing validating webhook configuration")
 		})
 	}
 }
