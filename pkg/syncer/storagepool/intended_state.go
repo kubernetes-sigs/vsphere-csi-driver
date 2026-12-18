@@ -28,6 +28,7 @@ import (
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -581,6 +582,7 @@ func (state *intendedState) createStoragePool(ctx context.Context, c client.Clie
 
 func (state *intendedState) updateStoragePool(ctx context.Context, c client.Client,
 	sp v1alpha1.StoragePool) (*v1alpha1.StoragePool, error) {
+	original := sp.DeepCopy()
 	if sp.Spec.Parameters == nil {
 		sp.Spec.Parameters = make(map[string]string)
 	}
@@ -598,6 +600,14 @@ func (state *intendedState) updateStoragePool(ctx context.Context, c client.Clie
 	sp.Status.AccessibleNodes = state.nodes
 	sp.Status.CompatibleStorageClasses = state.compatSC
 	sp.Status.Error = state.getStoragePoolError()
+
+	// Skip the write when nothing changed. A no-op Update does not change the object, but the API
+	// server still audits it, and this runs on every reconcile (UBMCNS-2939).
+	if apiequality.Semantic.DeepEqual(original.Spec, sp.Spec) &&
+		apiequality.Semantic.DeepEqual(original.Status, sp.Status) &&
+		apiequality.Semantic.DeepEqual(original.Labels, sp.Labels) {
+		return &sp, nil
+	}
 
 	err := c.Update(ctx, &sp)
 	return &sp, err

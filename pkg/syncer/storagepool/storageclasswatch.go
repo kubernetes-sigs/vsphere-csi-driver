@@ -19,7 +19,6 @@ package storagepool
 import (
 	"context"
 	"os"
-	"reflect"
 	"strings"
 
 	"github.com/vmware/govmomi/vim25/soap"
@@ -181,9 +180,11 @@ func (w *StorageClassWatch) needsRefreshStorageClassCache(ctx context.Context, s
 	cachedSc, found := w.policyToScMap[thisStoragePolicyID][sc.Name]
 	switch eventType {
 	case watch.Added, watch.Modified:
-		// Need to refresh our cache if this StorageClass is missing or anything
-		// has changed in it.
-		if !found || !reflect.DeepEqual(sc, cachedSc) {
+		// Need to refresh our cache if this StorageClass is missing or its storage policy has
+		// changed. Comparing the whole object would also fire on metadata-only changes such as
+		// annotations, including the StoragePoolTypeHint annotation this controller writes itself,
+		// which turns every write into another full reconcile (UBMCNS-2939).
+		if !found || getStoragePolicyIDFromSC(cachedSc) != thisStoragePolicyID {
 			log.Infof("StorageClassWatch cache refresh due to %s", sc.Name)
 			return true
 		}
