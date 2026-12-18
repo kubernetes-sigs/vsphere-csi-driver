@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -43,6 +44,79 @@ import (
 	policysync "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
+
+func TestSupervisorPVCPolicySyncRestore(t *testing.T) {
+	vac := "target-vac"
+	clean := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "tenant",
+			Name:        "claim",
+			Labels:      map[string]string{"app": "db"},
+			Annotations: map[string]string{"example.com/keep": "value"},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:               []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			VolumeAttributesClassName: &vac,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+		},
+	}
+	swept := clean.DeepCopy()
+	swept.Annotations[common.AnnVolumePolicySync] = "sweep"
+	swept.Annotations[common.AnnVolumePolicySyncUID] = "sweep-uid"
+	exported := swept.DeepCopy()
+	exported.Annotations[common.AnnPolicySyncTarget] = "hint"
+	exported.Annotations[common.AnnPolicySyncResult] = ""
+	exported.Labels[common.LabelPolicySyncPending] = "true"
+	pending := clean.DeepCopy()
+	pending.Labels[common.LabelPolicySyncPending] = ""
+
+	const restoreUser = "system:serviceaccount:backup:restore-controller"
+	for _, tt := range []struct {
+		name, username string
+		input, want    *corev1.PersistentVolumeClaim
+	}{
+		{"restore swept PVC", restoreUser, swept, clean},
+		{"restore all reserved keys", restoreUser, exported, clean},
+		{"restore empty pending label alone", restoreUser, pending, clean},
+		{"preserve controller metadata", supervisorCSIControllerUsername, exported, exported},
+		{"leave clean PVC alone", restoreUser, clean, clean},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"},
+				Operation: admissionv1.Create,
+				Namespace: tt.input.Namespace,
+				Name:      tt.input.Name,
+				UserInfo:  authv1.UserInfo{Username: tt.username},
+			}}
+			raw, err := json.Marshal(tt.input)
+			require.NoError(t, err)
+			req.Object.Raw = raw
+
+			// Apply the mutator's actual JSON patch before validating the final PVC.
+			mutator := &CSISupervisorMutationWebhook{}
+			resp := mutator.Handle(t.Context(), req)
+			require.True(t, resp.Allowed, "%+v", resp.Result)
+			require.NoError(t, resp.Complete(req))
+			if len(resp.Patch) > 0 {
+				patch, err := jsonpatch.DecodePatch(resp.Patch)
+				require.NoError(t, err)
+				req.Object.Raw, err = patch.Apply(raw)
+				require.NoError(t, err)
+			}
+			validated := (&CSISupervisorWebhook{}).Handle(t.Context(), req)
+			require.True(t, validated.Allowed, "%+v", validated.Result)
+			want, err := json.Marshal(tt.want)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(req.Object.Raw))
+			repeated := mutator.Handle(t.Context(), req)
+			require.True(t, repeated.Allowed, "%+v", repeated.Result)
+			require.Empty(t, repeated.Patches)
+		})
+	}
+}
 
 func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 	const (
@@ -62,9 +136,6 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 		hintPatch    = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":"new-hint"}}}`
 		resultPatch  = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-result":"applied"}}}`
 		cleanupPatch = `{"metadata":{"annotations":{"cns.vmware.com/policy-sync-target":null,` +
-			`"cns.vmware.com/policy-sync-result":null},"labels":{"cns.vmware.com/policy-sync-pending":null}}}`
-		restorePatch = `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":null,` +
-			`"cns.vmware.com/volume-policy-synced-by-uid":null,"cns.vmware.com/policy-sync-target":null,` +
 			`"cns.vmware.com/policy-sync-result":null},"labels":{"cns.vmware.com/policy-sync-pending":null}}}`
 	)
 
@@ -97,14 +168,10 @@ func TestCSISupervisorWebhookPolicySync(t *testing.T) {
 			name: "allow plain create", username: tenantUser, operation: admissionv1.Create, patch: "{}",
 		},
 		{
-			name: "deny restore with exported sweep attribution", username: restoreUser, operation: admissionv1.Create,
+			name: "deny sweep attribution left after mutation", username: restoreUser, operation: admissionv1.Create,
 			patch: `{"metadata":{"annotations":{"cns.vmware.com/volume-policy-synced-by":"sweep",` +
 				`"cns.vmware.com/volume-policy-synced-by-uid":"sweep-uid"}}}`,
 			deniedKey: common.AnnVolumePolicySync,
-		},
-		{
-			name: "allow restore after stripping policy sync metadata", username: restoreUser,
-			operation: admissionv1.Create, existing: pvcWithSyncMetadata, patch: restorePatch,
 		},
 		{
 			name: "deny create with reserved empty value", username: tenantUser, operation: admissionv1.Create,

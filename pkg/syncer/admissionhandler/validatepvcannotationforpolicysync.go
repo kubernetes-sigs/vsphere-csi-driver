@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -38,12 +39,26 @@ import (
 
 const supervisorCSIControllerUsername = CSIServiceAccountPrefix + "vsphere-csi-controller"
 
+var supervisorPolicySyncAnnotations = [...]string{
+	common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID,
+}
+
+// A restored PVC must not inherit sweep attribution or pending work from the original claim.
+func stripPolicySyncMetadata(meta *metav1.ObjectMeta) bool {
+	annotations, labels := len(meta.Annotations), len(meta.Labels)
+	for _, key := range supervisorPolicySyncAnnotations {
+		delete(meta.Annotations, key)
+	}
+	delete(meta.Annotations, common.AnnPolicySyncResult)
+	delete(meta.Labels, common.LabelPolicySyncPending)
+	return len(meta.Annotations) != annotations || len(meta.Labels) != labels
+}
+
 // validatePVCMetadataForPolicySync reserves the hint, pending label, and sweep
 // annotations for the Supervisor CSI controller. Only the owning pvCSI can
 // record an intent or report a result. Reserve these keys even while policy
 // sync is disabled, since the metadata persists across capability changes.
-// Omit them from exported PVCs before restoring a claim. A new PVC must not
-// inherit a previous claim's sweep attribution or pending work.
+// Check CREATE even after mutation in case another webhook adds a key.
 func validatePVCMetadataForPolicySync(ctx context.Context, reader client.Reader,
 	req admission.Request) admission.Response {
 	username := req.UserInfo.Username
@@ -75,7 +90,7 @@ func validatePVCMetadataForPolicySync(ctx context.Context, reader client.Reader,
 		}
 		return admission.Allowed("")
 	}
-	for _, key := range []string{common.AnnPolicySyncTarget, common.AnnVolumePolicySync, common.AnnVolumePolicySyncUID} {
+	for _, key := range supervisorPolicySyncAnnotations {
 		if policySyncMetadataChanged(oldPVC.Annotations, newPVC.Annotations, key) {
 			return denyChange(key)
 		}
