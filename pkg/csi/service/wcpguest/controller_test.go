@@ -44,6 +44,7 @@ import (
 	testclient "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1733,15 +1734,19 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 		{"quota", `admission webhook "validate-quota-on-update.k8s.io" denied the request: insufficient storage quota`,
 			codes.InvalidArgument},
 		{"unrelated forbidden", "restricted by RBAC", codes.Internal},
+		{"lookalike webhook", `admission webhook "validate-quota-on-other.example.org" denied the request`, codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "pvc", Namespace: testNamespace}}
+			pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "pvc", Namespace: testNamespace, UID: "original", ResourceVersion: "50",
+			}}
 			runtimeClient := ctrlclientfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 				Patch: func(_ context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object,
 					patch ctrlclient.Patch, _ ...ctrlclient.PatchOption) error {
 					body, err := patch.Data(obj)
 					require.NoError(t, err)
-					assert.JSONEq(t, `{"spec":{"volumeAttributesClassName":"target"}}`, string(body))
+					assert.JSONEq(t, `{"metadata":{"uid":"original","resourceVersion":"50"},
+						"spec":{"volumeAttributesClassName":"target"}}`, string(body))
 					return errors.NewForbidden(v1.Resource("persistentvolumeclaims"), obj.GetName(),
 						stderrors.New(tc.message))
 				},
@@ -1762,6 +1767,57 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestControllerModifyVolumeDoesNotPatchReplacement(t *testing.T) {
+	ctx := t.Context()
+	origCO := commonco.ContainerOrchestratorUtility
+	defer func() { commonco.ContainerOrchestratorUtility = origCO }()
+	orch, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	require.NoError(t, err)
+	commonco.ContainerOrchestratorUtility = orch
+	require.NoError(t, orch.EnableFSS(ctx, common.VMPVCStoragePolicyMutabilityFSS))
+	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "backing", Namespace: "supervisor-ns", UID: "original", ResourceVersion: "50",
+	}}
+	pvc.Spec.VolumeAttributesClassName = ptr.To("old")
+	replacement := pvc.DeepCopy()
+	replacement.UID = "new-uid"
+	replacement.ResourceVersion = "71"
+	replacement.Spec.VolumeAttributesClassName = ptr.To("unrelated")
+	patchCalled := false
+	// Original PVC at Get. Replacement by the time the patch is submitted.
+	client := ctrlclientfake.NewClientBuilder().WithObjects(replacement).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object,
+			p ctrlclient.Patch, opts ...ctrlclient.PatchOption) error {
+			patchCalled = true
+			body, err := p.Data(obj)
+			require.NoError(t, err)
+			var precondition struct {
+				Metadata metav1.ObjectMeta `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(body, &precondition))
+			if precondition.Metadata.UID != "" && precondition.Metadata.UID != replacement.UID {
+				return errors.NewConflict(v1.Resource("persistentvolumeclaims"), obj.GetName(),
+					stderrors.New("PVC precondition failed"))
+			}
+			if err := c.Patch(ctx, obj, p, opts...); err != nil {
+				return err
+			}
+			return stderrors.New("unexpected successful patch")
+		},
+	}).Build()
+	c := &controller{
+		supervisorClient: testclient.NewClientset(pvc), supervisorRuntimeClient: client, supervisorNamespace: pvc.Namespace,
+	}
+	_, err = c.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
+		VolumeId: pvc.Name, MutableParameters: map[string]string{common.AttributeSupervisorVolumeAttributesClass: "target"},
+	})
+	require.True(t, patchCalled)
+	require.Equal(t, codes.Aborted, status.Code(err))
+	var after v1.PersistentVolumeClaim
+	require.NoError(t, client.Get(ctx, ctrlclient.ObjectKeyFromObject(replacement), &after))
+	require.Equal(t, "unrelated", ptr.Deref(after.Spec.VolumeAttributesClassName, ""))
 }
 
 // TestWaitForSupervisorPVCModifyVolume tests the waitForSupervisorPVCModifyVolume helper function.

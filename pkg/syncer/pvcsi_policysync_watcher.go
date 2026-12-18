@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,7 +45,6 @@ import (
 
 	cnsoperator "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policysync "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
-	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -71,6 +71,10 @@ type guestPolicySyncWatcher struct {
 	pendingPVCs corelisters.PersistentVolumeClaimNamespaceLister
 	queue       workqueue.TypedRateLimitingInterface[string]
 	recorder    record.EventRecorder
+
+	pvLists         guestPolicySyncLists[guestPolicySyncPVMatch]
+	attachmentLists guestPolicySyncLists[bool]
+	vacLists        guestPolicySyncLists[guestPolicySyncVACSelection]
 }
 
 type guestPolicySyncRequest struct {
@@ -80,47 +84,138 @@ type guestPolicySyncRequest struct {
 	item      *policysync.CnsVolumePolicySyncItem
 }
 
-func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer) {
-	log := logger.GetLogger(ctx)
-	var watcher *guestPolicySyncWatcher
-	err := wait.PollUntilContextCancel(ctx, common.DefaultFeatureEnablementCheckInterval, true,
-		func(ctx context.Context) (bool, error) {
-			served, err := vacAPIAvailableCheck(ctx)
-			if err != nil {
-				log.Warnf("Guest policy sync could not discover VolumeAttributesClass: %v", err)
-				return false, nil
-			}
-			if !served {
-				return false, nil
-			}
-			namespace, err := cnsconfig.GetSupervisorNamespace(ctx)
-			if err != nil {
-				log.Warnf("Guest policy sync could not read Supervisor namespace: %v", err)
-				return false, nil
-			}
-			watcher = newGuestPolicySyncWatcher(syncer, namespace)
-			if watcher.clusterName == "" || watcher.clusterUID == "" || namespace == "" {
-				log.Warn("Guest policy sync is waiting for the guest cluster identity and Supervisor namespace")
-				return false, nil
-			}
-			return true, nil
-		})
-	if err != nil {
-		return
+func startGuestPolicySync(ctx context.Context, stopCh <-chan struct{}, policySyncEnabled, mutabilityEnabled bool,
+	run func(context.Context)) func() {
+	if !policySyncEnabled || !mutabilityEnabled {
+		return func() {}
 	}
-	if err := watcher.run(ctx, syncer.k8sInformerManager); err != nil {
-		log.Errorf("Guest policy sync watcher stopped: %v", err)
+
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runGuestPolicySyncUntil(ctx, stopCh, run)
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 
-func newGuestPolicySyncWatcher(syncer *metadataSyncInformer, namespace string) *guestPolicySyncWatcher {
+// runGuestPolicySyncUntil cancels and joins a watcher when its owner stops.
+func runGuestPolicySyncUntil(ctx context.Context, stopCh <-chan struct{}, run func(context.Context)) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-stopCh:
+		return
+	default:
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run(ctx)
+	}()
+	select {
+	case <-done:
+		return
+	case <-stopCh:
+	case <-ctx.Done():
+	}
+	cancel()
+	<-done
+}
+
+func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer,
+	discover func(context.Context, clientset.Interface) (bool, error),
+	readNamespace func(context.Context) (string, error), retryInterval time.Duration) {
+	log := logger.GetLogger(ctx)
+	for ctx.Err() == nil {
+		var watcher *guestPolicySyncWatcher
+		var reload <-chan struct{}
+		if err := wait.PollUntilContextCancel(ctx, retryInterval, true,
+			func(ctx context.Context) (bool, error) {
+				probeCtx, cancel := context.WithTimeout(ctx, guestPolicySyncDeadline)
+				defer cancel()
+				served, err := discover(probeCtx, syncer.guestClient)
+				if err != nil {
+					log.Warnf("Guest policy sync could not discover VolumeAttributesClass: %v", err)
+					return false, nil
+				}
+				if !served {
+					return false, nil
+				}
+				namespace, err := readNamespace(ctx)
+				if err != nil {
+					log.Warnf("Guest policy sync could not read Supervisor namespace: %v", err)
+					return false, nil
+				}
+				watcher, reload = newGuestPolicySyncWatcher(syncer, namespace)
+				if watcher.clusterName == "" || watcher.clusterUID == "" || namespace == "" {
+					log.Warn("Guest policy sync is waiting for the guest cluster identity and Supervisor namespace")
+					return false, nil
+				}
+				return true, nil
+			}); err != nil {
+			return
+		}
+
+		runGuestPolicySyncUntil(ctx, reload, func(ctx context.Context) {
+			if err := watcher.run(ctx, syncer.k8sInformerManager); err != nil {
+				logger.GetLogger(ctx).Errorf("Guest policy sync watcher stopped: %v", err)
+			}
+		})
+		select {
+		case <-reload:
+			continue
+		default:
+		}
+		return
+	}
+}
+
+func guestPolicySyncVACServed(ctx context.Context, guest clientset.Interface) (bool, error) {
+	list := &metav1.APIResourceList{}
+	err := guest.Discovery().RESTClient().Get().AbsPath("/apis", storagev1.SchemeGroupVersion.String()).
+		Do(ctx).Into(list)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, resource := range list.APIResources {
+		if resource.Name == common.VolumeAttributesClassResourceName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// replaceGuestSupervisorClients is called with the reload lock held.
+func (syncer *metadataSyncInformer) replaceGuestSupervisorClients(supervisor clientset.Interface, cns client.Client) {
+	syncer.supervisorClient = supervisor
+	syncer.cnsOperatorClient = cns
+	if syncer.guestPolicySyncReload != nil {
+		close(syncer.guestPolicySyncReload)
+		syncer.guestPolicySyncReload = make(chan struct{})
+	}
+}
+
+func newGuestPolicySyncWatcher(syncer *metadataSyncInformer, namespace string) (
+	*guestPolicySyncWatcher, <-chan struct{}) {
 	defer runtimeconfig.LockReload()()
 	cfg := syncer.configInfo.GetCfg().GC
+	if syncer.guestPolicySyncReload == nil {
+		syncer.guestPolicySyncReload = make(chan struct{})
+	}
 	return &guestPolicySyncWatcher{
 		guest: syncer.guestClient, supervisor: syncer.supervisorClient, sweeps: syncer.cnsOperatorClient,
 		namespace: namespace, clusterName: cfg.TanzuKubernetesClusterName,
 		clusterUID: cfg.TanzuKubernetesClusterUID, distribution: cfg.ClusterDistribution,
-	}
+	}, syncer.guestPolicySyncReload
 }
 
 func (w *guestPolicySyncWatcher) run(ctx context.Context, shared *k8s.InformerManager) error {

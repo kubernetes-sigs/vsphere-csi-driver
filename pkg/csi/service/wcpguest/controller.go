@@ -2685,10 +2685,14 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 		return &csi.ControllerModifyVolumeResponse{}, nil
 	}
 
-	// Patch the supervisor PVC to set the target VAC
-	original := svPVC.DeepCopy()
-	clone := svPVC.DeepCopy()
-	clone.Spec.VolumeAttributesClassName = &targetVAC
+	// Guard against concurrent edits and replacement of the PVC between GET and PATCH.
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]string{"uid": string(svPVC.UID), "resourceVersion": svPVC.ResourceVersion},
+		"spec":     map[string]string{"volumeAttributesClassName": targetVAC},
+	})
+	if err != nil {
+		return nil, logger.LogNewErrorCodef(log, codes.Internal, "failed to encode Supervisor PVC patch: %v", err)
+	}
 
 	// Get or create supervisor runtime client for patching
 	supervisorRuntimeClient := c.supervisorRuntimeClient
@@ -2703,8 +2707,12 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	log.Infof("Patching supervisor PVC %s in namespace %s to set VAC to %q",
 		volumeID, c.supervisorNamespace, targetVAC)
-	err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, clone)
+	err = supervisorRuntimeClient.Patch(ctx, svPVC.DeepCopy(), client.RawPatch(types.MergePatchType, patch))
 	if err != nil {
+		if errors.IsConflict(err) {
+			return nil, logger.LogNewErrorCodef(log, codes.Aborted, "Supervisor PVC %s changed during modification: %v",
+				volumeID, err)
+		}
 		if isStorageQuotaWebhookDenial(err) {
 			// InvalidArgument lets external-resizer report this quota rejection as Infeasible.
 			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,

@@ -19,8 +19,10 @@ package syncer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -30,7 +32,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
+	clientset "k8s.io/client-go/kubernetes"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -40,6 +44,8 @@ import (
 
 	cnsoperator "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policysync "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
+	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
@@ -82,8 +88,10 @@ func newGuestPolicySyncFixture(t *testing.T) *guestPolicySyncFixture {
 			Labels:      map[string]string{"vks/TKGService": "vks-uid", common.LabelPolicySyncPending: "true"},
 			Annotations: map[string]string{common.AnnPolicySyncTarget: hint, "keep": "yes"},
 		},
-		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: "supervisor-pv", VolumeAttributesClassName: ptr.To("old")},
-		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "supervisor-pv", VolumeAttributesClassName: ptr.To("old")},
+		Status: corev1.PersistentVolumeClaimStatus{
+			Phase: corev1.ClaimBound, CurrentVolumeAttributesClassName: ptr.To("old"),
+		},
 	}
 	item := &policysync.CnsVolumePolicySyncItem{
 		ObjectMeta: metav1.ObjectMeta{
@@ -439,7 +447,7 @@ func TestGuestPolicySyncReportsGuestAdmissionDenial(t *testing.T) {
 	f.guest.PrependReactor("patch", "persistentvolumeclaims",
 		func(clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"),
-				f.pvc.Name, fmt.Errorf("admission denied guest VAC update"))
+				f.pvc.Name, fmt.Errorf(`admission webhook "guest-csi.example.test" denied the request: host-local policy`))
 		})
 	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
 	assert.Equal(t, policySyncTestOldVAC, ptr.Deref(f.guestPVC(t).Spec.VolumeAttributesClassName, ""))
@@ -550,4 +558,380 @@ func countPolicySyncSupervisorGets(actions []clienttesting.Action) int {
 		}
 	}
 	return count
+}
+
+func updatePolicySyncGuestClaim(t *testing.T, f *guestPolicySyncFixture, pvc *corev1.PersistentVolumeClaim) {
+	_, err := f.guest.CoreV1().PersistentVolumeClaims(pvc.Namespace).Update(t.Context(), pvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+func updatePolicySyncBackingClaim(t *testing.T, f *guestPolicySyncFixture) {
+	_, err := f.supervisor.CoreV1().PersistentVolumeClaims(f.backing.Namespace).
+		Update(t.Context(), f.backing, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+func TestGuestPolicySyncClassReplacedDuringPVScan(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	vacs := f.guest.StorageV1().VolumeAttributesClasses()
+	require.NoError(t, vacs.Delete(t.Context(), policySyncTestGuestVAC, metav1.DeleteOptions{}))
+	target := testPolicySyncVAC(policySyncTestGuestVAC, "new")
+	target.UID = "original-class"
+	_, err := vacs.Create(t.Context(), target, metav1.CreateOptions{})
+	require.NoError(t, err)
+	f.guest.PrependReactor("list", "persistentvolumes", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		resource := storagev1.SchemeGroupVersion.WithResource("volumeattributesclasses")
+		require.NoError(t, f.guest.Tracker().Delete(resource, "", target.Name))
+		replacement := testPolicySyncVAC(target.Name, "unrelated")
+		replacement.UID = "different-class"
+		require.NoError(t, f.guest.Tracker().Create(resource, replacement, ""))
+		return false, nil, nil
+	})
+	require.ErrorContains(t, f.w.reconcile(t.Context(), f.backing.Name), "changed before policy sync patch")
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Nil(t, f.result(t))
+}
+
+func TestGuestPolicySyncFastPathWithAlias(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	updatePolicySyncGuestClaim(t, f, f.pvc)
+	alias := f.pv.DeepCopy()
+	alias.Name = "alias"
+	alias.UID = "alias-uid"
+	alias.Spec.ClaimRef = nil
+	alias.Status.Phase = corev1.VolumeAvailable
+	_, err := f.guest.CoreV1().PersistentVolumes().Create(t.Context(), alias, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
+}
+
+func TestGuestPolicySyncAlreadyConvergedGuestWithDriftedSupervisor(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	f.pvc.Status.CurrentVolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	f.pv.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	_, err := f.guest.CoreV1().PersistentVolumes().Update(t.Context(), f.pv, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	updatePolicySyncGuestClaim(t, f, f.pvc)
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
+}
+
+func TestGuestPolicySyncMalformedExistingResult(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.backing.Annotations[common.AnnPolicySyncResult] =
+		`{"version":1,"sweepUID":"sweep-uid","state":"Failed","reason":"unknown-reason"}`
+	updatePolicySyncBackingClaim(t, f)
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Zero(t, countPolicySyncPVCPatches(f.supervisor.Actions()))
+}
+
+func TestGuestPolicySyncRBAC(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.guest.PrependReactor("patch", "persistentvolumeclaims", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), f.pvc.Name,
+			errors.New("service account cannot patch resource persistentvolumeclaims"))
+	})
+	err := f.w.reconcile(t.Context(), f.backing.Name)
+	require.True(t, apierrors.IsForbidden(err))
+	require.Nil(t, f.result(t))
+}
+
+func TestGuestPolicySyncOptionalGuestIdentity(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	updatePolicySyncGuestClaim(t, f, f.pvc)
+	f.backing.Annotations[common.AnnPolicySyncResult] =
+		`{"version":1,"sweepUID":"sweep-uid","state":"Applied","time":"2026-12-17T16:00:00Z"}`
+	updatePolicySyncBackingClaim(t, f)
+	require.Equal(t, "Applied", string(f.result(t).State))
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, "Applied", string(f.result(t).State))
+}
+func TestGuestPolicySyncLiveSupervisorOtherModification(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.backing.Status.ModifyVolumeStatus = &corev1.ModifyVolumeStatus{
+		TargetVolumeAttributesClassName: "third", Status: corev1.PersistentVolumeClaimModifyVolumeInProgress,
+	}
+	updatePolicySyncBackingClaim(t, f)
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+}
+
+func TestGuestPolicySyncStaleFailureAtReport(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.guest.PrependReactor("get", "namespaces", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		// The supervisor spec moved on while guest preflight was evaluating a denial.
+		f.backing.Spec.VolumeAttributesClassName = ptr.To("third")
+		updatePolicySyncBackingClaim(t, f)
+		ns := f.ns.DeepCopy()
+		ns.Annotations = map[string]string{common.AnnPolicySyncOptOut: common.PolicySyncOptOutDisabled}
+		return true, ns, nil
+	})
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	live, err := f.supervisor.CoreV1().PersistentVolumeClaims(f.backing.Namespace).
+		Get(t.Context(), f.backing.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	result, err := policysync.ParsePolicySyncResult(live.Annotations[common.AnnPolicySyncResult])
+	require.NoError(t, err)
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, result.Reason)
+}
+
+func TestGuestPolicySyncControls(t *testing.T) {
+	t.Run("previous VAC absent", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		f.pvc.Spec.VolumeAttributesClassName = nil
+		f.pvc.Status.CurrentVolumeAttributesClassName = nil
+		f.pvc.Spec.StorageClassName = ptr.To("storage-old")
+		updatePolicySyncGuestClaim(t, f, f.pvc)
+		f.backing.Spec.VolumeAttributesClassName = nil
+		f.backing.Status.CurrentVolumeAttributesClassName = nil
+		f.item.Spec.PreviousVAC = ""
+		require.NoError(t, f.cns.Update(t.Context(), f.item))
+		hint, err := policysync.MarshalPolicySyncHint(policysync.PolicySyncHint{
+			Sweep: f.sweep.Name, SweepUID: string(f.sweep.UID), TargetVAC: "new", Time: metav1.Now(),
+		})
+		require.NoError(t, err)
+		f.backing.Annotations[common.AnnPolicySyncTarget] = hint
+		updatePolicySyncBackingClaim(t, f)
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		updated := f.guestPVC(t)
+		require.Equal(t, policySyncTestGuestVAC, ptr.Deref(updated.Spec.VolumeAttributesClassName, ""))
+		require.Contains(t, updated.Annotations, common.AnnVolumePolicySyncPreviousVAC)
+		require.Empty(t, updated.Annotations[common.AnnVolumePolicySyncPreviousVAC])
+	})
+	t.Run("conflict followed by guest opt out", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		f.guest.PrependReactor("patch", "persistentvolumeclaims", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			live := f.pvc.DeepCopy()
+			live.Annotations[common.AnnPolicySyncOptOut] = common.PolicySyncOptOutDisabled
+			live.ResourceVersion = "51"
+			require.NoError(t, f.guest.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"),
+				live, live.Namespace))
+			return true, nil, apierrors.NewConflict(corev1.Resource("persistentvolumeclaims"), live.Name, errors.New("conflict"))
+		})
+		require.True(t, apierrors.IsConflict(f.w.reconcile(t.Context(), f.backing.Name)))
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Equal(t, policysync.ReasonGuestOptedOut, f.result(t).Reason)
+		require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+	})
+	t.Run("InProgress is observation only", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		f.item.Status.State = policysync.VolumeSyncStateInProgress
+		require.NoError(t, f.cns.Update(t.Context(), f.item))
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	})
+	t.Run("avoid interfering with a different requested guest VAC", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		f.pvc.Spec.VolumeAttributesClassName = ptr.To("third")
+		updatePolicySyncGuestClaim(t, f, f.pvc)
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		require.Equal(t, policysync.ReasonModifyInProgress, f.result(t).Reason)
+	})
+	t.Run("unconfirmed becomes confirmed", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		now := f.item.Status.HintWrittenTime
+		f.item.Status.HintWrittenTime = nil
+		require.NoError(t, f.cns.Update(t.Context(), f.item))
+		require.ErrorIs(t, f.w.reconcile(t.Context(), f.backing.Name), errGuestPolicySyncUnconfirmed)
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		f.item.Status.HintWrittenTime = now
+		require.NoError(t, f.cns.Update(t.Context(), f.item))
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+	})
+}
+
+func TestGuestPolicySyncRequiresBothFeatureGates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, gates := range [][2]bool{{false, false}, {true, false}, {false, true}} {
+			stop := startGuestPolicySync(t.Context(), nil, gates[0], gates[1], func(context.Context) {
+				t.Error("watcher started with a required feature disabled")
+			})
+			synctest.Wait()
+			stop()
+		}
+	})
+}
+
+func TestGuestPolicySyncStartupReloadAndSharedShutdown(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	sharedCtx, stopShared := context.WithCancel(t.Context())
+	defer stopShared()
+	factory := informers.NewSharedInformerFactory(f.guest, 0)
+	shared := k8s.NewInformerFromFactory(sharedCtx, f.guest, factory)
+	shared.GetPVInformer()
+	shared.GetPVCInformer()
+	factory.Start(sharedCtx.Done())
+	defer func() {
+		stopShared()
+		factory.Shutdown()
+	}()
+
+	cfg := &cnsconfig.Config{}
+	cfg.GC.TanzuKubernetesClusterName = f.w.clusterName
+	cfg.GC.TanzuKubernetesClusterUID = f.w.clusterUID
+	syncer := &metadataSyncInformer{
+		guestClient: f.guest, supervisorClient: f.supervisor, cnsOperatorClient: f.cns,
+		configInfo: cnsconfig.NewConfigurationInfo(cfg), k8sInformerManager: shared,
+	}
+	probes := 0
+	discover := func(context.Context, clientset.Interface) (bool, error) {
+		probes++
+		switch probes {
+		case 1:
+			return false, errors.New("discovery is temporarily unavailable")
+		case 2:
+			return false, nil
+		default:
+			return true, nil
+		}
+	}
+	done := make(chan struct{})
+	stop := startGuestPolicySync(t.Context(), sharedCtx.Done(), true, true, func(ctx context.Context) {
+		defer close(done)
+		runGuestPolicySync(ctx, syncer, discover, func(context.Context) (string, error) {
+			return f.backing.Namespace, nil
+		}, time.Millisecond)
+	})
+	defer stop()
+	require.Eventually(t, func() bool {
+		return countPolicySyncPVCPatches(f.supervisor.Actions()) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	replacement := kubefake.NewClientset(f.backing.DeepCopy())
+	func() {
+		defer runtimeconfig.LockReload()()
+		syncer.replaceGuestSupervisorClients(replacement, f.cns)
+	}()
+	require.Eventually(t, func() bool {
+		return countPolicySyncPVCPatches(replacement.Actions()) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+	stopShared()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher continued after shared informer shutdown")
+	}
+	require.GreaterOrEqual(t, probes, 4)
+}
+
+func TestGuestPolicySyncListsBatchConcurrentChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lists guestPolicySyncLists[bool]
+		calls := make(chan sets.Set[string], 2)
+		finishFirst := make(chan struct{})
+		list := func(_ context.Context, keys sets.Set[string]) (map[string]bool, error) {
+			calls <- keys
+			if keys.Has("first") {
+				<-finishFirst
+			}
+			return map[string]bool{"first": true, "second": true, "late": true}, nil
+		}
+		check := func(key string) {
+			ok, err := lists.read(t.Context(), key, list)
+			assert.NoError(t, err)
+			assert.True(t, ok)
+		}
+		go check("first")
+		go check("second")
+		require.Equal(t, sets.New("first", "second"), <-calls)
+		// Arrive while the existing list is in flight. A new snapshot is required.
+		go check("late")
+		require.Equal(t, sets.New("late"), <-calls)
+		close(finishFirst)
+		synctest.Wait()
+	})
+}
+
+func TestGuestPolicySyncChecksVACAfterPatch(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.guest.PrependReactor("patch", "persistentvolumeclaims",
+		func(clienttesting.Action) (bool, runtime.Object, error) {
+			resource := storagev1.SchemeGroupVersion.WithResource("volumeattributesclasses")
+			require.NoError(t, f.guest.Tracker().Delete(resource, "", policySyncTestGuestVAC))
+			replacement := testPolicySyncVAC(policySyncTestGuestVAC, "unrelated")
+			replacement.UID = "replacement"
+			require.NoError(t, f.guest.Tracker().Create(resource, replacement, ""))
+			return false, nil, nil
+		})
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, 1, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
+}
+
+func TestGuestPolicySyncRechecksNewSupervisorMigration(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	f.guest.PrependReactor("list", "volumeattachments", func(clienttesting.Action) (bool, runtime.Object, error) {
+		f.backing.Annotations[common.AnnMigrationCRName] = "unrelated-migration"
+		updatePolicySyncBackingClaim(t, f)
+		return false, nil, nil
+	})
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	require.Equal(t, policysync.ReasonModifyInProgress, f.result(t).Reason)
+}
+
+func TestGuestPolicySyncRetriesTransientAdmissionDenial(t *testing.T) {
+	f := newGuestPolicySyncFixture(t)
+	denied := false
+	f.guest.PrependReactor("patch", "persistentvolumeclaims", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if denied {
+			return false, nil, nil
+		}
+		denied = true
+		return true, nil, apierrors.NewBadRequest(`admission webhook "guest-csi.example.test" denied the request: ` +
+			"failed to determine whether the VolumeAttributesClass API is served: timeout")
+	})
+	require.Error(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Nil(t, f.result(t))
+	require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+	require.Equal(t, policysync.PolicySyncResultApplied, f.result(t).State)
+}
+func TestGuestPolicySyncLooksForAliasesAndAttachmentsOnLaterPages(t *testing.T) {
+	t.Run("PV alias on second page", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		pages := 0
+		f.guest.PrependReactor("list", "persistentvolumes", func(clienttesting.Action) (bool, runtime.Object, error) {
+			pages++
+			if pages == 1 {
+				return true, &corev1.PersistentVolumeList{
+					ListMeta: metav1.ListMeta{Continue: "next"},
+					Items:    []corev1.PersistentVolume{*f.pv},
+				}, nil
+			}
+			alias := f.pv.DeepCopy()
+			alias.Name = "late-alias"
+			return true, &corev1.PersistentVolumeList{Items: []corev1.PersistentVolume{*alias}}, nil
+		})
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Equal(t, 2, pages)
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		require.Equal(t, policysync.ReasonStaleSupervisorHint, f.result(t).Reason)
+	})
+
+	t.Run("pending attachment on second page", func(t *testing.T) {
+		f := newGuestPolicySyncFixture(t)
+		pages := 0
+		f.guest.PrependReactor("list", "volumeattachments", func(clienttesting.Action) (bool, runtime.Object, error) {
+			pages++
+			if pages == 1 {
+				return true, &storagev1.VolumeAttachmentList{ListMeta: metav1.ListMeta{Continue: "next"}}, nil
+			}
+			return true, &storagev1.VolumeAttachmentList{Items: []storagev1.VolumeAttachment{{
+				Spec: storagev1.VolumeAttachmentSpec{
+					Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To(f.pv.Name)},
+				},
+			}}}, nil
+		})
+		require.NoError(t, f.w.reconcile(t.Context(), f.backing.Name))
+		require.Equal(t, 2, pages)
+		require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+		require.Equal(t, policysync.ReasonAttached, f.result(t).Reason)
+	})
 }
