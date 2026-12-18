@@ -130,8 +130,8 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, name string) err
 		return w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint,
 			"guest VAC no longer matches the policy sync intent")
 	}
-	// Pin an already requested target too. If delivery of Applied fails and the
-	// tenant reverts it, this observation must never turn into a new patch.
+	// Record intent even if the target is already requested. A lost result
+	// followed by a tenant revert must never turn into a new guest patch.
 	if intent == nil && previous == nil && request.item.Status.State == policysync.VolumeSyncStateAwaitingGuest {
 		if err := w.recordGuestIntent(ctx, request, pv, pvc, target); err != nil {
 			return err
@@ -144,6 +144,13 @@ func (w *guestPolicySyncWatcher) reconcile(ctx context.Context, name string) err
 		pvc, err = w.recheckGuestBinding(ctx, request, pv, pvc)
 		if err != nil || pvc == nil {
 			return err
+		}
+		// The guest already requested the target, but the first resizer RPC
+		// may still arrive after the Supervisor has cleaned up the hint.
+		if request.item.Status.State == policysync.VolumeSyncStateAwaitingGuest && crypto.IsVACChangePending(pvc) {
+			if pinned, err := w.pinGuestModification(ctx, request, pv, pvc, target); err != nil || !pinned {
+				return err
+			}
 		}
 	}
 	return w.reportGuestVAC(ctx, request, pvc, target)
@@ -356,26 +363,13 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 	if attached {
 		return w.reportFailure(ctx, request, livePVC, policysync.ReasonAttached, "guest PV has a VolumeAttachment")
 	}
-	live, err := w.liveGuestPatchRequest(ctx, request, livePVC, target)
-	if err != nil || live == nil {
-		return err
-	}
-	// Preserve the backing identity before the guest change queues a resizer
-	// request. The Supervisor hint may be gone by the time the RPC arrives.
-	if _, err := common.PinGuestModification(ctx, w.guest, pv, live.pvc, live.hint.TargetVAC,
-		live.hint.SweepUID, live.item.Spec.ToStoragePolicyID); err != nil {
-		if errors.Is(err, common.ErrGuestModifySuperseded) {
-			return w.reportFailure(ctx, request, livePVC, policysync.ReasonStaleSupervisorHint, err.Error())
-		}
-		if reason := permanentGuestPatchFailure(err); reason != "" {
-			return w.reportFailure(ctx, request, livePVC, reason, err.Error())
-		}
+	if pinned, err := w.pinGuestModification(ctx, request, pv, livePVC, target); err != nil || !pinned {
 		return err
 	}
 
 	// The PV patch is a separate API write. Check for cancellation, a
 	// competing modification, or a replaced VAC before modifying the PVC.
-	live, err = w.liveGuestPatchRequest(ctx, request, livePVC, target)
+	live, err := w.liveGuestPatchRequest(ctx, request, livePVC, target)
 	if err != nil || live == nil {
 		return err
 	}
@@ -406,6 +400,29 @@ func (w *guestPolicySyncWatcher) patchGuestVAC(ctx context.Context, request *gue
 			"Requested VolumeAttributesClass %q for policy sync sweep %q", target.Name, request.hint.Sweep)
 	}
 	return w.reportGuestVAC(ctx, request, updated, target)
+}
+
+// Save the backing identity and scanned policy before requesting or acknowledging
+// a pending change. A stale request or a reported failure stops reconciliation.
+func (w *guestPolicySyncWatcher) pinGuestModification(ctx context.Context, request *guestPolicySyncRequest,
+	pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim,
+	target *storagev1.VolumeAttributesClass) (bool, error) {
+	live, err := w.liveGuestPatchRequest(ctx, request, pvc, target)
+	if err != nil || live == nil {
+		return false, err
+	}
+	_, err = common.PinGuestModification(ctx, w.guest, pv, live.pvc, live.hint.TargetVAC,
+		live.hint.SweepUID, live.item.Spec.ToStoragePolicyID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, common.ErrGuestModifySuperseded) {
+		return false, w.reportFailure(ctx, request, pvc, policysync.ReasonStaleSupervisorHint, err.Error())
+	}
+	if reason := permanentGuestPatchFailure(err); reason != "" {
+		return false, w.reportFailure(ctx, request, pvc, reason, err.Error())
+	}
+	return false, err
 }
 
 func (w *guestPolicySyncWatcher) liveGuestPatchRequest(ctx context.Context, request *guestPolicySyncRequest,

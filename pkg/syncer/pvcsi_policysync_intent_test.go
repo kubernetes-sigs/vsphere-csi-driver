@@ -60,6 +60,64 @@ func (f *guestPolicySyncFixture) loseFirstResult(t *testing.T) {
 	require.Equal(t, policySyncTestGuestVAC, ptr.Deref(f.guestPVC(t).Spec.VolumeAttributesClassName, ""))
 }
 
+func TestGuestPolicySyncPinsPendingTargetBeforeApplied(t *testing.T) {
+	ctx := t.Context()
+	f := newGuestPolicySyncFixture(t)
+	f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+	updatePolicySyncGuestClaim(t, f, f.pvc)
+
+	require.NoError(t, f.w.reconcile(ctx, f.backing.Name))
+	require.Equal(t, policysync.PolicySyncResultApplied, f.result(t).State)
+	require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+	pv, err := f.guest.CoreV1().PersistentVolumes().Get(ctx, f.pv.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.True(t, common.HasGuestModification(pv, string(f.sweep.UID)))
+
+	// The first resizer RPC can arrive after the Supervisor removes the hint
+	// and intent. It supplies neither the sweep UID nor the scanned policy.
+	backing := f.backingPVC(t)
+	delete(backing.Labels, common.LabelPolicySyncPending)
+	delete(backing.Annotations, common.AnnPolicySyncTarget)
+	delete(backing.Annotations, common.AnnPolicySyncGuestIntent)
+	delete(backing.Annotations, common.AnnPolicySyncResult)
+	replacement := backing.DeepCopy()
+	replacement.UID = "replacement"
+	_, err = common.PinGuestModification(ctx, f.guest, pv, replacement, f.item.Spec.TargetVAC, "", "")
+	require.ErrorIs(t, err, common.ErrGuestModifySuperseded)
+	policyID, err := common.PinGuestModification(ctx, f.guest, pv, backing, f.item.Spec.TargetVAC, "", "")
+	require.NoError(t, err)
+	require.Equal(t, f.item.Spec.ToStoragePolicyID, policyID)
+}
+
+func TestGuestPolicySyncPendingTargetPinFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		err          error
+	}{
+		{"transient", "", apierrors.NewTimeoutError("PV patch timed out", 0)},
+		{"permanent", policysync.ReasonPatchFailed, apierrors.NewBadRequest("invalid PV patch")},
+		{"superseded", policysync.ReasonStaleSupervisorHint, common.ErrGuestModifySuperseded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuestPolicySyncFixture(t)
+			f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+			updatePolicySyncGuestClaim(t, f, f.pvc)
+			f.guest.PrependReactor("patch", "persistentvolumes", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			err := f.w.reconcile(t.Context(), f.backing.Name)
+			require.Zero(t, countPolicySyncPVCPatches(f.guest.Actions()))
+			if tc.reason == "" {
+				require.ErrorIs(t, err, tc.err)
+				require.Nil(t, f.result(t))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.reason, f.result(t).Reason)
+		})
+	}
+}
+
 func TestGuestPolicySyncLostResultDoesNotReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
@@ -240,15 +298,25 @@ func TestGuestPolicySyncIntentConflict(t *testing.T) {
 
 func TestGuestPolicySyncChecksIntentBeforeWrites(t *testing.T) {
 	for _, tc := range []struct {
-		verb, resource string
-		guestPatches   int
+		verb, resource   string
+		alreadyRequested bool
+		guestPatches     int
 	}{
-		{"list", "volumeattachments", 0},
-		{"patch", "persistentvolumes", 0},
-		{"patch", "persistentvolumeclaims", 1},
+		{"list", "volumeattachments", false, 0},
+		{"patch", "persistentvolumes", false, 0},
+		{"patch", "persistentvolumes", true, 0},
+		{"patch", "persistentvolumeclaims", false, 1},
 	} {
-		t.Run(tc.resource, func(t *testing.T) {
+		name := tc.resource
+		if tc.alreadyRequested {
+			name += "/already requested"
+		}
+		t.Run(name, func(t *testing.T) {
 			f := newGuestPolicySyncFixture(t)
+			if tc.alreadyRequested {
+				f.pvc.Spec.VolumeAttributesClassName = ptr.To(policySyncTestGuestVAC)
+				updatePolicySyncGuestClaim(t, f, f.pvc)
+			}
 			f.guest.PrependReactor(tc.verb, tc.resource, func(clienttesting.Action) (bool, runtime.Object, error) {
 				f.backing = f.backingPVC(t)
 				require.NotEmpty(t, f.backing.Annotations[common.AnnPolicySyncGuestIntent])
