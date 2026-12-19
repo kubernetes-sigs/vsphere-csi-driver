@@ -156,7 +156,8 @@ var AllowedReasons = map[VolumeSyncState][]string{
 	},
 	VolumeSyncStateFailed: {
 		// QuotaExceeded, WebhookDenied and PatchFailed are rejections of the patch (or of the
-		// hint write) and come straight from Planned. Infeasible comes from InProgress.
+		// hint write) and can come straight from Planned. pvCSI may also report PatchFailed
+		// for permanent native API validation errors on the guest patch.
 		ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed, ReasonRecheckFailed, ReasonInfeasible,
 		// VKS-backed only: the Supervisor's own.
 		ReasonGuestNotResponding, ReasonInvalidGuestResult,
@@ -176,7 +177,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 var GuestFailureReasons = []string{
 	ReasonInfeasible, ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint, ReasonNoVACInGuest,
 	ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
-	ReasonGuestWebhookDenied,
+	ReasonGuestWebhookDenied, ReasonPatchFailed,
 }
 
 // IsAllowedReason reports whether reason is valid for state. An unknown state accepts nothing,
@@ -239,6 +240,9 @@ type CnsVolumePolicySyncItemSpec struct {
 	// GuestClusterID is the VKS cluster UID.
 	// +optional
 	GuestClusterID string `json:"guestClusterID,omitempty"`
+	// GuestPVCUID identifies the guest claim observed in CnsVolumeMetadata at scan time.
+	// +optional
+	GuestPVCUID string `json:"guestPVCUID,omitempty"`
 }
 
 // CnsVolumePolicySyncItemStatus is the outcome of one item.
@@ -264,8 +268,8 @@ type CnsVolumePolicySyncItemStatus struct {
 	// when creating the item and whenever its state changes. The CRD rejects a zero timestamp.
 	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
 	// GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
-	// PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
-	// them in every result and the guest-reported value wins.
+	// PVC. The scan reads the guest-cluster-pvc annotation and requires matching
+	// CnsVolumeMetadata for a planned guest item. The spec pins the claim UID.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	GuestPVCNamespace string `json:"guestPVCNamespace,omitempty"`

@@ -338,6 +338,8 @@ func csiNodeRegistrationRequired(ctx context.Context, podVMOnStretchedSupervisor
 // InitMetadataSyncer initializes the Metadata Sync Informer.
 func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavor,
 	configInfo *cnsconfig.ConfigurationInfo) error {
+	// Keep the parent context before existing periodic loops replace their log contexts.
+	lifecycleCtx := ctx
 	log := logger.GetLogger(ctx)
 	cr_log.SetLogger(zapr.NewLogger(log.Desugar()))
 	var err error
@@ -1213,6 +1215,12 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		}
 	}
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
+		stopPolicySync := startGuestPolicySync(lifecycleCtx, stopCh, IsCNSBatchRelocatePolicySyncEnabled,
+			IsVMPVCStoragePolicyMutabilityEnabled, func(ctx context.Context) {
+				runGuestPolicySync(ctx, metadataSyncer, guestPolicySyncVACServed, cnsconfig.GetSupervisorNamespace,
+					common.DefaultFeatureEnablementCheckInterval)
+			})
+		defer stopPolicySync()
 		volumeHealthEnablementTicker := time.NewTicker(common.DefaultFeatureEnablementCheckInterval)
 		defer volumeHealthEnablementTicker.Stop()
 		// Trigger volume health reconciler.
@@ -3203,19 +3211,19 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 	}
 
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
-		var err error
-		restClientConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-			cfg.GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-		metadataSyncer.cnsOperatorClient, err = k8s.NewClientForGroup(ctx,
-			restClientConfig, cnsoperatorv1alpha1.GroupName)
+		restClientConfig := k8s.GetRestClientConfigForSupervisor(ctx, cfg.GC.Endpoint, cfg.GC.Port)
+		if restClientConfig == nil {
+			return logger.LogNewError(log, "failed to read Supervisor connection configuration")
+		}
+		cnsClient, err := k8s.NewClientForGroup(ctx, restClientConfig, cnsoperatorv1alpha1.GroupName)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create cns operator client. Err: %v", err)
 		}
-
-		metadataSyncer.supervisorClient, err = k8s.NewSupervisorClient(ctx, restClientConfig)
+		supervisorClient, err := k8s.NewSupervisorClient(ctx, restClientConfig)
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to create supervisorClient. Error: %+v", err)
 		}
+		metadataSyncer.replaceGuestSupervisorClients(cfg, supervisorClient, cnsClient)
 	}
 
 	if metadataSyncer.clusterFlavor != cnstypes.CnsClusterFlavorWorkload &&

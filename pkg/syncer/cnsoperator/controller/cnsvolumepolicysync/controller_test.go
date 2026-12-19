@@ -1798,8 +1798,9 @@ func TestSingletonQueueTTLAndFinalizerCleanup(t *testing.T) {
 				Namespace: "ns-a",
 				Labels:    map[string]string{common.LabelPolicySyncPending: "true"},
 				Annotations: map[string]string{
-					common.AnnPolicySyncTarget: hintMine,
-					common.AnnPolicySyncResult: `{"version":1,"sweepUID":"uid-del","state":"Applied"}`,
+					common.AnnPolicySyncTarget:      hintMine,
+					common.AnnPolicySyncGuestIntent: `{"version":1,"sweepUID":"uid-del","itemUID":"item"}`,
+					common.AnnPolicySyncResult:      `{"version":1,"sweepUID":"uid-del","state":"Applied"}`,
 				},
 			},
 		}
@@ -1825,7 +1826,11 @@ func TestSingletonQueueTTLAndFinalizerCleanup(t *testing.T) {
 			Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true},
 		}
 
-		h := newTestHarness(t, []runtime.Object{pvcMine, pvcOther}, []client.Object{syncCR}, nil)
+		otherIntent := `{"version":1,"sweepUID":"uid-other"}`
+		pvcMixed := pvcMine.DeepCopy()
+		pvcMixed.Name = "pvc-mixed"
+		pvcMixed.Annotations[common.AnnPolicySyncGuestIntent] = otherIntent
+		h := newTestHarness(t, []runtime.Object{pvcMine, pvcOther, pvcMixed}, []client.Object{syncCR}, nil)
 
 		// The cache still associates pvcOther with the deleting sweep and has yet to see pvcMine.
 		stalePVC := pvcOther.DeepCopy()
@@ -1842,7 +1847,14 @@ func TestSingletonQueueTTLAndFinalizerCleanup(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, gotMine.Labels, common.LabelPolicySyncPending)
 		assert.NotContains(t, gotMine.Annotations, common.AnnPolicySyncTarget)
+		assert.NotContains(t, gotMine.Annotations, common.AnnPolicySyncGuestIntent)
 		assert.NotContains(t, gotMine.Annotations, common.AnnPolicySyncResult)
+
+		gotMixed, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(
+			context.Background(), "pvc-mixed", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.NotContains(t, gotMixed.Annotations, common.AnnPolicySyncTarget)
+		assert.Equal(t, otherIntent, gotMixed.Annotations[common.AnnPolicySyncGuestIntent])
 
 		gotOther, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(
 			context.Background(), "pvc-other", metav1.GetOptions{})
@@ -1881,6 +1893,7 @@ func TestSweepFinalizerPreservesHintReplacedDuringCleanup(t *testing.T) {
 	h := newTestHarness(t, []runtime.Object{pvc}, []client.Object{sweep}, nil)
 	pvcGVR := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
 	newResult := `{"version":1,"sweepUID":"new-uid","state":"Applied"}`
+	newIntent := `{"version":1,"sweepUID":"new-uid","itemUID":"replacement"}`
 	patches := 0
 	h.k8sClient.PrependReactor("patch", pvcGVR.Resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
 		patches++
@@ -1896,6 +1909,7 @@ func TestSweepFinalizerPreservesHintReplacedDuringCleanup(t *testing.T) {
 		replacement := pvc.DeepCopy()
 		replacement.ResourceVersion = "8"
 		replacement.Annotations[common.AnnPolicySyncTarget] = newHint
+		replacement.Annotations[common.AnnPolicySyncGuestIntent] = newIntent
 		replacement.Annotations[common.AnnPolicySyncResult] = newResult
 		require.NoError(t, h.k8sClient.Tracker().Update(pvcGVR, replacement, pvc.Namespace))
 		return true, nil, apierrors.NewConflict(pvcGVR.GroupResource(), pvc.Name, errors.New("PVC updated"))
@@ -1907,6 +1921,7 @@ func TestSweepFinalizerPreservesHintReplacedDuringCleanup(t *testing.T) {
 	livePVC, err := h.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvc.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, newHint, livePVC.Annotations[common.AnnPolicySyncTarget])
+	assert.Equal(t, newIntent, livePVC.Annotations[common.AnnPolicySyncGuestIntent])
 	assert.Equal(t, newResult, livePVC.Annotations[common.AnnPolicySyncResult])
 	assert.Equal(t, "true", livePVC.Labels[common.LabelPolicySyncPending])
 	err = h.ctrlClient.Get(ctx, client.ObjectKeyFromObject(sweep), &policysyncv1alpha1.CnsVolumePolicySync{})
@@ -2383,6 +2398,56 @@ func TestTrackingOvertakenBeforeTerminalStatus(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantState, item.Status.State)
 			assert.Equal(t, tc.wantReason, item.Status.Reason)
+		})
+	}
+}
+
+func TestScanPinsGuestPVCIdentity(t *testing.T) {
+	for _, mode := range []string{"unique", "missing", "ambiguous", "malformed", "wrong-cluster"} {
+		t.Run(mode, func(t *testing.T) {
+			pvc, pv := makeBoundPair("ns-a", "data", "pvc-uid", "sv-pv", "vol-1", "")
+			pvc.Labels = map[string]string{"guest/TKGService": "guest-uid"}
+			sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "dry-run", UID: "dry-run-uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{DryRun: true, AllVolumes: true},
+			}
+			guest := &metadatav1alpha1.CnsVolumeMetadata{
+				ObjectMeta: metav1.ObjectMeta{Name: metadatav1alpha1.GetCnsVolumeMetadataName("guest-uid", "claim-uid"),
+					Namespace: pvc.Namespace},
+				Spec: metadatav1alpha1.CnsVolumeMetadataSpec{GuestClusterID: "guest-uid",
+					EntityType: metadatav1alpha1.CnsOperatorEntityTypePVC, VolumeNames: []string{pvc.Name},
+					Namespace: "app", EntityName: "claim"},
+			}
+			objects := []client.Object{sweep, guest}
+			switch mode {
+			case "missing":
+				objects = objects[:1]
+			case "ambiguous":
+				other := guest.DeepCopy()
+				other.Name = "guest-uid-other"
+				objects = append(objects, other)
+			case "malformed":
+				guest.Name = "wrong-prefix"
+			case "wrong-cluster":
+				guest.Spec.GuestClusterID, guest.Name = "peer", "peer-claim-uid"
+			}
+			h := newTestHarness(t, []runtime.Object{pvc, pv}, objects,
+				[]cnstypes.CnsVolume{makeBlockCNSVol("vol-1", "policy-b")})
+			h.reconciler.allowVKSPath = true
+			_, err := h.reconcile(sweep.Name)
+			require.NoError(t, err)
+			items := h.listItems(string(sweep.UID))
+			require.Len(t, items, 1)
+			if mode == "unique" {
+				require.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, items[0].Status.State)
+				require.Equal(t, "claim-uid", items[0].Spec.GuestPVCUID)
+				require.Equal(t, "app", items[0].Status.GuestPVCNamespace)
+				require.Equal(t, "claim", items[0].Status.GuestPVCName)
+			} else {
+				require.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, items[0].Status.State)
+				require.Equal(t, policysyncv1alpha1.ReasonGuestClusterUnavailable, items[0].Status.Reason)
+			}
 		})
 	}
 }

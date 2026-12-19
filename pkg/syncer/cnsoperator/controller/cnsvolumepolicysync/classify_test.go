@@ -537,7 +537,8 @@ func TestClassifyPVCTable(t *testing.T) {
 			buildInput: func() classifyInput {
 				p := basePVC()
 				p.Labels = map[string]string{"vks-prod/TKGService": "gc-uid"}
-				return classifyInput{pvc: p, volumeID: "vol-1", cnsVol: cnsB, policies: policies, allowVKSPath: true}
+				return classifyInput{pvc: p, volumeID: "vol-1", cnsVol: cnsB, policies: policies, allowVKSPath: true,
+					guest: guestVolumeMetadata{clusterID: "gc-uid", namespace: "app-ns", name: "data-0", uid: "claim-uid"}}
 			},
 			wantState:        policysyncv1alpha1.VolumeSyncStatePlanned,
 			wantTargetVAC:    "vac-b",

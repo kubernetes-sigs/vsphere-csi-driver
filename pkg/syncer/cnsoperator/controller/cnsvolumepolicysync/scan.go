@@ -330,7 +330,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 	}
 
 	var inSyncCount int32
-	guestVolumesByNamespace := make(map[string]map[string]struct{})
+	guestVolumesByNamespace := make(map[string]map[string]guestVolumeMetadata)
 	for _, c := range candidates {
 		if _, exists := existingByPVCUID[string(c.pvc.UID)]; exists {
 			continue
@@ -350,10 +350,11 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 			}
 			guestVolumesByNamespace[c.pvc.Namespace] = guestVolumes
 		}
-		_, hasGuestMetadata := guestVolumes[c.pvc.Name]
+		guest, hasGuestMetadata := guestVolumes[c.pvc.Name]
 		res := classifyPVC(classifyInput{
 			pvc:              c.pvc,
 			hasGuestMetadata: hasGuestMetadata,
+			guest:            guest,
 			volumeID:         c.volumeID,
 			cnsVol:           cnsTruth[c.volumeID],
 			attached:         attachments.isAttached(c.pvc),
@@ -458,6 +459,7 @@ func (r *Reconciler) buildSyncItem(
 			ComplianceStatus:    res.complianceStatus,
 			GuestCluster:        res.guestCluster,
 			GuestClusterID:      res.guestClusterID,
+			GuestPVCUID:         res.guestPVCUID,
 		},
 		Status: policysyncv1alpha1.CnsVolumePolicySyncItemStatus{
 			State:              res.state,

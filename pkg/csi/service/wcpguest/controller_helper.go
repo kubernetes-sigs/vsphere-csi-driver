@@ -566,11 +566,7 @@ func patchSupervisorPVCAnnotation(ctx context.Context, client clientset.Interfac
 // supervisor storage quota admission webhooks (validate-quota-on-create.k8s.io /
 // validate-quota-on-update.k8s.io), i.e. the request was rejected due to storage quota.
 func isStorageQuotaWebhookDenial(err error) bool {
-	if err == nil || !apierrors.IsForbidden(err) {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "validate-quota-on-") && strings.Contains(msg, "denied the request")
+	return common.IsStorageQuotaWebhookDenial(err)
 }
 
 // storageQuotaDeniedError builds a user facing error for a request rejected by the supervisor

@@ -39,6 +39,9 @@ rules:
     resources: ["nodes", "pods", "configmaps"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: [""]
@@ -375,8 +378,9 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.2.1
           args:
+            - "--extra-modify-metadata"
             - "--v=4"
             - "--timeout=300s"
             - "--handle-volume-inuse-error=false"  # Set this to true if used in vSphere 7.0U1
@@ -717,6 +721,7 @@ data:
   "vks-register-volume": "false"
   "linked-clone-support": "true"
   "VM_PVC_STORAGE_POLICY_MUTABILITY": "false" # paired with the supports_VM_PVC_storage_policy_mutability supervisor capability; effective only when that capability is also enabled
+  "CNS_BATCH_RELOCATE_POLICY_SYNC": "false" # paired with the supports_CNS_batch_relocate_policy_sync supervisor capability; effective only when that capability is also enabled
   "list-volumes": "false"
 kind: ConfigMap
 metadata:

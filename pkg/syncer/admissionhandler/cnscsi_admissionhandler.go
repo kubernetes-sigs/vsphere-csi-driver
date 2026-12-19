@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 
 	apitypes "k8s.io/apimachinery/pkg/types"
+	cnsoperator "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsfileaccessconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsfileaccessconfig/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
@@ -142,6 +143,9 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		log.Fatal(err, "unable to set up overall controller manager")
 	}
 
+	if err := cnsoperator.AddToScheme(mgr.GetScheme()); err != nil {
+		return fmt.Errorf("register policy sync types: %w", err)
+	}
 	k8sClient := mgr.GetClient()
 	cryptoClient := crypto.NewClient(ctx, k8sClient)
 
@@ -175,6 +179,7 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 	webhookServer := mgr.GetWebhookServer()
 
 	webhookServer.Register(ValidationWebhookPath, &webhook.Admission{Handler: &CSISupervisorWebhook{
+		policySyncReader:        mgr.GetAPIReader(),
 		Client:                  k8sClient,
 		CryptoClient:            cryptoClient,
 		clientConfig:            mgr.GetConfig(),
@@ -219,6 +224,7 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 var _ admission.Handler = &CSISupervisorWebhook{}
 
 type CSISupervisorWebhook struct {
+	policySyncReader client.Reader
 	client.Client
 	CryptoClient            crypto.Client
 	clientConfig            *rest.Config
@@ -236,6 +242,12 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {
+		resp = validatePVCMetadataForPolicySync(ctx, h.policySyncReader, req)
+		// PVC status updates can persist metadata. Apply the policy sync check
+		// and leave the other PVC validators scoped to the main resource.
+		if !resp.Allowed || req.SubResource == "status" {
+			return
+		}
 		if featureGateByokEnabled {
 			resp = validatePVCRequestForCrypto(ctx, h.CryptoClient, req)
 			if !resp.Allowed {
@@ -543,6 +555,9 @@ func (h *CSISupervisorMutationWebhook) mutateNewPVC(ctx context.Context, req adm
 	}
 
 	var wasMutated bool
+	if req.UserInfo.Username != supervisorCSIControllerUsername {
+		wasMutated = stripPolicySyncMetadata(&newPVC.ObjectMeta)
+	}
 
 	if featureGateByokEnabled {
 		if ok, err := setDefaultEncryptionClass(ctx, h.CryptoClient, newPVC); err != nil {

@@ -39,6 +39,9 @@ rules:
     resources: ["nodes", "pods", "configmaps"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: [""]
@@ -375,8 +378,9 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.2.1
           args:
+            - "--extra-modify-metadata"
             - "--v=4"
             - "--timeout=300s"
             - "--handle-volume-inuse-error=false"  # Set this to true if used in vSphere 7.0U1

@@ -2652,12 +2652,7 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	// Resolve the target supervisor VAC from mutable_parameters, which csi-resizer sources from the
 	// parameters of the target guest VolumeAttributesClass. This matches how CreateVolume resolves it.
-	var targetVAC string
-	for param := range req.GetMutableParameters() {
-		if strings.ToLower(param) == common.AttributeSupervisorVolumeAttributesClass {
-			targetVAC = req.GetMutableParameters()[param]
-		}
-	}
+	targetVAC := common.SupervisorVACFromParameters(req.GetMutableParameters())
 	if targetVAC == "" {
 		return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
 			"no VolumeAttributesClass specified: mutable_parameters must contain %q",
@@ -2673,8 +2668,28 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 			"failed to get supervisor PVC %s in namespace %s: %v", volumeID, c.supervisorNamespace, err)
 	}
 
-	// Idempotency check: if already at target VAC and no modify operation in progress, return success
-	if svPVC.Status.CurrentVolumeAttributesClassName != nil &&
+	pin, err := c.checkGuestModification(ctx, svPVC, req.GetMutableParameters(), targetVAC)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.modifySupervisorPVC(ctx, svPVC, targetVAC)
+	// A conflict or lost response can still be followed by a retry of the
+	// same operation. Only completion or a definitive rejection ends it.
+	if err == nil || status.Code(err) == codes.InvalidArgument {
+		if finishErr := pin.Finish(ctx, c.guestClient); finishErr != nil {
+			return nil, logger.LogNewErrorCodef(log, codes.Aborted,
+				"failed to retire guest VAC request for volume %s: %v", volumeID, finishErr)
+		}
+	}
+	return resp, err
+}
+
+func (c *controller) modifySupervisorPVC(ctx context.Context, svPVC *corev1.PersistentVolumeClaim,
+	targetVAC string) (*csi.ControllerModifyVolumeResponse, error) {
+	log := logger.GetLogger(ctx)
+	volumeID := svPVC.Name
+	requested := ptr.Deref(svPVC.Spec.VolumeAttributesClassName, "")
+	if requested == targetVAC && svPVC.Status.CurrentVolumeAttributesClassName != nil &&
 		*svPVC.Status.CurrentVolumeAttributesClassName == targetVAC &&
 		svPVC.Status.ModifyVolumeStatus == nil {
 		log.Infof("Volume %s already has target VAC %q, returning success", volumeID, targetVAC)
@@ -2682,22 +2697,31 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 	}
 
 	// Idempotency: a ModifyVolume to our target VAC is already in progress — skip patching and wait
-	if svPVC.Status.ModifyVolumeStatus != nil &&
-		svPVC.Status.ModifyVolumeStatus.TargetVolumeAttributesClassName == targetVAC {
+	if requested == targetVAC {
+		if modification := svPVC.Status.ModifyVolumeStatus; modification != nil &&
+			modification.TargetVolumeAttributesClassName == targetVAC &&
+			modification.Status == corev1.PersistentVolumeClaimModifyVolumeInfeasible {
+			return nil, status.Errorf(codes.InvalidArgument,
+				"modify volume operation for volume %s marked as infeasible", volumeID)
+		}
 		log.Infof("Supervisor PVC %s already has a ModifyVolume in progress for VAC %q, waiting for completion",
 			volumeID, targetVAC)
 		timeout := time.Duration(getModifyVolumeTimeoutInMin(ctx)) * time.Minute
-		if err = c.waitForSupervisorPVCModifyVolume(ctx, volumeID, targetVAC, timeout); err != nil {
+		if err := c.waitForSupervisorPVCModifyVolume(ctx, svPVC, targetVAC, timeout); err != nil {
 			return nil, err
 		}
 		log.Infof("Volume %s successfully modified to VAC %q", volumeID, targetVAC)
 		return &csi.ControllerModifyVolumeResponse{}, nil
 	}
 
-	// Patch the supervisor PVC to set the target VAC
-	original := svPVC.DeepCopy()
-	clone := svPVC.DeepCopy()
-	clone.Spec.VolumeAttributesClassName = &targetVAC
+	// Guard against concurrent edits and replacement of the PVC between GET and PATCH.
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]string{"uid": string(svPVC.UID), "resourceVersion": svPVC.ResourceVersion},
+		"spec":     map[string]string{"volumeAttributesClassName": targetVAC},
+	})
+	if err != nil {
+		return nil, logger.LogNewErrorCodef(log, codes.Internal, "failed to encode Supervisor PVC patch: %v", err)
+	}
 
 	// Get or create supervisor runtime client for patching
 	supervisorRuntimeClient := c.supervisorRuntimeClient
@@ -2712,14 +2736,20 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	log.Infof("Patching supervisor PVC %s in namespace %s to set VAC to %q",
 		volumeID, c.supervisorNamespace, targetVAC)
-	err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, clone)
+	err = supervisorRuntimeClient.Patch(ctx, svPVC.DeepCopy(), client.RawPatch(types.MergePatchType, patch))
 	if err != nil {
-		if errors.IsForbidden(err) {
-			// Forbidden means there is insufficient quota in the target storage policy.
-			// Returning InvalidArgument causes csi-resizer to mark ModifyVolumeStatus.status = Infeasible,
-			// so the user can see the failure and retry with a different policy.
+		if errors.IsConflict(err) {
+			return nil, logger.LogNewErrorCodef(log, codes.Aborted, "Supervisor PVC %s changed during modification: %v",
+				volumeID, err)
+		}
+		if isStorageQuotaWebhookDenial(err) {
+			// InvalidArgument lets external-resizer report this quota rejection as Infeasible.
 			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
 				"storage quota webhook denied VAC change for volume %s: %v", volumeID, err)
+		}
+		if isPermanentSupervisorVACDenial(err) {
+			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+				"Supervisor rejected VAC %q for volume %s: %v", targetVAC, volumeID, err)
 		}
 		// For other API failures (e.g. network errors, API server unavailable), returning Internal
 		// causes csi-resizer to keep retrying — the patch should eventually succeed after Kubernetes retries.
@@ -2729,7 +2759,7 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 
 	// Wait for completion
 	timeout := time.Duration(getModifyVolumeTimeoutInMin(ctx)) * time.Minute
-	err = c.waitForSupervisorPVCModifyVolume(ctx, volumeID, targetVAC, timeout)
+	err = c.waitForSupervisorPVCModifyVolume(ctx, svPVC, targetVAC, timeout)
 	if err != nil {
 		// Error already has the appropriate gRPC code from waitForSupervisorPVCModifyVolume
 		return nil, err
@@ -2742,8 +2772,9 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 // waitForSupervisorPVCModifyVolume watches the supervisor PVC until modify volume completion or failure.
 // Returns nil on success, or a gRPC-coded error for different failure scenarios.
 func (c *controller) waitForSupervisorPVCModifyVolume(
-	ctx context.Context, pvcName, targetVAC string, timeout time.Duration,
+	ctx context.Context, original *corev1.PersistentVolumeClaim, targetVAC string, timeout time.Duration,
 ) error {
+	pvcName := original.Name
 	log := logger.GetLogger(ctx)
 
 	// Enforce the overall timeout via context; Watch TimeoutSeconds alone truncates
@@ -2763,9 +2794,10 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 	watchPVC, err := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace).Watch(
 		ctx,
 		metav1.ListOptions{
-			FieldSelector:  fields.OneTermEqualSelector("metadata.name", pvcName).String(),
-			TimeoutSeconds: &timeoutSeconds,
-			Watch:          true,
+			FieldSelector:   fields.OneTermEqualSelector("metadata.name", pvcName).String(),
+			ResourceVersion: original.ResourceVersion,
+			TimeoutSeconds:  &timeoutSeconds,
+			Watch:           true,
 		})
 	if err != nil {
 		log.Errorf("Failed to watch supervisor PVC %s in namespace %s: %v", pvcName, c.supervisorNamespace, err)
@@ -2795,9 +2827,17 @@ func (c *controller) waitForSupervisorPVCModifyVolume(
 					pvcName)
 			}
 
+			if event.Type == watch.Error {
+				return status.Errorf(codes.Aborted, "Supervisor PVC watch failed for %s", pvcName)
+			}
 			pvc, ok := event.Object.(*corev1.PersistentVolumeClaim)
 			if !ok {
 				continue
+			}
+
+			if event.Type == watch.Deleted || pvc.DeletionTimestamp != nil || pvc.UID != original.UID ||
+				ptr.Deref(pvc.Spec.VolumeAttributesClassName, "") != targetVAC {
+				return status.Errorf(codes.FailedPrecondition, "Supervisor PVC %s or its requested VAC changed", pvcName)
 			}
 
 			// ModifyVolumeStatus == nil alone is not sufficient: it is also the initial PVC state

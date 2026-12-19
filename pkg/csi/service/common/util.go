@@ -772,9 +772,26 @@ func IsLinkedCloneFallback(pvc *corev1.PersistentVolumeClaim) bool {
 // IsStorageQuotaWebhookDenial reports whether err is a Forbidden error returned by the supervisor
 // storage quota admission webhooks (validate-quota-on-create.k8s.io / validate-quota-on-update.k8s.io).
 func IsStorageQuotaWebhookDenial(err error) bool {
-	if err == nil || !apierrors.IsForbidden(err) {
+	if !apierrors.IsForbidden(err) {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "validate-quota-on-") && strings.Contains(msg, "denied the request")
+	name, _ := AdmissionWebhookDenial(err)
+	return name == "validate-quota-on-create.k8s.io" || name == "validate-quota-on-update.k8s.io"
+}
+
+// AdmissionWebhookDenial extracts the webhook name and explanation from an apiserver rejection.
+func AdmissionWebhookDenial(err error) (string, string) {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return "", ""
+	}
+	prefix, denial, ok := strings.Cut(status.Status().Message, `admission webhook "`)
+	if !ok || (prefix != "" && !strings.HasSuffix(prefix, " is forbidden: ")) {
+		return "", ""
+	}
+	name, explanation, ok := strings.Cut(denial, `" denied the request`)
+	if !ok || strings.Contains(name, `"`) {
+		return "", ""
+	}
+	return name, strings.TrimSpace(strings.TrimPrefix(explanation, ":"))
 }

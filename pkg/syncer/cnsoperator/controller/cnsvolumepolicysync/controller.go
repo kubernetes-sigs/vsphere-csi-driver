@@ -171,7 +171,7 @@ func Add(
 		recorder:             recorder,
 		csiNamespace:         commonconfig.GetCSINamespace(),
 		eventCh:              eventCh,
-		allowVKSPath:         false, // Enabled in PR 4 once the pvCSI hint watcher lands.
+		allowVKSPath:         false, // Keep disabled until the Supervisor publishes and tracks guest hints.
 		statusUpdateThrottle: defaultStatusUpdateThrottle,
 		nowFunc:              time.Now,
 		inFlightStarts:       make(map[apitypes.UID]map[string]struct{}),
@@ -251,8 +251,8 @@ type Reconciler struct {
 	csiNamespace     string
 	eventCh          chan event.GenericEvent
 
-	// allowVKSPath controls whether VKS-backed PVCs are planned (PR 4) or skipped with
-	// ReasonGuestClusterUnavailable (PR 2).
+	// allowVKSPath permits planning guest items with a verified claim identity.
+	// The guest watcher can be installed before Supervisor publication is enabled.
 	allowVKSPath bool
 
 	// Injectable knobs for unit tests.
@@ -821,7 +821,7 @@ func syncNamesFromPVC(pvc *corev1.PersistentVolumeClaim) []string {
 	return names
 }
 
-// cleanupHintsForSweep removes any policy-sync hint, pending label, and matching result on
+// cleanupHintsForSweep removes the hint, pending label, matching guest intent and result on
 // Supervisor PVCs written by syncCR (matching sweepUID) when the sweep is deleted.
 func (r *Reconciler) cleanupHintsForSweep(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
 	if r.k8sClient == nil {
@@ -845,14 +845,18 @@ func (r *Reconciler) cleanupHintsForSweep(ctx context.Context, syncCR *policysyn
 			if err != nil {
 				return err
 			}
-			if !hasPolicySyncHint(livePVC, sweepUID) {
+			if livePVC.UID != pvc.UID || !hasPolicySyncHint(livePVC, sweepUID) {
 				return nil
 			}
 			annotations := map[string]interface{}{common.AnnPolicySyncTarget: nil}
-			if rawRes := livePVC.Annotations[common.AnnPolicySyncResult]; rawRes != "" {
-				var res policysyncv1alpha1.PolicySyncResult
-				if json.Unmarshal([]byte(rawRes), &res) == nil && res.SweepUID == sweepUID {
-					annotations[common.AnnPolicySyncResult] = nil
+			// A matching UID is sufficient for cleanup even if the payload is invalid.
+			for _, key := range []string{common.AnnPolicySyncGuestIntent, common.AnnPolicySyncResult} {
+				var identity struct {
+					SweepUID string `json:"sweepUID"`
+				}
+				if raw := livePVC.Annotations[key]; raw != "" &&
+					json.Unmarshal([]byte(raw), &identity) == nil && identity.SweepUID == sweepUID {
+					annotations[key] = nil
 				}
 			}
 			patch, err := json.Marshal(map[string]interface{}{
@@ -865,7 +869,7 @@ func (r *Reconciler) cleanupHintsForSweep(ctx context.Context, syncCR *policysyn
 			if err != nil {
 				return err
 			}
-			// ResourceVersion protects both the hint and the result from concurrent writes.
+			// ResourceVersion protects the complete handoff from concurrent writes.
 			_, err = claims.Patch(ctx, pvc.Name, apitypes.MergePatchType, patch, metav1.PatchOptions{})
 			return err
 		})

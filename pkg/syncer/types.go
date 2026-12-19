@@ -133,11 +133,13 @@ type metadataSyncInformer struct {
 	cnsOperatorClient client.Client
 	supervisorClient  clientset.Interface
 	guestClient       clientset.Interface
-	pvLister          corelisters.PersistentVolumeLister
-	pvcLister         corelisters.PersistentVolumeClaimLister
-	vaLister          storagelistersv1.VolumeAttachmentLister
-	podLister         corelisters.PodLister
-	coCommonInterface commonco.COCommonInterface
+	// Closed and replaced under runtimeconfig.LockReload when the Supervisor clients change.
+	guestPolicySyncReload chan struct{}
+	pvLister              corelisters.PersistentVolumeLister
+	pvcLister             corelisters.PersistentVolumeClaimLister
+	vaLister              storagelistersv1.VolumeAttachmentLister
+	podLister             corelisters.PodLister
+	coCommonInterface     commonco.COCommonInterface
 	// fileVolumeClient is a controller-runtime client for reading FileVolume CRs
 	// (fvs.vcf.broadcom.com/v1alpha1). Initialized only when IsVsanFileVolumeServiceEnabled
 	// is true; nil otherwise.
