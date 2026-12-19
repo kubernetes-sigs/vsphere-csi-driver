@@ -49,6 +49,7 @@ func stripPolicySyncMetadata(meta *metav1.ObjectMeta) bool {
 	for _, key := range supervisorPolicySyncAnnotations {
 		delete(meta.Annotations, key)
 	}
+	delete(meta.Annotations, common.AnnPolicySyncGuestIntent)
 	delete(meta.Annotations, common.AnnPolicySyncResult)
 	delete(meta.Labels, common.LabelPolicySyncPending)
 	return len(meta.Annotations) != annotations || len(meta.Labels) != labels

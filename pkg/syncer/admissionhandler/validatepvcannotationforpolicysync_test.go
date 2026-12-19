@@ -69,6 +69,10 @@ func TestSupervisorPVCPolicySyncRestore(t *testing.T) {
 	exported.Annotations[common.AnnPolicySyncTarget] = "hint"
 	exported.Annotations[common.AnnPolicySyncResult] = ""
 	exported.Labels[common.LabelPolicySyncPending] = "true"
+	withIntent := exported.DeepCopy()
+	withIntent.Annotations[common.AnnPolicySyncGuestIntent] = "intent"
+	emptyIntent := clean.DeepCopy()
+	emptyIntent.Annotations[common.AnnPolicySyncGuestIntent] = ""
 	pending := clean.DeepCopy()
 	pending.Labels[common.LabelPolicySyncPending] = ""
 
@@ -78,7 +82,8 @@ func TestSupervisorPVCPolicySyncRestore(t *testing.T) {
 		input, want    *corev1.PersistentVolumeClaim
 	}{
 		{"restore swept PVC", restoreUser, swept, clean},
-		{"restore all reserved keys", restoreUser, exported, clean},
+		{"restore all reserved keys", restoreUser, withIntent, clean},
+		{"restore empty guest intent alone", restoreUser, emptyIntent, clean},
 		{"restore empty pending label alone", restoreUser, pending, clean},
 		{"preserve controller metadata", supervisorCSIControllerUsername, exported, exported},
 		{"leave clean PVC alone", restoreUser, clean, clean},
@@ -466,6 +471,7 @@ func TestCSISupervisorWebhookPolicySyncIntent(t *testing.T) {
 	recorded.Annotations[common.AnnPolicySyncGuestIntent] = intent
 	require.True(t, allowed(owner, "", backing, recorded))
 	require.False(t, allowed(owner, "", nil, recorded))
+	require.False(t, allowed(supervisorCSIControllerUsername, "", nil, recorded))
 	require.False(t, allowed(owner, "status", backing, recorded))
 	require.False(t, allowed(peer, "", backing, recorded))
 	bad := recorded.DeepCopy()
