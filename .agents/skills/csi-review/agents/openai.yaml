@@ -1,0 +1,3 @@
+interface:
+  display_name: "CSI Review"
+  short_description: "Review vSphere CSI changes and detect regressions"

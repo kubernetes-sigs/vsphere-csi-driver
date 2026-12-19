@@ -40,6 +40,22 @@ Now [copy optional Guest fields into status](https://github.com/kubernetes-sigs/
 
 The same PR replaced exclusive registration with bounded shared access. Hold one ListView operation open and verify another registration completes while recovery still requires exclusivity. See [lock tests](../../../../pkg/common/cns-lib/volume/listview_concurrency_test.go) and [capacity tests](../../../../pkg/syncer/cnsoperator/controller/cnsregistervolume/tasktracker_test.go). A known terminal result can release capacity before consumption. Losing observation of the task cannot establish completion.
 
+## Two cross-component races
+
+**Reservation weakened too early in [#4565](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/4565#discussion_r4963665686).** A dependent attach loses task observation. The VM spec changes to an independent mode and retry writes that value before the old operation is known to have ended. Snapshot admission can now observe a weaker promise than the backend can guarantee. The [author's response](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/4565#discussion_r4974551939) and [batch attachment code at the PR head](https://github.com/kubernetes-sigs/vsphere-csi-driver/blob/2925c58d8c1290d1cccdea8ae1eb997e06812326/pkg/syncer/cnsoperator/controller/cnsnodevmbatchattachment/cnsnodevmbatchattachment_helper.go) show the stricter intent retained until confirmation. Check which version is actually deployed. Pause before confirmation and submit a snapshot on both sides of that boundary.
+
+**Stale source policy in [#4559](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/4559#discussion_r4951405435).** The source's new policy can take effect in CNS before its PVC status changes. Compare [linked-clone admission](../../../../pkg/syncer/admissionhandler/validatepvccrypto.go) with [pending-change checks](../../../../pkg/common/cns-lib/crypto/util.go). The [reply](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/4559#discussion_r4952018086) describes the shared guard. Test no status yet, a pending request, an infeasible current target and an infeasible previous target. Only the matching rejection settles that request. See [clone tests](../../../../pkg/syncer/admissionhandler/validatepvccrypto_test.go).
+
+## Registration and cleanup
+
+**Confirmed capacity constraint in [#3915](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/3915#discussion_r2889133863).** On this registration path, round the PVC request up to MiB. For a 2048 MiB disk, 2048 and 2049 MiB pass. A smaller request or 2050 MiB fails. Compare [validation](../../../../pkg/syncer/cnsoperator/controller/cnsregistervolume/cnsregistervolume_controller.go) with [boundary cases](../../../../pkg/syncer/cnsoperator/controller/cnsregistervolume/cnsregistervolume_controller_test.go). Check the data source and call site before reusing the tolerance elsewhere.
+
+**Confirmed write hazard in [#4401](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/4401#discussion_r4433536960).** Change a finalizer between a reconcile read and status patch. Copying only the response's resource version into the previous object can authorize a later full update with stale metadata. In `patchCnsRegisterVolumeStatus` the response now replaces the local object. Verify the finalizer after the next full write, including when conditions were omitted from the patch.
+
+**Ruled out in [#2995](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/2995#discussion_r1733547339).** The startup call schedules cleanup broadly. Inside [the helper](../../../../pkg/syncer/cnsoperator/manager/cleanupcustomresources.go), `Status.Unregistered` and age both gate deletion. That guard defeats the concern about deleting unsuccessful requests. If the success predicate changes, follow all writers of that bit before reusing the conclusion.
+
+**Deferred repair in [#2972](https://github.com/kubernetes-sigs/vsphere-csi-driver/pull/2972#discussion_r1702226545).** The author expected full sync to handle PV or PVC remnants when CNS no longer supplied identifiers. Treat the reply as a proposed recovery path. A report still needs proof of a real residual object, lookup scope, repair timing and observed effect.
+
 ## Other paths worth replaying
 
 | Evidence | Trigger and verified lesson | Next check |
