@@ -84,9 +84,9 @@ func TestGuestPolicySyncPinsPendingTargetBeforeApplied(t *testing.T) {
 	replacement.UID = "replacement"
 	_, err = common.PinGuestModification(ctx, f.guest, pv, replacement, f.item.Spec.TargetVAC, "", "")
 	require.ErrorIs(t, err, common.ErrGuestModifySuperseded)
-	policyID, err := common.PinGuestModification(ctx, f.guest, pv, backing, f.item.Spec.TargetVAC, "", "")
+	pin, err := common.PinGuestModification(ctx, f.guest, pv, backing, f.item.Spec.TargetVAC, "", "")
 	require.NoError(t, err)
-	require.Equal(t, f.item.Spec.ToStoragePolicyID, policyID)
+	require.Equal(t, f.item.Spec.ToStoragePolicyID, pin.PolicyID())
 }
 
 func TestGuestPolicySyncPendingTargetPinFailure(t *testing.T) {

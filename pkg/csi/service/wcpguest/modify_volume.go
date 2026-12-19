@@ -64,41 +64,41 @@ func (c *controller) modifyGuestPV(ctx context.Context, name, handle string) (*c
 // Verify the current guest request even on retries and already-completed RPCs.
 // The resizer can retry an uncertain operation with its old target parameters.
 func (c *controller) checkGuestModification(ctx context.Context, backing *corev1.PersistentVolumeClaim,
-	params map[string]string, target string) error {
+	params map[string]string, target string) (*common.GuestModification, error) {
 	if c.guestClient == nil {
-		return status.Error(codes.Unavailable, "guest client unavailable")
+		return nil, status.Error(codes.Unavailable, "guest client unavailable")
 	}
 	pv, err := c.modifyGuestPV(ctx, params[common.AttributePvName], backing.Name)
 	if err != nil {
-		return guestModificationError(err)
+		return nil, guestModificationError(err)
 	}
 	if pv == nil || pv.DeletionTimestamp != nil || pv.Status.Phase != corev1.VolumeBound ||
 		pv.Spec.CSI == nil || pv.Spec.CSI.Driver != common.VSphereCSIDriverName ||
 		pv.Spec.CSI.VolumeHandle != backing.Name || pv.Spec.ClaimRef == nil {
-		return status.Error(codes.FailedPrecondition, "guest PV no longer matches the volume")
+		return nil, status.Error(codes.FailedPrecondition, "guest PV no longer matches the volume")
 	}
 	ref := pv.Spec.ClaimRef
 	if name, ok := params[common.AttributePvcName]; ok && name != ref.Name {
-		return status.Error(codes.FailedPrecondition, "guest claim name changed")
+		return nil, status.Error(codes.FailedPrecondition, "guest claim name changed")
 	}
 	if ns, ok := params[common.AttributePvcNamespace]; ok && ns != ref.Namespace {
-		return status.Error(codes.FailedPrecondition, "guest claim namespace changed")
+		return nil, status.Error(codes.FailedPrecondition, "guest claim namespace changed")
 	}
 	pvc, err := c.guestClient.CoreV1().PersistentVolumeClaims(ref.Namespace).Get(ctx, ref.Name, metav1.GetOptions{})
 	if err != nil {
-		return guestModificationError(err)
+		return nil, guestModificationError(err)
 	}
 	name := ptr.Deref(pvc.Spec.VolumeAttributesClassName, "")
 	if pvc.UID != ref.UID || pvc.DeletionTimestamp != nil || pvc.Status.Phase != corev1.ClaimBound ||
 		pvc.Spec.VolumeName != pv.Name || name == "" {
-		return status.Error(codes.FailedPrecondition, "guest claim binding or requested VAC changed")
+		return nil, status.Error(codes.FailedPrecondition, "guest claim binding or requested VAC changed")
 	}
 	vac, err := c.guestClient.StorageV1().VolumeAttributesClasses().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return guestModificationError(err)
+		return nil, guestModificationError(err)
 	}
 	if common.GuestSupervisorVAC(vac) != target {
-		return status.Error(codes.FailedPrecondition, "guest claim no longer requests this Supervisor VAC")
+		return nil, status.Error(codes.FailedPrecondition, "guest claim no longer requests this Supervisor VAC")
 	}
 	if backing.Labels[common.LabelPolicySyncPending] == "true" {
 		hint, parseErr := policysync.ParsePolicySyncHint(backing.Annotations[common.AnnPolicySyncTarget])
@@ -109,29 +109,29 @@ func (c *controller) checkGuestModification(ctx context.Context, backing *corev1
 				if err != nil || intent.SweepUID != hint.SweepUID || intent.GuestPVUID != string(pv.UID) ||
 					intent.GuestPVCUID != string(pvc.UID) || intent.TargetVAC != vac.Name ||
 					intent.TargetVACUID != string(vac.UID) {
-					return status.Error(codes.FailedPrecondition, "guest binding or VAC changed after policy sync")
+					return nil, status.Error(codes.FailedPrecondition, "guest binding or VAC changed after policy sync")
 				}
 			}
 			current := ptr.Deref(backing.Spec.VolumeAttributesClassName, "")
 			if current != hint.PreviousVAC && current != target {
-				return status.Error(codes.FailedPrecondition, "Supervisor VAC changed after policy sync")
+				return nil, status.Error(codes.FailedPrecondition, "Supervisor VAC changed after policy sync")
 			}
 		}
 	}
-	policyID, err := common.PinGuestModification(ctx, c.guestClient, pv, backing, target, "", "")
+	pin, err := common.PinGuestModification(ctx, c.guestClient, pv, backing, target, "", "")
 	if err != nil {
-		return guestModificationError(err)
+		return nil, guestModificationError(err)
 	}
-	if policyID != "" {
+	if policyID := pin.PolicyID(); policyID != "" {
 		svVAC, err := c.supervisorClient.StorageV1().VolumeAttributesClasses().Get(ctx, target, metav1.GetOptions{})
 		if err != nil {
-			return guestModificationError(err)
+			return nil, guestModificationError(err)
 		}
 		if !common.PolicySyncVACMatches(svVAC, policyID) {
-			return status.Error(codes.FailedPrecondition, "Supervisor VAC no longer matches the scanned policy")
+			return nil, status.Error(codes.FailedPrecondition, "Supervisor VAC no longer matches the scanned policy")
 		}
 	}
-	return nil
+	return pin, nil
 }
 
 func guestModificationError(err error) error {

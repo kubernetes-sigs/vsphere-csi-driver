@@ -2659,9 +2659,26 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 			"failed to get supervisor PVC %s in namespace %s: %v", volumeID, c.supervisorNamespace, err)
 	}
 
-	if err := c.checkGuestModification(ctx, svPVC, req.GetMutableParameters(), targetVAC); err != nil {
+	pin, err := c.checkGuestModification(ctx, svPVC, req.GetMutableParameters(), targetVAC)
+	if err != nil {
 		return nil, err
 	}
+	resp, err := c.modifySupervisorPVC(ctx, svPVC, targetVAC)
+	// A conflict or lost response can still be followed by a retry of the
+	// same operation. Only completion or a definitive rejection ends it.
+	if err == nil || status.Code(err) == codes.InvalidArgument {
+		if finishErr := pin.Finish(ctx, c.guestClient); finishErr != nil {
+			return nil, logger.LogNewErrorCodef(log, codes.Aborted,
+				"failed to retire guest VAC request for volume %s: %v", volumeID, finishErr)
+		}
+	}
+	return resp, err
+}
+
+func (c *controller) modifySupervisorPVC(ctx context.Context, svPVC *corev1.PersistentVolumeClaim,
+	targetVAC string) (*csi.ControllerModifyVolumeResponse, error) {
+	log := logger.GetLogger(ctx)
+	volumeID := svPVC.Name
 	requested := ptr.Deref(svPVC.Spec.VolumeAttributesClassName, "")
 	if requested == targetVAC && svPVC.Status.CurrentVolumeAttributesClassName != nil &&
 		*svPVC.Status.CurrentVolumeAttributesClassName == targetVAC &&
@@ -2681,7 +2698,7 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 		log.Infof("Supervisor PVC %s already has a ModifyVolume in progress for VAC %q, waiting for completion",
 			volumeID, targetVAC)
 		timeout := time.Duration(getModifyVolumeTimeoutInMin(ctx)) * time.Minute
-		if err = c.waitForSupervisorPVCModifyVolume(ctx, svPVC, targetVAC, timeout); err != nil {
+		if err := c.waitForSupervisorPVCModifyVolume(ctx, svPVC, targetVAC, timeout); err != nil {
 			return nil, err
 		}
 		log.Infof("Volume %s successfully modified to VAC %q", volumeID, targetVAC)

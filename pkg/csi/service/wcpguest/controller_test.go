@@ -1797,6 +1797,107 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 	}
 }
 
+func TestControllerModifyVolumeRetryAfterSupervisorVACChange(t *testing.T) {
+	ctx := t.Context()
+	orch, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
+	require.NoError(t, err)
+	original := commonco.ContainerOrchestratorUtility
+	commonco.ContainerOrchestratorUtility = orch
+	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = original })
+	require.NoError(t, orch.EnableFSS(ctx, common.VMPVCStoragePolicyMutabilityFSS))
+
+	quota := errors.NewForbidden(v1.Resource("persistentvolumeclaims"), "backing",
+		stderrors.New(`admission webhook "validate-quota-on-update.k8s.io" denied the request: quota`))
+	for _, tc := range []struct {
+		name       string
+		firstPatch error
+		firstCode  codes.Code
+		sweep      bool
+		retry      bool
+	}{
+		{name: "quota denial", firstPatch: quota, firstCode: codes.InvalidArgument, retry: true},
+		{name: "completed after restart", firstCode: codes.OK, retry: true},
+		{name: "infeasible after restart", firstCode: codes.InvalidArgument, retry: true},
+		{name: "lost patch response", firstPatch: errors.NewTimeoutError("unknown outcome", 0), firstCode: codes.Internal},
+		{name: "sweep after hint cleanup", firstPatch: quota, firstCode: codes.InvalidArgument, sweep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "backing", Namespace: testNamespace, UID: "original", ResourceVersion: "10",
+			}}
+			backing.Spec.VolumeAttributesClassName = ptr.To("A")
+			backing.Status.CurrentVolumeAttributesClassName = ptr.To("A")
+			guest := modifyGuestClient(backing.Name, "B")
+			vac := &storagev1.VolumeAttributesClass{ObjectMeta: metav1.ObjectMeta{Name: "B"},
+				DriverName: common.VSphereCSIDriverName, Parameters: map[string]string{common.AttributeStoragePolicyID: "policy-b"}}
+			if tc.sweep {
+				pv, err := guest.CoreV1().PersistentVolumes().Get(ctx, "guest-volume", metav1.GetOptions{})
+				require.NoError(t, err)
+				_, err = common.PinGuestModification(ctx, guest, pv, backing, "B", "sweep", "policy-b")
+				require.NoError(t, err)
+			}
+			// Recreate the controller on every RPC. Only the guest PV carries the saved preconditions.
+			invoke := func(pvc *v1.PersistentVolumeClaim, patchErr error) codes.Code {
+				t.Helper()
+				patched := false
+				client := ctrlclientfake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(_ context.Context, _ ctrlclient.WithWatch, obj ctrlclient.Object,
+						patch ctrlclient.Patch, _ ...ctrlclient.PatchOption) error {
+						patched = true
+						require.NotNil(t, patchErr, "unexpected Supervisor patch")
+						body, err := patch.Data(obj)
+						require.NoError(t, err)
+						var update v1.PersistentVolumeClaim
+						require.NoError(t, json.Unmarshal(body, &update))
+						require.Equal(t, pvc.ResourceVersion, update.ResourceVersion)
+						require.Equal(t, "B", ptr.Deref(update.Spec.VolumeAttributesClassName, ""))
+						return patchErr
+					},
+				}).Build()
+				c := &controller{guestClient: guest, supervisorNamespace: testNamespace,
+					supervisorClient: testclient.NewClientset(pvc, vac), supervisorRuntimeClient: client}
+				_, err := c.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
+					VolumeId: pvc.Name, MutableParameters: map[string]string{common.AttributeSupervisorVolumeAttributesClass: "B"},
+				})
+				assert.Equal(t, patchErr != nil, patched)
+				return status.Code(err)
+			}
+			if tc.firstPatch == nil {
+				// The initial patch committed but the response was lost. On retry
+				// the Supervisor already reports the outcome for B.
+				require.Equal(t, codes.Internal, invoke(backing, errors.NewTimeoutError("response lost", 0)))
+				backing.ResourceVersion = "11"
+				backing.Spec.VolumeAttributesClassName = ptr.To("B")
+				if tc.firstCode == codes.OK {
+					backing.Status.CurrentVolumeAttributesClassName = ptr.To("B")
+				} else {
+					backing.Status.ModifyVolumeStatus = &v1.ModifyVolumeStatus{
+						TargetVolumeAttributesClassName: "B", Status: v1.PersistentVolumeClaimModifyVolumeInfeasible,
+					}
+				}
+			}
+			require.Equal(t, tc.firstCode, invoke(backing, tc.firstPatch))
+
+			// A different backing UID must still be rejected, even after a definitive result.
+			replacement := backing.DeepCopy()
+			replacement.UID = "replacement"
+			require.Equal(t, codes.FailedPrecondition, invoke(replacement, nil))
+
+			// An administrator changed the original backing PVC to C. Only a finished
+			// ordinary request can start a fresh attempt at B from the new version.
+			backing.ResourceVersion = "20"
+			backing.Spec.VolumeAttributesClassName = ptr.To("C")
+			backing.Status.CurrentVolumeAttributesClassName = ptr.To("C")
+			backing.Status.ModifyVolumeStatus = nil
+			if tc.retry {
+				require.Equal(t, codes.InvalidArgument, invoke(backing, quota))
+			} else {
+				require.Equal(t, codes.FailedPrecondition, invoke(backing, nil))
+			}
+		})
+	}
+}
+
 func TestControllerModifyVolumeDoesNotPatchReplacement(t *testing.T) {
 	ctx := t.Context()
 	origCO := commonco.ContainerOrchestratorUtility
@@ -2282,7 +2383,7 @@ func TestControllerModifyVolumeGuestRequestChanged(t *testing.T) {
 	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backing", UID: "original"}}
 	params := map[string]string{common.AttributePvName: "guest-volume", common.AttributePvcName: "claim",
 		common.AttributePvcNamespace: "guest"}
-	err := c.checkGuestModification(t.Context(), pvc, params, "target")
+	_, err := c.checkGuestModification(t.Context(), pvc, params, "target")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	for _, action := range client.Actions() {
 		require.NotEqual(t, "patch", action.GetVerb())
@@ -2310,7 +2411,7 @@ func TestControllerModifyVolumeChecksPolicySyncIntent(t *testing.T) {
 		Labels:      map[string]string{common.LabelPolicySyncPending: "true"},
 		Annotations: map[string]string{common.AnnPolicySyncTarget: hint, common.AnnPolicySyncGuestIntent: intent}}}
 	params := map[string]string{common.AttributePvName: pv.Name}
-	err = c.checkGuestModification(ctx, backing, params, "target")
+	_, err = c.checkGuestModification(ctx, backing, params, "target")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "guest binding or VAC changed")
 
@@ -2318,7 +2419,7 @@ func TestControllerModifyVolumeChecksPolicySyncIntent(t *testing.T) {
 	_, err = common.PinGuestModification(ctx, guest, pv, backing, "target", "sweep", "policy-b")
 	require.NoError(t, err)
 	backing.Labels, backing.Annotations = nil, nil
-	err = c.checkGuestModification(ctx, backing, params, "target")
+	_, err = c.checkGuestModification(ctx, backing, params, "target")
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 	require.ErrorContains(t, err, "scanned policy")
 }
