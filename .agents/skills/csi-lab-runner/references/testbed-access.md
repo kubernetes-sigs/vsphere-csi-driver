@@ -8,15 +8,17 @@ Use only the relevant endpoint and cluster metadata. Never reproduce whole job a
 
 ### VC appliance root login
 
-For a supplied VC IP, use the user's chosen root password reference. The private file must be outside the checkout, owner-only (e.g. mode 600), with one line. Alternatively name an existing environment variable. Do not request a literal password, print it, put it in shell history or copy it to a report. Keep tracing off. Run helpers from the skill directory.
+Use a literal IPv4 or IPv6 address matching the reservation and exactly one user-selected root password reference. Validate the inputs locally before connecting. Keep tracing off. Never ask for a literal password or expose it in chat, command arguments, history, files you generate, errors or reports.
 
-```sh
-python3 scripts/vc_preflight.py --vc "$VC" --root-password-file "$ROOT_PASSWORD_PATH"
-```
+- `--root_password VC_ROOT_PASSWORD` and `--root-password-env VC_ROOT_PASSWORD` name an existing environment variable. Accept a shell variable name only (letters, digits and underscores, no leading digit). Read it directly by name without a dollar sign or shell evaluation.
+- `--root-password-file <path>` identifies a private file outside any checkout. Open without following symlinks or blocking on special files. Check the opened descriptor for a regular file owned by the current user with no group or other access. Read at most 4096 bytes plus one to detect overflow. Reject oversized files. Decode as UTF-8 and strip at most one final LF or CRLF.
+- In either case require one nonempty value without CR, LF or NUL. Preserve spaces and punctuation. Reject missing or conflicting references without echoing inputs.
 
-For an environment variable, use `--root_password VC_ROOT_PASSWORD` or its alias `--root-password-env VC_ROOT_PASSWORD` in place of the file option. Pass the variable name without a dollar sign.
+For a new login, use the lab's approved client. If scripting the check with OpenSSH, generate a temporary local check that performs **one** root login and runs only the read-only `help` command.
 
-The helper needs Python 3.9+, OpenSSH with forced askpass and a trusted appliance host key. It checks one SSH login with the read-only `help` command. Verify an unknown key through the lab owner or inventory. Stop on denial or identity mismatch. If the appliance shell cannot run the check, use the lab's authorized login method and establish what actually works. The helper closes the connection.
+1. Verify the host key through trusted inventory or the owner. Require strict host key checking, disable automatic key updates and ignore custom SSH configuration. Use password authentication with one prompt, no TTY or stdin, a 10-second connect timeout and a 20-second overall deadline.
+2. Use forced `SSH_ASKPASS` with a private, owner-executable prompt handler containing no secret. Supply the value only through the isolated child environment. Discard command output, capture errors privately for classification and remove the handler on every exit.
+3. Report the outcome without raw output. Distinguish success, identity failure, denial, timeout, connectivity failure and unsupported shell. Stop on denial or identity mismatch. If login succeeded but the appliance shell lacks `help`, verify the supported read-only check with the lab's access instructions. Close the connection. Verify cluster and API access separately.
 
 ### Select vSphere API access
 

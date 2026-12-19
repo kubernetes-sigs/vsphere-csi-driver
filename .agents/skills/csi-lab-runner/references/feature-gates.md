@@ -35,9 +35,15 @@ feature-state-util -s "$FLAG"
 3. Check the owning service's effective state and the downstream capability or API. Use `--manual lab-admin` only for a reload or restart required by that feature and release. Some switches apply during deployment or upgrade. If the phase has passed, report that prerequisite and keep testing unaffected paths.
 4. Restore the original value or remove a run-added override through the documented reset operation. Check the active value and dependent services again. If a reversible procedure is unavailable, establish the recovery plan before changing a shared lab.
 
+### Prepare a WCP or CSI patch
+
+Generate a local script to read one fresh object from `kubectl get` as JSON and write a JSON Patch in a private `RUN_DIR`. Use a new file per operation. Require the baseline nonempty `OBJ_UID`, a matching live UID, a nonempty string `metadata.resourceVersion`, no deletion timestamp and an exact nonempty `KEY`. Set `BEFORE` from the baseline and `AFTER` to the desired value. Only switch between true and false. Skip an already satisfied request and check effective behavior.
+
+Begin each patch with `test` operations on `/metadata/uid` and `/metadata/resourceVersion`. Add the field checks below before the single `replace`. Emit no patch on a failed check. On a conflict, reread the object and regenerate only if the same change is still needed and authorized.
+
 ### Supervisor capability
 
-Run from the skill directory. Use the verified Supervisor `CFG` and `CTX`. Use a private `RUN_DIR`, a unique patch filename per operation and the exact `KEY`. Inspect only the selected entry and its effective status. A missing field or multiple matches require checking the live schema and release before editing.
+Use the verified Supervisor `CFG` and `CTX`. Inspect only the selected entry and its effective status. A missing field or multiple matches require checking the live schema and release before editing.
 
 ```sh
 caps=capabilities.iaas.vmware.com
@@ -49,18 +55,17 @@ kubectl --kubeconfig "$CFG" --context "$CTX" get "$caps" "$obj" -o json |
 kubectl --kubeconfig "$CFG" --context "$CTX" auth can-i patch "$caps/$obj"
 ```
 
-Inspect `activatedWhenRule` or `activationRule`, `spec.infra`, `spec.services` and Kubernetes version where applicable. Set `OBJ_UID` and `BEFORE` from the baseline, and `AFTER` to the requested boolean. Skip an already matching spec. If activation differs, resolve the dependencies. Never patch status or remove an activation rule.
+Inspect `activatedWhenRule` or `activationRule`, `spec.infra`, `spec.services` and Kubernetes version where applicable. If activation differs, resolve the dependencies. Never patch status or remove an activation rule.
+
+Read the complete object again with `kubectl --kubeconfig "$CFG" --context "$CTX" get "$caps" "$obj" -o json`. Require cluster-scoped `Capabilities` in API group `iaas.vmware.com` named `supervisor-capabilities`. Locate exactly one `spec.supervisor` entry by name. Use its current array index for both paths. Test `/spec/supervisor/<index>/name` against `KEY`, then test `enabled` at that entry against `BEFORE` and replace only that field with `AFTER`. Both values must be JSON booleans. Inspect the patch in `wcp.patch` before previewing it.
 
 ```sh
 set -eu
-kubectl --kubeconfig "$CFG" --context "$CTX" get "$caps" "$obj" -o json |
-  python3 scripts/gate_patch.py --uid "$OBJ_UID" --key "$KEY" \
-    --before "$BEFORE" --after "$AFTER" > "$RUN_DIR/wcp.patch"
 kubectl --kubeconfig "$CFG" --context "$CTX" patch "$caps" "$obj" \
   --type=json --patch-file "$RUN_DIR/wcp.patch" --dry-run=server -o name
 ```
 
-After confirming the preview and authorization, repeat the **patch command** without `--dry-run=server`. The helper tests UID, resource version, entry name and old boolean. On conflict reread the object and recompute the patch only if the same transition is still needed and authorized. Never reuse a log's array index. Poll the inspection query with a deadline until the same UID has the intended enabled and effective values. A missing status is unknown.
+After confirming the preview and authorization, repeat the **patch command** without `--dry-run=server`. Poll the inspection query with a deadline until the same UID has the intended enabled and effective values. A missing status is unknown.
 
 ### Supervisor or Guest CSI ConfigMap
 
@@ -70,14 +75,16 @@ Verify `CFG`, `CTX`, `CSI_NS` and the live `CM` for this specific component. Gue
 set -eu
 kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" get cm "$CM" -o json |
   jq -e --arg key "$KEY" '{uid:.metadata.uid,value:.data[$key]} | select(.value!=null)'
-kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" get cm "$CM" -o json |
-  python3 scripts/gate_patch.py --uid "$OBJ_UID" --configmap "$CM" --namespace "$CSI_NS" \
-    --key "$KEY" --before "$BEFORE" --after "$AFTER" > "$RUN_DIR/csi.patch"
+```
+
+Repeat the read without the `jq` filter for the generator. Require a mutable `v1` ConfigMap matching both `CSI_NS` and `CM`. The key must already exist in `data` with the exact expected string `"true"` or `"false"`. Escape `~` as `~0` then `/` as `~1` in the key for the JSON Pointer. Test and replace only `/data/<escaped-key>`, keeping both values as strings. Inspect `csi.patch` before previewing it.
+
+```sh
 kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" patch cm "$CM" \
   --type=json --patch-file "$RUN_DIR/csi.patch" --dry-run=server -o name
 ```
 
-Repeat the approved patch command without dry-run, then read back the exact key. The helper rejects absent keys, immutable ConfigMaps and ambiguous states. For an absent key, check version support, defaults, package values and manifest ownership before considering a separate addition. Editing one ConfigMap cannot turn on a different layer.
+Repeat the approved patch command without dry-run, then read back the exact key. For an absent key, check version support, defaults, package values and manifest ownership before considering a separate addition. Editing one ConfigMap cannot turn on a different layer.
 
 ### Verify behavior and restore
 

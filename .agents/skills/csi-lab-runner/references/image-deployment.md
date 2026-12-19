@@ -30,15 +30,12 @@ kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" get deployment "$DEPLO
 
 ### Roll out and verify
 
-From the skill directory, set `DEPLOY_UID` and `OLD_IMAGE` from the baseline. Use a private temporary `PATCH_FILE` outside the checkout. For one-node placement append `--pin "$HOST"` to the Python command, using the actual hostname label. Omit pinning for registry or all-node distribution and when placement is already guaranteed. Never replace an existing hostname constraint to force a different node.
+Use `kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" get deployment "$DEPLOY" -o json` for fresh input. Generate a temporary local script to build a strategic merge patch in a new private `PATCH_FILE`.
 
-```sh
-kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" get deployment "$DEPLOY" -o json |
-  python3 scripts/controller_patch.py --uid "$DEPLOY_UID" --container "$CONTAINER" \
-    --from-image "$OLD_IMAGE" --to-image "$IMAGE" > "$PATCH_FILE"
-```
-
-The helper renders a strategic merge patch for the named container with UID and resource version preconditions. Stop on error. Verify the changed fields and authorization before applying. A conflict requires a fresh ownership and state check.
+1. Require an `apps/v1` Deployment with the expected name, namespace and baseline UID, a nonempty resource version and no deletion timestamp. Find exactly one `CONTAINER` in `spec.template.spec.containers` with the baseline image. Require nonempty image references without whitespace. Emit no patch if any check fails.
+2. Include the UID and current `resourceVersion` in patch metadata. Under `spec.template.spec.containers` include only the target's name and new image. Preserve sidecars, pull policy, affinity and unrelated selectors.
+3. Omit placement for registry or all-node distribution and when placement is already guaranteed. For one-node placement require exactly one replica and no existing `kubernetes.io/hostname` selector. Add only that key under `spec.template.spec.nodeSelector` with the verified hostname label. Record whether this run added it.
+4. Preview the patch command below with `--dry-run=server -o json` first. Compare changed fields privately and confirm authorization before applying. Stop on error. On a conflict recheck ownership and state and regenerate the patch if still appropriate.
 
 ```sh
 kubectl --kubeconfig "$CFG" --context "$CTX" -n "$CSI_NS" patch deployment "$DEPLOY" \
@@ -52,6 +49,6 @@ Check each replacement pod's node, Ready state, container image ID and build rev
 
 ### Restore after success or interruption
 
-Re-read the live object and compare it to the baseline and this run's changes. If the UID or ownership changed, resolve the conflict before writing. Skip steps that never took effect. For a deployed image, regenerate the patch against fresh state with the images reversed and `--unpin "$HOST"` **only if this run added that selector**. Restore any changed pull policy. Preserve the original selectors and affinity.
+Re-read the live object and compare it to the baseline and this run's changes. If the UID or ownership changed, resolve the conflict before writing. Skip steps that never took effect. For a deployed image, regenerate the patch against fresh state with the images reversed. Remove a hostname selector **only if this run added it**, the live value still matches and exactly one replica remains. Set that key to JSON `null` in the patch. Resolve any conflict before restoring placement. Restore any changed pull policy. Preserve the original selectors and affinity.
 
 For a scaled-down controller, restore scheduling and confirm one healthy original pod **before** increasing replicas. Supervisor manifests can require replicas on different hosts. Verify replica count, placement, images and rollout health against the baseline. Remove run-owned archives and temporary patches. Leave shared images and tags intact.
