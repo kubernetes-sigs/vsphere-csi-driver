@@ -2738,6 +2738,10 @@ func (c *controller) modifySupervisorPVC(ctx context.Context, svPVC *corev1.Pers
 			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
 				"storage quota webhook denied VAC change for volume %s: %v", volumeID, err)
 		}
+		if isPermanentSupervisorVACDenial(err) {
+			return nil, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+				"Supervisor rejected VAC %q for volume %s: %v", targetVAC, volumeID, err)
+		}
 		// For other API failures (e.g. network errors, API server unavailable), returning Internal
 		// causes csi-resizer to keep retrying — the patch should eventually succeed after Kubernetes retries.
 		return nil, logger.LogNewErrorCodef(log, codes.Internal,

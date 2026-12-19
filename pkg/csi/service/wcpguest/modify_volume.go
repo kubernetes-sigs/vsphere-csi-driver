@@ -19,6 +19,7 @@ package wcpguest
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -128,10 +129,26 @@ func (c *controller) checkGuestModification(ctx context.Context, backing *corev1
 			return nil, guestModificationError(err)
 		}
 		if !common.PolicySyncVACMatches(svVAC, policyID) {
-			return nil, status.Error(codes.FailedPrecondition, "Supervisor VAC no longer matches the scanned policy")
+			return nil, status.Error(codes.InvalidArgument, common.PolicySyncVACMismatch)
 		}
 	}
 	return pin, nil
+}
+
+// Only a definitive rejection of the requested class should make the guest
+// modification Infeasible. The same webhook can deny a change while waiting
+// for an intent (403) or failing to look up an encryption policy (422).
+func isPermanentSupervisorVACDenial(err error) bool {
+	name, reason := common.AdmissionWebhookDenial(err)
+	if name != "validation.csi.vsphere.vmware.com" {
+		return false
+	}
+	if apierrors.IsForbidden(err) {
+		return reason == common.PolicySyncVACMismatch
+	}
+	// validatePVCRequestForCrypto returns 422 for both field.Invalid and
+	// field.InternalError. Only the former identifies an incompatible VAC.
+	return apierrors.IsInvalid(err) && strings.HasPrefix(reason, "spec.volumeAttributesClassName: Invalid value:")
 }
 
 func guestModificationError(err error) error {

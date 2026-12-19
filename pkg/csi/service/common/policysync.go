@@ -22,6 +22,10 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 )
 
+// PolicySyncVACMismatch is the Supervisor denial that pvCSI distinguishes
+// from a temporary wait for the guest intent.
+const PolicySyncVACMismatch = "Supervisor VolumeAttributesClass no longer matches the scanned policy"
+
 // PolicySyncVACMatches checks the live Supervisor class against the scanned CNS
 // policy. A class name can be reused after deletion.
 func PolicySyncVACMatches(vac *storagev1.VolumeAttributesClass, policyID string) bool {

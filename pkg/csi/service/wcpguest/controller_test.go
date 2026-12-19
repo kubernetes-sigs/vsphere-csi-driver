@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"math"
+	"net/http"
 	"os"
 	"reflect"
 	"sync"
@@ -1745,6 +1746,19 @@ func TestControllerModifyVolume(t *testing.T) {
 	})
 }
 
+// Supervisor crypto validation puts the field error in Status.Reason. The API
+// server includes it in the denial message even for dependency failures.
+func supervisorCryptoDenial(reason string) error {
+	return &errors.StatusError{ErrStatus: metav1.Status{
+		Code:    http.StatusUnprocessableEntity,
+		Reason:  metav1.StatusReason(reason),
+		Message: `admission webhook "validation.csi.vsphere.vmware.com" denied the request: ` + reason,
+	}}
+}
+
+const incompatibleVAC = `spec.volumeAttributesClassName: Invalid value: "target": ` +
+	`must specify an encryption storage policy while annotation csi.vsphere.encryption-class is set to "enc-class"`
+
 func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 	ctx := t.Context()
 	fakeOrch, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
@@ -1754,14 +1768,27 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = originalCO })
 	require.NoError(t, fakeOrch.EnableFSS(ctx, common.VMPVCStoragePolicyMutabilityFSS))
 
+	const denied = `admission webhook "validation.csi.vsphere.vmware.com" denied the request: `
+	const mismatch = "Supervisor VolumeAttributesClass no longer matches the scanned policy"
 	for _, tc := range []struct {
-		name, message string
-		code          codes.Code
+		name     string
+		patchErr error
+		code     codes.Code
 	}{
-		{"quota", `admission webhook "validate-quota-on-update.k8s.io" denied the request: insufficient storage quota`,
-			codes.InvalidArgument},
-		{"unrelated forbidden", "restricted by RBAC", codes.Internal},
-		{"lookalike webhook", `admission webhook "validate-quota-on-other.example.org" denied the request`, codes.Internal},
+		{"quota", quotaWebhookDenial("persistentvolumeclaims", "validate-quota-on-update.k8s.io",
+			insufficientQuotaMsg), codes.InvalidArgument},
+		{"scanned policy mismatch", forbiddenErr("persistentvolumeclaims", denied+mismatch), codes.InvalidArgument},
+		{"incompatible encryption policy", supervisorCryptoDenial(incompatibleVAC), codes.InvalidArgument},
+		{"awaiting guest intent", forbiddenErr("persistentvolumeclaims", denied+
+			`PVC policy sync metadata "cns.vmware.com/policy-sync-target" cannot be changed by user "guest"`), codes.Internal},
+		{"crypto lookup failed", supervisorCryptoDenial(
+			"spec.volumeAttributesClassName: Internal error: failed to read storage policy"), codes.Internal},
+		{"webhook unavailable", errors.NewInternalError(stderrors.New("failed calling webhook")), codes.Internal},
+		{"unrelated forbidden", forbiddenErr("persistentvolumeclaims", "restricted by RBAC"), codes.Internal},
+		{"lookalike webhook", forbiddenErr("persistentvolumeclaims",
+			`admission webhook "validate-quota-on-other.example.org" denied the request`), codes.Internal},
+		{"unrelated webhook", forbiddenErr("persistentvolumeclaims",
+			`admission webhook "other.example.org" denied the request: `+mismatch), codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
@@ -1774,8 +1801,7 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 					require.NoError(t, err)
 					assert.JSONEq(t, `{"metadata":{"uid":"original","resourceVersion":"50"},
 						"spec":{"volumeAttributesClassName":"target"}}`, string(body))
-					return errors.NewForbidden(v1.Resource("persistentvolumeclaims"), obj.GetName(),
-						stderrors.New(tc.message))
+					return tc.patchErr
 				},
 			}).Build()
 			c := &controller{
@@ -1788,8 +1814,11 @@ func TestControllerModifyVolumeDistinguishesQuotaDenial(t *testing.T) {
 			})
 			require.Error(t, err)
 			assert.Equal(t, tc.code, status.Code(err))
+			assert.ErrorContains(t, err, tc.patchErr.Error())
 			if tc.name == "quota" {
 				assert.ErrorContains(t, err, "storage quota webhook denied VAC change")
+			} else if tc.code == codes.InvalidArgument {
+				assert.NotContains(t, err.Error(), "quota")
 			} else {
 				assert.ErrorContains(t, err, "failed to patch supervisor PVC")
 			}
@@ -1816,6 +1845,10 @@ func TestControllerModifyVolumeRetryAfterSupervisorVACChange(t *testing.T) {
 		retry      bool
 	}{
 		{name: "quota denial", firstPatch: quota, firstCode: codes.InvalidArgument, retry: true},
+		{name: "incompatible encryption policy", firstPatch: supervisorCryptoDenial(incompatibleVAC),
+			firstCode: codes.InvalidArgument, retry: true},
+		{name: "crypto lookup failure", firstPatch: supervisorCryptoDenial(
+			"spec.volumeAttributesClassName: Internal error: timeout"), firstCode: codes.Internal},
 		{name: "completed after restart", firstCode: codes.OK, retry: true},
 		{name: "infeasible after restart", firstCode: codes.InvalidArgument, retry: true},
 		{name: "lost patch response", firstPatch: errors.NewTimeoutError("unknown outcome", 0), firstCode: codes.Internal},
@@ -2420,6 +2453,6 @@ func TestControllerModifyVolumeChecksPolicySyncIntent(t *testing.T) {
 	require.NoError(t, err)
 	backing.Labels, backing.Annotations = nil, nil
 	_, err = c.checkGuestModification(ctx, backing, params, "target")
-	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 	require.ErrorContains(t, err, "scanned policy")
 }

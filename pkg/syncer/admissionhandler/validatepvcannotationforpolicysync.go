@@ -153,7 +153,7 @@ func validatePVCMetadataForPolicySync(ctx context.Context, reader client.Reader,
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	if !common.PolicySyncVACMatches(vac, item.Spec.ToStoragePolicyID) {
-		return admission.Denied("Supervisor VolumeAttributesClass no longer matches the scanned policy")
+		return admission.Denied(common.PolicySyncVACMismatch)
 	}
 	return admission.Allowed("")
 }
