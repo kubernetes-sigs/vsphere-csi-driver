@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	v1 "k8s.io/api/core/v1"
@@ -362,6 +363,9 @@ func derivedCSISnapshotID(volumeID, snapshotName string) (string, bool) {
 	return volumeID + common.VSphereCSISnapshotIdDelimiter + cnsSnapshotID, true
 }
 
+// markerRemoveTimeout bounds the removal of a snapshot marker, which runs detached from the request context.
+const markerRemoveTimeout = 30 * time.Second
+
 // removeMarker removes this snapshot's marker from the PVC, once the CNS task has ended and the bookkeeping
 // that follows it is done. It does nothing when the receiver is nil, which is the case when protection is off.
 //
@@ -373,6 +377,10 @@ func (a *snapshotAdmission) removeMarker(ctx context.Context, k8sClient clientse
 	if a == nil {
 		return nil
 	}
+	// The marker must come off even when the CreateSnapshot call has already hit its deadline or was
+	// cancelled; with an expired context the patch fails at once and the marker stays on the PVC.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), markerRemoveTimeout)
+	defer cancel()
 	log := logger.GetLogger(ctx)
 	err := k8s.PatchPVCAnnotations(ctx, k8sClient, a.pvc.Namespace, a.pvc.Name,
 		k8s.PVCAnnotationPatch{Remove: []string{a.markerKey}})
