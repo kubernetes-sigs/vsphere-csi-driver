@@ -3869,8 +3869,8 @@ func (r *fileVolumeInfoRecorder) CreateVolumeInfoWithPolicyInfo(ctx context.Cont
 }
 
 // TestCreateCNSVolumeInfoForFileVolume verifies the CNSVolumeInfo CR created for a new legacy file
-// volume carries what ControllerExpandVolume and the syncer need, and that missing request
-// parameters and create failures are reported as internal errors.
+// volume carries what ControllerExpandVolume and the syncer need. Missing request parameters and
+// create failures are logged and skipped, so CreateVolume still succeeds.
 func TestCreateCNSVolumeInfoForFileVolume(t *testing.T) {
 	const (
 		volumeID = "file:0a28523c-1154-41a9-a74e-48ca357566f7"
