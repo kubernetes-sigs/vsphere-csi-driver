@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	cnsvolumeinfoconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo/config"
 	cnsvolumeinfov1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeinfo/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/internalapis/cnsvolumeoperationrequest"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 )
 
@@ -526,11 +527,7 @@ func snapshotDetailsPatch(ctx context.Context, volumeID, resourceVersion string,
 func GetCnsVolumeInfoCrName(volumeID string) string {
 	// Kubernetes object names are lowercase, so the name of the CR of a volume is its lowercase ID.
 	// Looking it up with a capital-letter spelling of the ID must find the same CR.
-	volumeID = common.CanonicalVolumeID(volumeID)
-	if strings.HasPrefix(volumeID, FileVolumePrefix) {
-		return strings.Replace(volumeID, ":", "-", 1)
-	}
-	return volumeID
+	return cnsvolumeoperationrequest.ObjectNameForVolumeID(common.CanonicalVolumeID(volumeID))
 }
 
 // getCnsVolumeInfoCrName replaces "file:" with "file-" as K8s only allows alphanumeric and "-" in object name."
