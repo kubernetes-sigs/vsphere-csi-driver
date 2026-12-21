@@ -1,7 +1,8 @@
 # PodVM v2: vSphere CSI changes for zonal (shared) volumes
 
-Status: Draft, Milestone 1 (M1)
-Branches: `podvmv2-csi-changes-m1-tasks` in vSphere CSI Driver and in the Supervisor external-provisioner
+Status: Implemented. Merged to vSphere CSI Driver `master` through #4420 and #4458,
+and to the Supervisor external-provisioner `vmware-6.3.0` branch. Host-local volumes are covered in
+[PodVM v2: vSphere CSI changes for host-local volumes](../podvmv2-changes-for-hostlocal-volume/design.md).
 Scope: Supervisor CSI (WCP flavor), the CSI syncer/orchestrator, and the Supervisor external-provisioner
 
 ## 1. Summary
@@ -25,7 +26,7 @@ CSI-facing areas are affected:
    with no PodVMs running on it. After the hand-off, v2 PodVMs can vMotion between 9.2 hosts
    without changing their Node.
 
-This document covers only shared/zonal volumes. Host-local storage is out of scope.
+This document covers only shared/zonal volumes. Host-local storage is covered in the host-local design.
 
 ## 2. Background: the Supervisor today (PodVM v1)
 
@@ -97,11 +98,12 @@ PodVM on an ESXi host inside that cluster.
 
 | Information | Source | CSI use |
 |---|---|---|
-| Node type | Label `virtual-kubelet.io/provider`, set by the Virtual Node Controller when it registers the Node | Exact value `wcp-virtual-node` means a VirtualNode. An absent or empty value means a dedicated ESXi Node, the existing behavior. Any other non-empty value (another virtual-kubelet provider) is unsupported and is never treated as ESXi. The Supervisor scheduler extender identifies VirtualNodes by the same label. |
-| Zone | Label `topology.kubernetes.io/zone` | CSINode topology and zonal provisioning. CSI requires it before registering the Node. |
+| Node type | Label `virtual-kubelet.io/provider`, set by the Virtual Node Controller when it registers the Node | Exact value `wcp-virtual-node` means a VirtualNode. An absent or empty value means a dedicated ESXi Node, the existing behavior. Any other non-empty value (another virtual-kubelet provider) is unsupported and is never treated as ESXi. The label is the platform contract; scheduler extender support for it is still in progress. |
+| Zone | Label `topology.kubernetes.io/zone` | CSINode topology and zonal provisioning. CSI requires it before registering the Node or using it in the inventory. See the note below on when the platform sets it today. |
 | Registration trigger | Annotation `vmware-system/csi-create-csinode-object: "true"` | Same trigger spherelet already uses. |
 | Represented hosts | `NodeMapping` CR (`nodemappings.virtualnode.vmware.com/v1alpha1`), same name as the Node, owned by it | `hostMoID → VirtualNode` ownership for ListVolumes. |
 | Dedicated host identity | Existing annotation `vmware-system-esxi-node-moid` on ESXi Nodes | `hostMoID → ESXi Node` ownership. |
+| Cluster | Label `virtualnode.vmware.com/cluster-moid` on the VirtualNode | Not used for zonal volumes. Host-local WFFC provisioning requires a `PodVMPlacement` for the same cluster (host-local design). |
 
 The CSI NodeId of a VirtualNode is its actual `node.Name`. CSI never infers the Node type or the
 cluster from the name.
@@ -111,10 +113,20 @@ network operator. It is never set on a Node, and CSI does not read it. An earlie
 design used it as the Node discriminator, which classified every VirtualNode as a dedicated ESXi
 Node.
 
-The platform also sets, on the VirtualNode, a `kubernetes.io/hostname` label equal to the Node name.
-It also sets the dedicated-host annotation `vmware-system-esxi-node-moid`, naming one real host the
-VirtualNode stands in for during placement. CSI ignores both on a VirtualNode: neither describes the
-hosts it owns, and the named host may still have its own dedicated Node.
+The platform also sets, on the VirtualNode, a `kubernetes.io/hostname` label equal to the Node name
+(`virtual-node-<cluster MoID>`). CSI ignores it on a VirtualNode.
+
+**Zone label today.** The Virtual Node Controller currently sets `topology.kubernetes.io/zone`
+together with a masquerade `vmware-system-esxi-node-moid` annotation, which names one real host the
+VirtualNode stands in for. It sets both only if it found a host to masquerade as when it started,
+and marks both as temporary until the scheduler extender supports PodVM v2. Without such a host, the
+VirtualNode has no zone, so CSI does not register its CSINode or use it in the inventory. CSI
+ignores the masquerade annotation in the inventory, because it does not describe the hosts the
+VirtualNode owns and the named host may still have its own dedicated Node. A permanent zone label is
+a platform requirement (D1.b).
+
+The VirtualNode also carries `volumes.kubernetes.io/controller-managed-attach-detach: "true"`, so
+the kube-controller-manager attach/detach controller creates VolumeAttachments for it.
 
 ### 4.3 NodeMapping CR
 
@@ -131,9 +143,13 @@ controller-managers APIs (`apis/public/virtual-node/v1alpha1/nodemapping_types.g
 
 NodeMapping objects exist only for VirtualNodes. The platform, which creates and deletes the
 dedicated Nodes, publishes the ownership hand-off, so CSI does not infer it. If the producer cannot
-read vCenter, or the cluster has more than 128 qualifying hosts, it sets `Ready=False`, and CSI
-publishes no hosts for that VirtualNode. The CRD is registered
-only when the PodVM v2 FSS and capability are enabled.
+read vCenter, it keeps the last host list and sets `Ready=False`. If the cluster has more than 128
+qualifying hosts, it truncates the list and sets `Ready=False`. In both cases CSI publishes no hosts
+for that VirtualNode.
+
+The Supervisor installs the NodeMapping CRD only when the `supports_podvm_v2` capability is
+supported. CSI does not require it at startup: `pkg/apigate` exempts it as capability-gated, and CSI
+lists NodeMappings only when at least one VirtualNode with a zone exists.
 
 The mapping does not identify a vCenter or a compute cluster. Host MoIDs are unique only within one
 vCenter, which is unambiguous here because a Supervisor is backed by a single vCenter
@@ -146,36 +162,40 @@ vCenter, which is unambiguous here because a Supervisor is backed by a single vC
 | Supervisor CSI driver and syncer | WCP capability `supports_podvm_v2` (`common.PodVMV2Support`), latched at orchestrator startup and read through `IsPodVMV2EnabledAtStartup` | Existing informer-based dedicated-Node map and existing CSINode keys. |
 | Supervisor external-provisioner | `supervisor-capabilities` CR entry `status.supervisor["supports_podvm_v2"].activated`, read at startup and passed into the controller, matching `supports_host_local_storage` | Existing topology handling. An absent entry means false. If the capability is enabled later, the provisioner restarts (see Late enablement below). |
 
+`IsPodVMV2EnabledAtStartup` is the value read when the orchestrator starts. The restart watchers and
+the syncer's CSINode watcher start are keyed on it. The inventory selection is also made once at
+startup (`newHostInventory`). CSINode key selection (`createCSINode`, `updateCSINode`) reads the
+capability through `IsFSSEnabled` when it runs, so after a late enablement it can use the new keys
+for the short time before the restart.
+
 The capability means that the Supervisor *can* have VirtualNodes. It does not mean that any exist.
 Every code path must behave correctly when the feature is enabled and all hosts still have dedicated
 Nodes.
 
-**No-regression rule.** With the capability absent or disabled, every M1 code path behaves as it
+**No-regression rule.** With the capability absent or disabled, every code path in this design behaves as it
 did before:
 
 | Path | Behavior without `supports_podvm_v2` |
 |---|---|
 | `GetNodeIDtoNameMap` | A copy of the existing Node-informer map, and never an error. No Node list and no NodeMapping read. |
-| `GetNodeNameToHostMoIDMap` | The existing Node-informer map in every capability state; host-local provisioning is untouched by this milestone. |
+| `GetNodeNameToHostMoIDMap` | The existing Node-informer map in every capability state. This design does not change it. |
 | Node informer handlers (`nodeAdd`/`nodeUpdate`/`nodeRemove`) | Unchanged. |
 | `createCSINode` | Existing key selection, and the existing Workload Domain Isolation "add missing zone" reconcile. |
 | CSINode Node-update handler | No-op. Registration stays Add-only. |
 | Provisioner | Hostname filtering for zonal classes is unchanged. |
 
-**Late enablement.** Every component reads `supports_podvm_v2` once at startup. The Supervisor CSI
-driver and syncer latch that first read (`IsPodVMV2EnabledAtStartup`) and use the latched value for
-every per-process decision: the host-ownership inventory, CSINode registration and the restart
-watcher below. `IsFSSEnabled` re-reads the capabilities CR whenever a late-enablement capability
-reads false, so two calls can disagree; keying the watcher on a fresh read could see the capability
-already enabled, skip the watcher, and leave the process running with the inventory it chose while
-the capability was still disabled. If the capability is off at startup, each component watches for
-it and restarts when it turns on:
+**Late enablement.** Every component reads `supports_podvm_v2` at startup. `IsFSSEnabled` re-reads
+the capabilities CR whenever a late-enablement capability reads false, so two calls can disagree.
+The restart watcher is therefore keyed on the latched first read (`IsPodVMV2EnabledAtStartup`).
+Keying it on a fresh read could see the capability already enabled, skip the watcher, and leave the
+process running with the inventory it chose while the capability was still disabled. If the
+capability is off at startup, each component watches for it and restarts when it turns on:
 
 | Component | Mechanism |
 |---|---|
 | CSI controller (`wcp/controller.go`) | `HandleLateEnablementOfCapability(supports_podvm_v2)`; restart re-selects the ListVolumes host map. |
 | Syncer (`metadatasyncer.go`) | `HandleLateEnablementOfCapability(supports_podvm_v2)`; restart re-runs `InitializeCSINodes`, whose Add events reconcile every CSINode's keys. The syncer starts that watcher for PodVM v2 as well as for `PodVMOnStretchedSupervisor`: a VirtualNode has no spherelet to register it, so gating on the older capability alone would create no VirtualNode CSINode at all. |
-| Supervisor external-provisioner | The existing capability-restart goroutine now watches `supports_podvm_v2` as well as Workload Domain Isolation. |
+| Supervisor external-provisioner | The capability-restart goroutine watches Workload Domain Isolation, `supports_podvm_v2` and `supports_host_local_storage`. It polls every two minutes and exits on the first capability that turns on after starting disabled. |
 
 The provisioner restart is required. Restarting the CSI container does not restart its provisioner
 sidecar, and the two must agree. Otherwise CSI would register VirtualNodes with `[zone]` while the
@@ -183,7 +203,7 @@ provisioner still treated `hostname` as a zonal topology key.
 
 ## 6. Design changes
 
-### 6.1 Host-ownership inventory (M1.3)
+### 6.1 Host-ownership inventory
 
 `GetNodeIDtoNameMap` is the single producer of the `hostMoID → Node name` map. When PodVM v2 is
 enabled, it is backed by a fresh inventory snapshot (`hostInventory.snapshot` in
@@ -216,9 +236,11 @@ Rules:
   host listed by two VirtualNodes gets no owner.
   CSI never reuses an earlier snapshot and never falls back to a masqueraded host annotation on a
   VirtualNode.
-- **A withheld host is always logged.** Every host that ends up with no owner is reported once per
-  snapshot with the reason and the consequence, because the volumes attached on it drop out of
-  ListVolumes and a consumer reads that as a detach.
+- **A withheld host is always logged.** A conflicting host is reported once per snapshot with both
+  claimants. A VirtualNode whose NodeMapping is missing or invalid is logged once per VirtualNode,
+  and none of its hosts are published. A withheld host matters because the volumes attached on it
+  drop out of ListVolumes, and a consumer reads that as a detach. A VirtualNode without a zone is
+  left out of the snapshot without a log line.
 - **A Node owns its hosts until it is deleted.** `deletionTimestamp` is not a hand-off: a
   terminating Node of either kind still exists and the VolumeAttachments on its hosts still name
   it, so its hosts stay resolved until the object is gone. For the same reason an overlap resolves
@@ -240,14 +262,17 @@ Rules:
 - **No generation check.** The spec is empty, so `metadata.generation` never changes and the Ready
   condition's `observedGeneration` carries no information. CSI requires only `Ready=True`.
 - **RBAC:** `get`, `list` and `watch` on `nodemappings` in group `virtualnode.vmware.com` in the
-  Supervisor CSI role (`manifests/supervisorcluster/*/cns-csi.yaml`).
-- **Host-local provisioning is untouched.** `GetNodeNameToHostMoIDMap` keeps returning the
-  Node-informer map in every capability state. It is built from the `vmware-system-esxi-node-moid`
-  annotation, which only a dedicated ESXi Node carries, so its host-local callers resolve dedicated
-  Nodes only and fail closed on a host a VirtualNode owns. Placing a host-local disk on a Node that
-  names a whole cluster is a Milestone 3 problem.
+  Supervisor CSI role (`manifests/supervisorcluster/{1.34,1.35,1.36}/cns-csi.yaml`).
+- **Consumers.** `GetNodeIDtoNameMap` serves ListVolumes (section 6.2). It also serves host-local
+  CreateVolume with HostLocalStorage + PodVM v2 (`hostLocalInventory`, host-local design), and the
+  relocation check in ControllerUnpublishVolume after a detach timeout when `CSI_Detach_Supported` is
+  off (section 6.5).
+- **`GetNodeNameToHostMoIDMap` is unchanged.** It still returns the Node-informer map built from the
+  `vmware-system-esxi-node-moid` annotation. Only the host-local paths that run without PodVM v2 use
+  it: CreateVolume and CnsRegisterVolume. The informer adds any Node that carries the annotation, so
+  the map can also contain a VirtualNode with the masquerade annotation (section 4.2).
 
-### 6.2 ListVolumes (M1.3)
+### 6.2 ListVolumes
 
 The RPC body and response format do not change. Only the map behind `GetNodeIDtoNameMap` changes, so
 each runtime host now resolves to whichever Node currently owns it.
@@ -290,10 +315,10 @@ Call chain, unchanged except for the map source:
 
 ```text
 ListVolumes (pkg/csi/service/wcp/controller.go)
+  ├─ GetVolumeToHostMapping → volume → PodVM → runtime host MoID (vCenter)          [unchanged]
   └─ getVolumeIDToVMMap (controller_helper.go)
-       ├─ fake-attached volumes  → GetNodesForVolumes (Kubernetes VolumeAttachments)   [unchanged]
-       ├─ GetVolumeToNodeMapping → volume → PodVM → runtime host MoID (vCenter)        [unchanged]
-       └─ GetNodeIDtoNameMap     → host MoID → owning Node name                         [CHANGED]
+       ├─ fake-attached volumes → GetNodesForVolumes (Kubernetes VolumeAttachments)   [unchanged]
+       └─ GetNodeIDtoNameMap    → host MoID → owning Node name                         [CHANGED]
             PodVM v2 disabled: Node-informer map
             PodVM v2 enabled:  hostInventory.snapshot (section 6.1)
             either: an error here fails the RPC
@@ -313,10 +338,11 @@ volume attached on it from the response, and a consumer reading `published_node_
 that apart from those volumes having been detached, which it may act on by reattaching them.
 
 A v2 PodVM that DRS moves between hosts inside one VirtualNode, by vMotion or HA restart, still
-reports the same Node ID. That is the expected behavior for a cluster-backed Node. CSI does not
-cache runtime hosts: each ListVolumes call reads them from vCenter (section 7.4).
+reports the same Node ID. That is the expected behavior for a cluster-backed Node. Each new
+ListVolumes pass reads runtime hosts from vCenter; continuation pages of the same pass reuse that
+pass's VM-to-host map. The ownership map is read on every call (section 7.4).
 
-### 6.3 CSINode registration (M1.4)
+### 6.3 CSINode registration
 
 `createCSINode` now chooses topology keys from the Node type when PodVM v2 is enabled:
 
@@ -389,6 +415,8 @@ Registration details:
   keys. A change to the provider label, zone label or trigger is a relevant Node update, so a
   CSINode registered with the dedicated-Node keys before the Node was recognized as a VirtualNode
   is re-created with `[zone]`.
+- An existing CSINode with no `csi.vsphere.vmware.com` driver entry is skipped with a warning: no
+  node plugin is registered there.
 - A registered CSINode does not prove that the VirtualNode's host ownership is resolvable. That
   depends on the NodeMapping (section 6.1).
 
@@ -407,19 +435,27 @@ terms:
 | Immediate | Zones aggregated across CSINodes, restricted to the namespace's zones when workload-domain isolation is on | Same | Same |
 
 The PV never references a VirtualNode or a host, so it stays schedulable as hosts move from ESXi
-Nodes to the VirtualNode. M1.2 passes `podVMV2Enabled` into the provisioner so that this filtering
-and the later milestones can depend on it without the stretched-Supervisor flag.
+Nodes to the VirtualNode. The provisioner passes `podVMV2Enabled` into its controller so that this
+filtering, and the host-local behavior, can depend on it without the stretched-Supervisor flag.
 
 ### 6.5 Attach and detach (no change)
 
 - **ControllerPublishVolume** finds the PodVM through PVC and `pod.spec.nodeName`, then attaches by
   the PodVM's VM UUID. A VirtualNode name works in that lookup. This continues to rely on the
-  existing PodVM VM-UUID annotation being published.
-- **ControllerUnpublishVolume**, with `CSI_Detach_Supported` enabled, detaches using the `vmUUID`
-  stored in VolumeAttachment metadata. It needs no Node-to-host conversion. If the PodVM no longer
-  exists (`cnsvsphere.ErrVMNotFound`) or the VolumeAttachment is gone, the volume is treated as
-  detached and the call succeeds (`pkg/csi/service/wcp/controller.go`, `ControllerUnpublishVolume`).
-  The maintenance-mode flow in section 7 relies on this.
+  existing PodVM VM-UUID annotation (`vmware-system-vm-uuid`) being published. The publish context
+  records the VM UUID, the VM MoRef and the vCenter instance UUID.
+- **ControllerUnpublishVolume** (`unpublishPodVolume`, `pkg/csi/service/wcp/attachment.go`) reads
+  the VolumeAttachment by name and never reads the Node object, so no Node-to-host conversion is
+  needed. It finds the PodVM by the saved `vmUUID`. If that search misses, it falls back to the
+  saved VM MoRef.
+  - **Treated as detached:** the VolumeAttachment is gone, or the exact VM is confirmed deleted.
+    Confirmation means `ManagedObjectNotFound` on the saved MoRef, or a UUID miss on an older
+    VolumeAttachment that has no saved identity.
+  - **Retried:** an inaccessible VM, or a VM that does not match the saved identity, fails the call.
+  - With `CSI_Detach_Supported` it detaches through CNS. Without it, it waits for the exact VM to
+    drop the disk, and a deleted VM counts as detached.
+
+  The maintenance-mode flow in section 7 relies on the deleted-VM case.
 
 ## 7. Mixed hosts: some on 9.1, some on 9.2
 
@@ -434,9 +470,12 @@ object is never swapped in place while pods are running on it.
 | Below 9.2 | spherelet on the host | Dedicated v1 Node per host (`vmware-system-esxi-node-moid`) |
 | 9.2 and later | No spherelet. Managed by the Virtual Node Controller in the Supervisor control plane VM. | Member of the cluster's VirtualNode (listed in its NodeMapping) |
 
-The scheduler extension (schedext) checks the ESXi version of the host that DRS selects. That
-decides whether a new PodVM becomes a v1 pod on the host's dedicated Node or a v2 pod on the
-VirtualNode.
+The scheduler extension (schedext) decides whether a new PodVM becomes a v1 pod on a dedicated Node
+or a v2 pod on the VirtualNode. This support is still in progress in the platform. The current
+design takes the v2 path when `supports_podvm_v2` is enabled and a VirtualNode is a candidate. DRS
+then picks the cluster and host, and schedext records them in a `PodVMPlacement` (host-local design). Until
+then, the VirtualNode is tainted `NoSchedule` and placed only through the masquerade annotation
+(section 4.2).
 
 Per-host sequence:
 
@@ -476,7 +515,7 @@ sequenceDiagram
     Note over C: ListVolumes: all hosts map to ESXi Nodes
     Note over P,C: T1: host-21 enters maintenance mode
     P->>P: v1 PodVMs on host-21 powered off and deleted
-    C->>C: ControllerUnpublish (vmUUID, VM not found = already detached)
+    C->>C: ControllerUnpublish (vmUUID, exact VM confirmed deleted = detached)
     P->>K: replacement Pods scheduled to esxi-host-24/27 or the VirtualNode
     P->>P: new PodVMs created
     C->>C: ControllerPublish to the new PodVM, then mount
@@ -520,16 +559,16 @@ sequenceDiagram
   That ordering is a platform requirement (D1.c).
 - **v1 pods during maintenance mode.** These follow the PodVM v1 MM sequence in section 7.1: power
   off and delete, detach, reschedule, then re-create and re-attach. The old VolumeAttachment names
-  `esxi-host-21` and the deleted PodVM's `vmUUID`. ControllerUnpublishVolume finds no VM for that
-  UUID, treats the volume as detached and succeeds. It never looks up the Node, so this works even
-  after `esxi-host-21` is deleted. No CSI change is needed. The PVC is then attached to the
+  `esxi-host-21` and the deleted PodVM's `vmUUID`. ControllerUnpublishVolume confirms that the exact
+  VM is gone, treats the volume as detached and succeeds (section 6.5). It never looks up the Node,
+  so this works even after `esxi-host-21` is deleted. No CSI change is needed. The PVC is then attached to the
   replacement PodVM through ControllerPublishVolume against its new Node, which is either a 9.1 ESXi
   Node or the VirtualNode. A zonal PVC can be reused from either Node because its PV has zone
   affinity only.
 - **v2 PodVM vMotion.** A v2 PodVM that vMotions or restarts through HA between 9.2 hosts stays on
   the same VirtualNode. Its VolumeAttachment, Node ID and `published_node_ids` do not change.
-  ListVolumes reads the runtime host from vCenter and the ownership map fresh on every call, so the
-  new host resolves to the same VirtualNode. Shared zonal datastores are accessible from every host
+  ListVolumes reads the runtime host from vCenter on each new pass and the ownership map on every
+  call, so the new host resolves to the same VirtualNode. Shared zonal datastores are accessible from every host
   in the cluster, so CSI has nothing to do on a vMotion.
 - **No mixing across models.** A v1 PodVM cannot move to the VirtualNode. A v2 PodVM must never be
   placed on, or vMotioned to, a host that is below 9.2 or still has a dedicated Node (D1.g). If it
@@ -537,11 +576,11 @@ sequenceDiagram
 - **Mixed CSINode key sets.** VirtualNodes register `[zone]` and ESXi Nodes register
   `[zone, hostname]`. For zonal classes the Supervisor provisioner filters out `hostname`, so both
   kinds of Node collapse to `[zone]` and Immediate-binding aggregation is deterministic. Upstream
-  external-provisioner picks the key set of one random CSINode for Immediate binding, which is
-  non-deterministic when key sets differ. The upstream fix (aggregate per registered key set, and
-  only over nodes whose CSINode registered those keys) is on the `fix-topology-aggregation-mixed-keys`
-  branch. It is not required for zonal volumes because of the hostname filter, but it is the general
-  solution.
+  external-provisioner before v6.4.0 picks the key set of one random CSINode for Immediate binding,
+  which is non-deterministic when key sets differ. The upstream fix aggregates per registered key
+  set, only over nodes whose CSINode registered those keys (kubernetes-csi/external-provisioner
+  #1582, in v6.4.0). The Supervisor fork based on 6.3.0 does not include it. Zonal volumes do not
+  need it because of the hostname filter.
 - **Existing PVs.** Zonal PVs have zone affinity only. PVs created before or during the upgrade
   remain schedulable to either kind of Node in that zone, so a v1 pod recreated as a v2 pod can reuse
   its PVC. No PV mutation or migration is needed.
@@ -569,29 +608,29 @@ sequenceDiagram
 
 | ID | Item | Owner |
 |---|---|---|
-| D1.a | Resolved: the Node-type discriminator is the label `virtual-kubelet.io/provider=wcp-virtual-node`, which the Virtual Node Controller sets and the scheduler extender reads. `pod.vmware.com/node-type` is a Pod annotation and is not used. | Platform |
-| D1.b | Resolved: the provider label is part of the Node at registration. The zone label can follow the trigger; CSI waits for it and registers on the zone update. | Platform |
+| D1.a | Resolved: the Node-type discriminator is the label `virtual-kubelet.io/provider=wcp-virtual-node`, which the Virtual Node Controller sets. Scheduler extender support for it is in progress. `pod.vmware.com/node-type` is a Pod annotation and is not used. | Platform |
+| D1.b | The provider label is part of the Node at registration. CSI waits for the zone and registers on the zone update. Open: the zone label is currently set only when the Virtual Node Controller found a masquerade host at startup, as a temporary measure, and nothing adds it later. Every VirtualNode needs a permanent zone label (section 4.2). | Platform |
 | D1.c | A host must be in NodeMapping `status.hosts` before it exits maintenance mode and can run v2 PodVMs. Its dedicated Node must be deleted before the host is added (section 7.4, hand-off gap). | Platform |
 | D1.d | Resolved: the producer lists every cluster host whose reported ESXi version is 9.2 or later, including maintenance-mode hosts; a host with no readable version is left out. Over 128 hosts it truncates the list and sets `Ready=False`, so CSI publishes no hosts for that VirtualNode. | Platform |
 | D1.e | Resolved: the producer selects hosts by ESXi version (9.2 or later) rather than by the absence of a dedicated Node. Exclusivity relies on the upgrade deleting the dedicated Node (D1.c). CSI keeps the dedicated-Node cross-check (section 6.1) for any lag. | Platform |
-| D1.f | Resolved: the NodeMapping producer is merged in the Virtual Node Controller. It creates one CR per VirtualNode, owned by that Node, and resyncs it on cluster membership or host version changes. | Platform |
+| D1.f | Resolved: the NodeMapping producer is merged in the Virtual Node Controller. It creates one CR per VirtualNode, owned by that Node. It resyncs on cluster membership, host name or host version changes, and every 10 minutes. | Platform |
 | D1.g | schedext and DRS place or vMotion v2 PodVMs only onto 9.2+ hosts listed in the NodeMapping, never onto a host that still has a dedicated Node | Platform |
 | D1.h | The Supervisor stays backed by a single vCenter. NodeMapping host MoIDs are unique only within one vCenter, so multi-vCenter support needs vCenter-qualified host identity before this inventory can be used (section 6.1) | Platform |
 | D4 | Several PodVMs sharing one PVC on one VirtualNode share a single VolumeAttachment identity. Supported concurrency and replacement semantics are still to be defined. | CSI and platform |
 | — | PodVM VM-UUID annotation remains published (required for ControllerPublish) | Platform |
-| — | `CSI_Detach_Supported` enabled on 9.2 | Deployment |
+| — | `CSI_Detach_Supported` enabled on 9.2. The maintenance-mode case (a deleted PodVM) succeeds either way (section 6.5). | Deployment |
 
-## 10. Implementation tasks (Milestone 1)
+## 10. Implementation tasks
 
-| ID | Task | Repository | Main code |
+| Area | Task | Repository | Main code |
 |---|---|---|---|
-| M1.1 | Register `supports_podvm_v2`, latch it at startup as `IsPodVMV2EnabledAtStartup`, and restart the controller and syncer through `HandleLateEnablementOfCapability` when the capability is enabled afterwards | vSphere CSI Driver | `pkg/csi/service/common/constants.go`, `commonco/coagnostic.go`, `k8sorchestrator/k8sorchestrator.go`, `wcp/controller.go`, `pkg/syncer/metadatasyncer.go` |
-| M1.2 | Read `supports_podvm_v2` from `supervisor-capabilities` at startup and pass it into the controller; drop `hostname` for zonal classes when enabled; restart on late enablement | Supervisor external-provisioner | `cmd/csi-provisioner/csi-provisioner.go`, `pkg/controller/controller.go`, `pkg/controller/topology.go` |
-| M1.3 | Host-ownership inventory from Nodes and NodeMapping; feed `GetNodeIDtoNameMap` for ListVolumes and fail the RPC when ownership cannot be resolved | vSphere CSI Driver | `k8sorchestrator/virtual_node.go`, `pkg/internalapis/podvmv2/{node,nodemapping}.go`, `wcp/controller_helper.go`, Supervisor RBAC manifests |
-| M1.4 | Zone-only CSINode for VirtualNodes; `[zone, hostname]` for ESXi Nodes; reconcile keys and stale owners; start the Node watcher for PodVM v2 | vSphere CSI Driver | `k8sorchestrator/wcp_node.go`, `pkg/internalapis/podvmv2/node.go`, `pkg/syncer/metadatasyncer.go` |
+| Capability | Register `supports_podvm_v2`, latch it at startup as `IsPodVMV2EnabledAtStartup`, and restart the controller and syncer through `HandleLateEnablementOfCapability` when the capability is enabled afterwards | vSphere CSI Driver | `pkg/csi/service/common/constants.go`, `commonco/coagnostic.go`, `k8sorchestrator/k8sorchestrator.go`, `wcp/controller.go`, `pkg/syncer/metadatasyncer.go` |
+| Provisioner topology | Read `supports_podvm_v2` from `supervisor-capabilities` at startup and pass it into the controller; drop `hostname` for zonal classes when enabled; restart on late enablement | Supervisor external-provisioner | `cmd/csi-provisioner/csi-provisioner.go`, `pkg/controller/controller.go`, `pkg/controller/topology.go` |
+| Host ownership | Host-ownership inventory from Nodes and NodeMapping; feed `GetNodeIDtoNameMap` (ListVolumes, and later the host-local inventory and the unpublish relocation check) and fail the RPC when ownership cannot be resolved | vSphere CSI Driver | `k8sorchestrator/virtual_node.go`, `pkg/internalapis/podvmv2/{node,nodemapping}.go`, `wcp/controller_helper.go`, Supervisor RBAC manifests |
+| CSINode registration | Zone-only CSINode for VirtualNodes; `[zone, hostname]` for ESXi Nodes; reconcile keys and stale owners; start the Node watcher for PodVM v2 | vSphere CSI Driver | `k8sorchestrator/wcp_node.go`, `pkg/internalapis/podvmv2/node.go`, `pkg/syncer/metadatasyncer.go` |
 
-Milestone 2 (scheduler and PodVM lifecycle readiness for Immediate and WFFC) adds no zonal
-CSI or provisioner code task beyond these.
+Scheduler and PodVM lifecycle work for Immediate and WFFC binding adds no zonal CSI or provisioner
+code task beyond these.
 
 ## 11. Test plan
 
@@ -624,7 +663,7 @@ CSI or provisioner code task beyond these.
 - vMotion and HA restart of a v2 PodVM with zonal PVCs between 9.2 hosts: the VolumeAttachment
   stays attached, and `published_node_ids` stays the VirtualNode before and after the move.
 - Regression for the existing behavior: detach of a VolumeAttachment whose PodVM, and then Node,
-  were deleted during maintenance mode returns success, and the replacement Pod's attach is not
-  blocked.
+  were deleted during maintenance mode returns success, both with and without `CSI_Detach_Supported`.
+  The replacement Pod's attach is not blocked.
 - PodVM v2 enabled before any host upgrade: behavior matches 9.1.
 - PodVM v2 disabled: regression of existing Supervisor zonal and file-volume paths.
