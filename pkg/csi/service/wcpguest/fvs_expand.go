@@ -111,7 +111,7 @@ func controllerExpandForFileVolume(ctx context.Context,
 		// for FVS volumes, the supervisor CSI ControllerExpandVolume for legacy file volumes).
 		if waitErr := checkForSupervisorPVCCapacityReached(ctx, c.supervisorClient, clone,
 			gcPvcRequestSize, timeout); waitErr != nil {
-			msg := fmt.Sprintf("expansion of FVS file volume %s did not complete: %v. "+
+			msg := fmt.Sprintf("expansion of file volume %s did not complete: %v. "+
 				"Ask the vSphere administrator to check the Supervisor PVC events", volumeID, waitErr)
 			log.Error(msg)
 			return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -127,7 +127,7 @@ func controllerExpandForFileVolume(ctx context.Context,
 				c.supervisorNamespace, volumeID, gcPvcRequestSize.String(), svPvcCapacity.String())
 			if err := checkForSupervisorPVCCapacityReached(ctx, c.supervisorClient, svPVC,
 				gcPvcRequestSize, timeout); err != nil {
-				msg := fmt.Sprintf("expansion of FVS file volume %s did not complete: %v. "+
+				msg := fmt.Sprintf("expansion of file volume %s did not complete: %v. "+
 					"Ask the vSphere administrator to check the Supervisor PVC events", volumeID, err)
 				log.Error(msg)
 				return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
@@ -138,7 +138,7 @@ func controllerExpandForFileVolume(ctx context.Context,
 		}
 	default:
 		// Requested size is smaller than current supervisor PVC spec: reject.
-		msg := fmt.Sprintf("cannot shrink FVS file volume: the Supervisor PVC %s in namespace %s is already %s, "+
+		msg := fmt.Sprintf("cannot shrink file volume: the Supervisor PVC %s in namespace %s is already %s, "+
 			"which is larger than the requested size of %s. Request a size greater than or equal to the "+
 			"current size",
 			volumeID, c.supervisorNamespace, svPvcRequestSize.String(), gcPvcRequestSize.String())
