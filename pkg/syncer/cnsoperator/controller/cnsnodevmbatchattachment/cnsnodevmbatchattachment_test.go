@@ -5681,3 +5681,44 @@ func TestPvcAnnotationPatchDoesNotRestoreRemovedKeys(t *testing.T) {
 		assert.Equal(t, "yes", got.Annotations["keep"])
 	})
 }
+
+func TestDetachCooldownUsesLastDetachingFallback(t *testing.T) {
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{
+		attachedVolumeStatus("first"+detachSuffix, "data", ""),
+		attachedVolumeStatus("second"+detachSuffix, "data", ""),
+	}
+	first := &instance.Status.VolumeStatus[0].PersistentVolumeClaim
+	conditions.MarkError(first, v1alpha1.ConditionDetached, v1alpha1.ReasonDetachFailed, errors.New("older failure"))
+	manager := &terminalFaultMockVolumeManager{terminalIDs: map[string]bool{"vol": true}}
+	r := &Reconciler{volumeManager: manager}
+	toDetach := map[string]volumeToDetach{"vol": {pvc: "data"}}
+	for i := 0; i < 2; i++ {
+		_, terminal := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+		require.Contains(t, terminal, "vol")
+	}
+	assert.Equal(t, 1, manager.detachCalls["vol"])
+	assert.Equal(t, v1alpha1.ReasonDetachFailed, findVolumeDetachedCondition(instance.Status.VolumeStatus[0]).Reason)
+	assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal, findVolumeDetachedCondition(instance.Status.VolumeStatus[1]).Reason)
+}
+
+func TestNewSpecGenerationRetriesTerminalDetach(t *testing.T) {
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Generation = 1
+	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{attachedVolumeStatus("disk", "data", "vol")}
+	manager := &terminalFaultMockVolumeManager{terminalIDs: map[string]bool{"vol": true}}
+	r := &Reconciler{volumeManager: manager}
+	toDetach := map[string]volumeToDetach{"vol": {pvc: "data"}}
+	_, terminal := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	require.Contains(t, terminal, "vol")
+	_, terminal = r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	require.Contains(t, terminal, "vol")
+	require.Equal(t, 1, manager.detachCalls["vol"], "the same request should remain in cooldown")
+
+	// The PVC was re-added and removed before the controller observed either update.
+	instance.Generation += 2
+	delete(manager.terminalIDs, "vol")
+	failed, _ := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	assert.Empty(t, failed)
+	assert.Equal(t, 2, manager.detachCalls["vol"])
+}
