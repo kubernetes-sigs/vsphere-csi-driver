@@ -798,17 +798,24 @@ func datastoreCandidate(id, url string) *vsphere.DatastoreInfo {
 }
 
 // Capture the spec at the CNS manager boundary, including the no-call error path.
-func multiVCRequest(candidates []*vsphere.DatastoreInfo) (VanillaCreateBlockVolParamsForMultiVC, **cnstypes.CnsVolumeCreateSpec) {
-	cfg := &config.Config{VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{commontypes.NewFQDN("127.0.0.1"): {User: "test-user"}}}
+func multiVCRequest(candidates []*vsphere.DatastoreInfo) (
+	VanillaCreateBlockVolParamsForMultiVC, **cnstypes.CnsVolumeCreateSpec) {
+	host := commontypes.NewFQDN("127.0.0.1")
+	cfg := &config.Config{VirtualCenter: map[commontypes.FQDN]*config.VirtualCenterConfig{
+		host: {User: "test-user"},
+	}}
 	cfg.Global.ClusterID = "test-cluster"
 	cfg.Global.ClusterDistribution = "RKE2"
 	var captured *cnstypes.CnsVolumeCreateSpec
 	return VanillaCreateBlockVolParamsForMultiVC{
-		Vcenter:         &vsphere.VirtualCenter{Config: &vsphere.VirtualCenterConfig{Host: commontypes.NewFQDN("127.0.0.1"), Username: "test-user"}},
+		Vcenter: &vsphere.VirtualCenter{Config: &vsphere.VirtualCenterConfig{
+			Host: host, Username: "test-user",
+		}},
 		CNSConfig:       cfg,
 		StoragePolicyID: "policy-id",
 		ClusterFlavor:   cnstypes.CnsClusterFlavorVanilla,
-		VolumeManager: &mockVolumeManager{createVolumeFunc: func(_ context.Context, spec *cnstypes.CnsVolumeCreateSpec, _ interface{}) (*cnsvolume.CnsVolumeInfo, string, error) {
+		VolumeManager: &mockVolumeManager{createVolumeFunc: func(_ context.Context,
+			spec *cnstypes.CnsVolumeCreateSpec, _ interface{}) (*cnsvolume.CnsVolumeInfo, string, error) {
 			captured = spec
 			return &cnsvolume.CnsVolumeInfo{}, "", nil
 		}},
@@ -835,7 +842,13 @@ func TestMultiVCSnapshotInventoryAliases(t *testing.T) {
 	}
 	require.Len(t, aliases, 3)
 	path := filepath.Join(t.TempDir(), "csi.conf")
-	require.NoError(t, os.WriteFile(path, []byte("[Global]\ncluster-id = test-cluster\n[VirtualCenter \"127.0.0.1\"]\nuser = user@simulator.local\npassword = simulator\n"), 0600))
+	const configText = `[Global]
+cluster-id = test-cluster
+[VirtualCenter "127.0.0.1"]
+user = user@simulator.local
+password = simulator
+`
+	require.NoError(t, os.WriteFile(path, []byte(configText), 0600))
 	t.Setenv(config.EnvVSphereCSIConfig, path)
 	require.NoError(t, model.Run(func(ctx context.Context, client *vim25.Client) error {
 		p, captured := multiVCRequest([]*vsphere.DatastoreInfo{datastoreCandidate("other", "ds:///other"), aliases[0]})
@@ -870,7 +883,9 @@ func TestMultiVCSnapshotCandidates(t *testing.T) {
 	b := datastoreCandidate("datastore-2", "ds:///shared")
 	c := datastoreCandidate("datastore-3", "ds:///shared")
 	suspended := datastoreCandidate("datastore-4", "ds:///shared")
-	suspended.CustomValues = []types.BaseCustomFieldValue{&types.CustomFieldStringValue{Value: "cns.vmware.com/datastoreSuspended"}}
+	suspended.CustomValues = []types.BaseCustomFieldValue{
+		&types.CustomFieldStringValue{Value: "cns.vmware.com/datastoreSuspended"},
+	}
 	for _, tc := range []struct {
 		name       string
 		candidates []*vsphere.DatastoreInfo
@@ -885,11 +900,13 @@ func TestMultiVCSnapshotCandidates(t *testing.T) {
 		{"absent", []*vsphere.DatastoreInfo{a}, "", false, nil},
 		{"ambiguous", []*vsphere.DatastoreInfo{b, c}, "", false, nil},
 		{"ambiguous reversed", []*vsphere.DatastoreInfo{c, b}, "", false, nil},
-		{"explicit match", []*vsphere.DatastoreInfo{a, b}, "ds:///shared", false, []types.ManagedObjectReference{b.Reference()}},
+		{"explicit match", []*vsphere.DatastoreInfo{a, b}, "ds:///shared", false,
+			[]types.ManagedObjectReference{b.Reference()}},
 		{"explicit mismatch", []*vsphere.DatastoreInfo{a, b}, "ds:///other", false, nil},
 		{"suspended alias", []*vsphere.DatastoreInfo{suspended, b}, "", false, []types.ManagedObjectReference{b.Reference()}},
 		{"only match suspended", []*vsphere.DatastoreInfo{a, suspended}, "", false, nil},
-		{"plain create", []*vsphere.DatastoreInfo{a, b}, "", true, []types.ManagedObjectReference{a.Reference(), b.Reference()}},
+		{"plain create", []*vsphere.DatastoreInfo{a, b}, "", true,
+			[]types.ManagedObjectReference{a.Reference(), b.Reference()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, captured := multiVCRequest(tc.candidates)
@@ -908,13 +925,21 @@ func TestMultiVCSnapshotCandidates(t *testing.T) {
 			require.NotNil(t, *captured)
 			spec := *captured
 			require.Equal(t, tc.want, spec.Datastores)
-			require.Equal(t, []types.BaseVirtualMachineProfileSpec{&types.VirtualMachineDefinedProfileSpec{ProfileId: "policy-id"}}, spec.Profile)
+			require.Equal(t, []types.BaseVirtualMachineProfileSpec{
+				&types.VirtualMachineDefinedProfileSpec{ProfileId: "policy-id"},
+			}, spec.Profile)
 			cluster := vsphere.GetContainerCluster("test-cluster", "test-user", cnstypes.CnsClusterFlavorVanilla, "RKE2")
-			require.Equal(t, cnstypes.CnsVolumeMetadata{ContainerCluster: cluster, ContainerClusterArray: []cnstypes.CnsContainerCluster{cluster}}, spec.Metadata)
+			require.Equal(t, cnstypes.CnsVolumeMetadata{
+				ContainerCluster:      cluster,
+				ContainerClusterArray: []cnstypes.CnsContainerCluster{cluster},
+			}, spec.Metadata)
 			if tc.plain {
 				require.Nil(t, spec.VolumeSource)
 			} else {
-				require.Equal(t, &cnstypes.CnsSnapshotVolumeSource{VolumeId: cnstypes.CnsVolumeId{Id: "volume"}, SnapshotId: cnstypes.CnsSnapshotId{Id: "snapshot"}}, spec.VolumeSource)
+				require.Equal(t, &cnstypes.CnsSnapshotVolumeSource{
+					VolumeId:   cnstypes.CnsVolumeId{Id: "volume"},
+					SnapshotId: cnstypes.CnsSnapshotId{Id: "snapshot"},
+				}, spec.VolumeSource)
 			}
 		})
 	}
