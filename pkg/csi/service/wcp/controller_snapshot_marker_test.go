@@ -21,13 +21,19 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	apitypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -156,4 +162,59 @@ func TestCnsSnapshotFailureProtectionOff(t *testing.T) {
 
 	assert.Equal(t, codes.Internal, status.Code(err))
 	assert.Zero(t, client.patches)
+}
+
+// ctxCheckingClient fails PVC patches whose context has ended, the way a real API client does, and records
+// the deadline each patch was sent with. The client-go fake ignores the context.
+type ctxCheckingClient struct {
+	kubernetes.Interface
+	deadlines *[]time.Time
+}
+
+func (c ctxCheckingClient) CoreV1() corev1client.CoreV1Interface {
+	return ctxCheckingCoreV1{CoreV1Interface: c.Interface.CoreV1(), deadlines: c.deadlines}
+}
+
+type ctxCheckingCoreV1 struct {
+	corev1client.CoreV1Interface
+	deadlines *[]time.Time
+}
+
+func (c ctxCheckingCoreV1) PersistentVolumeClaims(namespace string) corev1client.PersistentVolumeClaimInterface {
+	return ctxCheckingPVCs{
+		PersistentVolumeClaimInterface: c.CoreV1Interface.PersistentVolumeClaims(namespace),
+		deadlines:                      c.deadlines,
+	}
+}
+
+type ctxCheckingPVCs struct {
+	corev1client.PersistentVolumeClaimInterface
+	deadlines *[]time.Time
+}
+
+func (p ctxCheckingPVCs) Patch(ctx context.Context, name string, pt apitypes.PatchType, data []byte,
+	opts metav1.PatchOptions, subresources ...string) (*v1.PersistentVolumeClaim, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	*p.deadlines = append(*p.deadlines, deadline)
+	return p.PersistentVolumeClaimInterface.Patch(ctx, name, pt, data, opts, subresources...)
+}
+
+func TestRemoveMarkerAfterRequestContextEnded(t *testing.T) {
+	_, client, admission := admittedSnapshot(t, nil)
+	var deadlines []time.Time
+	k8sClient := ctxCheckingClient{Interface: client, deadlines: &deadlines}
+	// The CreateSnapshot call hit its deadline: the marker must still come off.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	require.NoError(t, admission.removeMarker(ctx, k8sClient))
+
+	assert.NotContains(t, client.annotations(t), markerKey)
+	require.Len(t, deadlines, 1)
+	assert.False(t, deadlines[0].IsZero(), "the detached patch must still be bounded")
+	assert.WithinDuration(t, start.Add(markerRemoveTimeout), deadlines[0], 5*time.Second)
 }
