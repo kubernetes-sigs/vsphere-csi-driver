@@ -18,8 +18,12 @@ package cnsvolumemetadata
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"sync"
 	"time"
 
@@ -61,6 +65,15 @@ import (
 const (
 	workerThreadsEnvVar     = "WORKER_THREADS_VOLUME_METADATA"
 	defaultMaxWorkerThreads = 3
+
+	// ForceResyncAnnotation can be set, with any value, on a CnsVolumeMetadata
+	// instance to make the controller push its metadata to CNS even if the
+	// instance status records that the same metadata is already applied.
+	// The controller removes the annotation once the update succeeds.
+	ForceResyncAnnotation = "cns.vmware.com/force-metadata-resync"
+	// appliedMetadataHashVersion prefixes the fingerprint stored in the instance
+	// status. Bump it to invalidate the stored fingerprints of all the instances.
+	appliedMetadataHashVersion = "v1:"
 )
 
 // backOffDuration is a map of cnsvolumemetadata name's to the time after which
@@ -140,10 +153,12 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 			}
 			// Return true if finalizer or spec has changed.
 			// Return true if deletion timestamp is non-nil and the finalizer is still set.
+			// Return true if a force resync was newly requested through the annotation.
 			// Return false for updates to any other fields.
 			// Finalizer is added and removed by CNS Operator.
 			return !(reflect.DeepEqual(oldObj.Finalizers, newObj.Finalizers) && reflect.DeepEqual(oldObj.Spec, newObj.Spec)) ||
-				(newObj.DeletionTimestamp != nil && newObj.Finalizers != nil)
+				(newObj.DeletionTimestamp != nil && newObj.Finalizers != nil) ||
+				isForceResyncNewlyRequested(oldObj, newObj)
 		},
 		DeleteFunc: func(e event.TypedDeleteEvent[*cnsv1alpha1.CnsVolumeMetadata]) bool {
 			// Instances are deleted only after CNS Operator has removed its
@@ -225,6 +240,9 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 	// If the operation succeeds, remove the finalizer.
 	// If the operation fails, requeue the request.
 	if instance.DeletionTimestamp != nil {
+		// Snapshot the instance before updateCnsMetadata modifies its status, so
+		// that the status patch below carries the modification.
+		original := instance.DeepCopy()
 		if !r.updateCnsMetadata(ctx, instance, true, isTKGSHAEnabled) {
 			// Failed to update CNS.
 			msg := fmt.Sprintf("ReconcileCnsVolumeMetadata: Failed to delete entry in CNS for instance "+
@@ -232,7 +250,6 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 				instance.Spec.EntityName, instance.Spec.EntityType, instance.Spec.GuestClusterID)
 			recordEvent(ctx, r, instance, v1.EventTypeWarning, msg)
 			// Update instance.status fields with the errors per volume.
-			original := instance.DeepCopy()
 			if err = k8s.PatchObject(ctx, r.client, original, instance); err != nil {
 				msg := fmt.Sprintf("ReconcileCnsVolumeMetadata: Failed to patch status for %q. "+
 					"Err: %v.", instance.Name, err)
@@ -287,6 +304,11 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 		}
 	} else {
 		// Update CNS volume entry with instance's metadata.
+		// Snapshot the instance before updateCnsMetadata modifies its status, so
+		// that the status patches below carry the modification, including the
+		// fingerprint of the metadata applied on CNS.
+		original := instance.DeepCopy()
+		forceResync := isForceResyncRequested(instance)
 		if !r.updateCnsMetadata(ctx, instance, false, isTKGSHAEnabled) {
 			// Failed to update CNS.
 			msg := fmt.Sprintf("ReconcileCnsVolumeMetadata: Failed to update entry in CNS for instance "+
@@ -295,9 +317,22 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 			recordEvent(ctx, r, instance, v1.EventTypeWarning, msg)
 			// Update instance.status fields on supervisor API server and requeue
 			// the request.
-			original := instance.DeepCopy()
 			_ = k8s.PatchObject(ctx, r.client, original, instance)
 			return reconcile.Result{RequeueAfter: timeout}, nil
+		}
+		if !forceResync && reflect.DeepEqual(original.Status, instance.Status) {
+			// Every volume of this instance already has this exact metadata
+			// applied on CNS, so no CNS call was made and there is nothing to
+			// persist. This is the case for the replay of all the instances
+			// when the syncer restarts.
+			log.Debugf("ReconcileCnsVolumeMetadata: Metadata of instance %q is already applied on CNS. "+
+				"Skipping update.", instance.Name)
+			return reconcile.Result{}, nil
+		}
+		if forceResync {
+			// The force resync request is served. Remove the annotation along
+			// with the status update.
+			delete(instance.Annotations, ForceResyncAnnotation)
 		}
 		// Successfully updated CNS.
 		msg := fmt.Sprintf("ReconcileCnsVolumeMetadata: Successfully updated entry in CNS for instance "+
@@ -305,7 +340,6 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 			instance.Spec.EntityName, instance.Spec.EntityType, instance.Spec.GuestClusterID)
 		recordEvent(ctx, r, instance, v1.EventTypeNormal, msg)
 		// Update instance.status fields on supervisor API server.
-		original := instance.DeepCopy()
 		if err = k8s.PatchObject(ctx, r.client, original, instance); err != nil {
 			msg := fmt.Sprintf("ReconcileCnsVolumeMetadata: Failed to patch status for %q. "+
 				"Err: %v. Requeueing request.", instance.Name, err)
@@ -318,6 +352,9 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 
 // updateCnsMetadata updates the volume entry on CNS.
 // If deleteFlag is true, metadata is deleted for the given instance.
+// If deleteFlag is false, the update is skipped for the volumes whose status
+// already records the fingerprint of the metadata to be applied, unless a force
+// resync is requested on the instance.
 // Returns true if all updates on CNS succeeded, otherwise return false.
 func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 	instance *cnsv1alpha1.CnsVolumeMetadata, deleteFlag bool, useSupervisorID bool) bool {
@@ -352,6 +389,9 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		entityReferences = append(entityReferences, cnsvsphere.CreateCnsKuberenetesEntityReference(
 			reference.EntityType, reference.EntityName, reference.Namespace, clusterID))
 	}
+
+	appliedHashes := getAppliedMetadataHashes(instance)
+	forceResync := isForceResyncRequested(instance)
 
 	var volumeStatus []*cnsv1alpha1.CnsVolumeMetadataVolumeStatus
 	success := true
@@ -395,6 +435,11 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		metadata := cnsvsphere.GetCnsKubernetesEntityMetaData(instance.Spec.EntityName, instance.Spec.Labels,
 			deleteFlag, string(instance.Spec.EntityType), instance.Spec.Namespace, instance.Spec.GuestClusterID,
 			[]cnstypes.CnsKubernetesEntityReference{entityReferences[index]})
+		// Labels are built from a map. Sort them so that the fingerprint of
+		// the update spec does not depend on the map iteration order.
+		sort.Slice(metadata.Labels, func(i, j int) bool {
+			return metadata.Labels[i].Key < metadata.Labels[j].Key
+		})
 		metadataList = append(metadataList, cnstypes.BaseCnsEntityMetadata(metadata))
 
 		vcConfig := r.configInfo.GetCfg().VirtualCenter[host]
@@ -411,6 +456,21 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 				EntityMetadata:        metadataList,
 			},
 		}
+		var metadataHash string
+		if !deleteFlag {
+			metadataHash, err = computeAppliedMetadataHash(updateSpec)
+			if err != nil {
+				// Not being able to compute the fingerprint only costs the
+				// optimization. Continue with the update.
+				log.Warnf("ReconcileCnsVolumeMetadata: Failed to compute metadata fingerprint for volume %q "+
+					"of instance %q. Err: %v", volume, instance.Name, err)
+			} else if !forceResync && appliedHashes[volume] == metadataHash {
+				log.Debugf("ReconcileCnsVolumeMetadata: Metadata of instance %q is already applied on CNS "+
+					"for volume %q. Skipping UpdateVolumeMetadata.", instance.Name, volume)
+				status.AppliedMetadataHash = metadataHash
+				continue
+			}
+		}
 		log.Debugf("ReconcileCnsVolumeMetadata: Calling UpdateVolumeMetadata for "+
 			"volume %q of instance %q with updateSpec: %+v", volume, instance.Name, spew.Sdump(updateSpec))
 		if err := r.volumeManager.UpdateVolumeMetadata(ctx, updateSpec); err != nil {
@@ -424,7 +484,11 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 				updateSpec.VolumeId.Id, err)
 			status.Updated = false
 			success = false
+			continue
 		}
+		// Record what was applied on CNS, so that the same metadata is not
+		// pushed again.
+		status.AppliedMetadataHash = metadataHash
 	}
 
 	// Modify status field of instance.
@@ -434,6 +498,52 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		instance.Status.VolumeStatus = append(instance.Status.VolumeStatus, *status)
 	}
 	return success
+}
+
+// isForceResyncRequested returns true if the instance carries the force resync
+// annotation.
+func isForceResyncRequested(instance *cnsv1alpha1.CnsVolumeMetadata) bool {
+	_, ok := instance.Annotations[ForceResyncAnnotation]
+	return ok
+}
+
+// isForceResyncNewlyRequested returns true if the force resync annotation was
+// added to the instance, or if its value was changed. It returns false when the
+// annotation is only carried over, so that the status patch of a failed resync
+// does not trigger another reconcile on top of the requeue.
+func isForceResyncNewlyRequested(oldObj, newObj *cnsv1alpha1.CnsVolumeMetadata) bool {
+	newVal, ok := newObj.Annotations[ForceResyncAnnotation]
+	if !ok {
+		return false
+	}
+	oldVal, ok := oldObj.Annotations[ForceResyncAnnotation]
+	return !ok || oldVal != newVal
+}
+
+// getAppliedMetadataHashes returns the fingerprint of the metadata applied on
+// CNS for each volume of the instance, as recorded in the instance status.
+// Volumes whose last update failed or has no fingerprint recorded are left out.
+func getAppliedMetadataHashes(instance *cnsv1alpha1.CnsVolumeMetadata) map[string]string {
+	appliedHashes := make(map[string]string)
+	for _, status := range instance.Status.VolumeStatus {
+		if status.Updated && status.AppliedMetadataHash != "" {
+			appliedHashes[status.VolumeName] = status.AppliedMetadataHash
+		}
+	}
+	return appliedHashes
+}
+
+// computeAppliedMetadataHash returns the fingerprint of the given update spec.
+// It covers everything that is sent to CNS for the volume: the volume ID, the
+// container cluster and the entity metadata. Labels in the entity metadata are
+// expected to be sorted by the caller.
+func computeAppliedMetadataHash(updateSpec *cnstypes.CnsVolumeMetadataUpdateSpec) (string, error) {
+	data, err := json.Marshal(updateSpec)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return appliedMetadataHashVersion + hex.EncodeToString(sum[:]), nil
 }
 
 // validateReconileRequest validates the fields of the request against the

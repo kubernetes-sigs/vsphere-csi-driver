@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	cnstypes "github.com/vmware/govmomi/cns/types"
+	vim25types "github.com/vmware/govmomi/vim25/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -292,4 +294,147 @@ func TestCnsVolumeMetadata_PatchErrorHandling(t *testing.T) {
 		assert.NoError(t, err)
 		assert.True(t, retrieved.Status.VolumeStatus[0].Updated)
 	})
+}
+
+// newTestUpdateSpec builds an update spec the way updateCnsMetadata does, with
+// the labels sorted by key.
+func newTestUpdateSpec(volumeID string, labels []vim25types.KeyValue, clusterDistribution string,
+	referredClusterID string) *cnstypes.CnsVolumeMetadataUpdateSpec {
+	metadata := &cnstypes.CnsKubernetesEntityMetadata{
+		CnsEntityMetadata: cnstypes.CnsEntityMetadata{
+			EntityName: "test-pvc",
+			Labels:     labels,
+			ClusterID:  "test-guest-cluster",
+		},
+		EntityType: string(cnstypes.CnsKubernetesEntityTypePVC),
+		Namespace:  "test-guest-namespace",
+		ReferredEntity: []cnstypes.CnsKubernetesEntityReference{
+			{
+				EntityType: string(cnstypes.CnsKubernetesEntityTypePV),
+				EntityName: "test-pv",
+				ClusterID:  referredClusterID,
+			},
+		},
+	}
+	cluster := cnstypes.CnsContainerCluster{
+		ClusterType:         string(cnstypes.CnsClusterTypeKubernetes),
+		ClusterId:           "test-guest-cluster",
+		VSphereUser:         "test-user",
+		ClusterFlavor:       string(cnstypes.CnsClusterFlavorGuest),
+		ClusterDistribution: clusterDistribution,
+	}
+	return &cnstypes.CnsVolumeMetadataUpdateSpec{
+		VolumeId: cnstypes.CnsVolumeId{Id: volumeID},
+		Metadata: cnstypes.CnsVolumeMetadata{
+			ContainerCluster:      cluster,
+			ContainerClusterArray: []cnstypes.CnsContainerCluster{cluster},
+			EntityMetadata:        []cnstypes.BaseCnsEntityMetadata{metadata},
+		},
+	}
+}
+
+func TestComputeAppliedMetadataHash(t *testing.T) {
+	labels := []vim25types.KeyValue{{Key: "app", Value: "db"}, {Key: "tier", Value: "backend"}}
+	baseHash, err := computeAppliedMetadataHash(newTestUpdateSpec("volume-1", labels, "TKGService", "test-guest-cluster"))
+	assert.NoError(t, err)
+	assert.Contains(t, baseHash, appliedMetadataHashVersion)
+
+	t.Run("Same spec gives the same hash", func(t *testing.T) {
+		sameLabels := []vim25types.KeyValue{{Key: "app", Value: "db"}, {Key: "tier", Value: "backend"}}
+		hash, err := computeAppliedMetadataHash(
+			newTestUpdateSpec("volume-1", sameLabels, "TKGService", "test-guest-cluster"))
+		assert.NoError(t, err)
+		assert.Equal(t, baseHash, hash)
+	})
+
+	changed := map[string]*cnstypes.CnsVolumeMetadataUpdateSpec{
+		"label value": newTestUpdateSpec("volume-1",
+			[]vim25types.KeyValue{{Key: "app", Value: "web"}, {Key: "tier", Value: "backend"}},
+			"TKGService", "test-guest-cluster"),
+		"label removed": newTestUpdateSpec("volume-1",
+			[]vim25types.KeyValue{{Key: "app", Value: "db"}}, "TKGService", "test-guest-cluster"),
+		"volume handle":        newTestUpdateSpec("volume-2", labels, "TKGService", "test-guest-cluster"),
+		"cluster distribution": newTestUpdateSpec("volume-1", labels, "", "test-guest-cluster"),
+		"referred cluster ID":  newTestUpdateSpec("volume-1", labels, "TKGService", "test-supervisor-id"),
+	}
+	for name, updateSpec := range changed {
+		t.Run("Change in "+name+" gives a different hash", func(t *testing.T) {
+			hash, err := computeAppliedMetadataHash(updateSpec)
+			assert.NoError(t, err)
+			assert.NotEqual(t, baseHash, hash)
+		})
+	}
+}
+
+func TestGetAppliedMetadataHashes(t *testing.T) {
+	instance := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		Status: cnsvolumemetadatav1alpha1.CnsVolumeMetadataStatus{
+			VolumeStatus: []cnsvolumemetadatav1alpha1.CnsVolumeMetadataVolumeStatus{
+				{VolumeName: "applied", Updated: true, AppliedMetadataHash: "v1:abc"},
+				// Last update failed. A stale hash must not be trusted.
+				{VolumeName: "failed", Updated: false, AppliedMetadataHash: "v1:def"},
+				// Updated by a controller that did not record the hash.
+				{VolumeName: "legacy", Updated: true},
+			},
+		},
+	}
+	assert.Equal(t, map[string]string{"applied": "v1:abc"}, getAppliedMetadataHashes(instance))
+	assert.Empty(t, getAppliedMetadataHashes(&cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}))
+}
+
+func TestForceResyncRequest(t *testing.T) {
+	withAnnotation := func(value string) *cnsvolumemetadatav1alpha1.CnsVolumeMetadata {
+		return &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{ForceResyncAnnotation: value}},
+		}
+	}
+	without := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}
+
+	assert.True(t, isForceResyncRequested(withAnnotation("")))
+	assert.False(t, isForceResyncRequested(without))
+
+	assert.True(t, isForceResyncNewlyRequested(without, withAnnotation("1")), "annotation added")
+	assert.True(t, isForceResyncNewlyRequested(withAnnotation("1"), withAnnotation("2")), "annotation value changed")
+	assert.False(t, isForceResyncNewlyRequested(withAnnotation("1"), withAnnotation("1")), "annotation carried over")
+	assert.False(t, isForceResyncNewlyRequested(withAnnotation("1"), without), "annotation removed")
+	assert.False(t, isForceResyncNewlyRequested(without, without), "annotation never set")
+}
+
+// TestCnsVolumeMetadata_PatchAppliedMetadataHash verifies that the status patch
+// built from a snapshot taken before the status is modified persists the applied
+// metadata hash and removes the force resync annotation.
+func TestCnsVolumeMetadata_PatchAppliedMetadataHash(t *testing.T) {
+	ctx := context.Background()
+	testScheme := runtime.NewScheme()
+	assert.NoError(t, cnsoperatorapis.AddToScheme(testScheme))
+
+	instance := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-volume",
+			Namespace:   "test-namespace",
+			Finalizers:  []string{cnsoperatortypes.CNSFinalizer},
+			Annotations: map[string]string{ForceResyncAnnotation: "true"},
+		},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			VolumeNames:    []string{"volume1"},
+			EntityType:     cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC,
+			GuestClusterID: "test-cluster",
+			EntityName:     "test-entity",
+		},
+	}
+	fakeClient := ctrlruntimefake.NewClientBuilder().WithScheme(testScheme).WithObjects(instance).Build()
+
+	original := instance.DeepCopy()
+	instance.Status.VolumeStatus = []cnsvolumemetadatav1alpha1.CnsVolumeMetadataVolumeStatus{
+		{VolumeName: "volume1", Updated: true, AppliedMetadataHash: "v1:abc"},
+	}
+	delete(instance.Annotations, ForceResyncAnnotation)
+	assert.NoError(t, k8s.PatchObject(ctx, fakeClient, original, instance))
+
+	updated := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}
+	assert.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "test-volume", Namespace: "test-namespace"},
+		updated))
+	assert.Equal(t, map[string]string{"volume1": "v1:abc"}, getAppliedMetadataHashes(updated))
+	assert.False(t, isForceResyncRequested(updated))
+	assert.Equal(t, []string{cnsoperatortypes.CNSFinalizer}, updated.Finalizers)
 }
