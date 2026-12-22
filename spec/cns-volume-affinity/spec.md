@@ -1,7 +1,6 @@
 <!-- markdownlint-disable -->
 # CNS volume zone and host affinity
 
-Jira: [CNAS-12457](https://vmw-jira.broadcom.net/browse/CNAS-12457).
 CNS API: the `affinity` field of `CnsVolumeMetadata` (govmomi `cnstypes.CnsVolumeAffinity`), vCenter 9.2 or later.
 
 | Term | Meaning |
@@ -216,11 +215,34 @@ CSI does not add affinity to the `CreateVolume` spec for dynamic provisioning: t
 2. For each block volume whose PV yields an affinity (§7.2), builds the part CNS lacks: the zones when CNS returns none, and the host when the PV yields one and CNS returns none. It never sends a value CNS already holds, and it does not replace a host CNS holds.
 3. Sends one `UpdateVolumeMetadata` per volume. The spec carries only the container cluster and the affinity, with no entity metadata, so the other full sync updates are not repeated.
 
-The pass keeps no state between cycles. It compares the PVs with what CNS returns in this cycle, so a volume whose update succeeds drops out of the next cycle and a volume whose update fails is sent again. As in the other full sync updates, there is no per-cycle cap and a failed update is logged and the pass goes on to the next volume. A `NotFound` fault on the call means the volume is gone and is not counted as a failure.
+The pass keeps no state between cycles. It compares the PVs with what CNS returns in this cycle, so a volume whose update succeeds drops out of the next cycle and a volume whose update fails is sent again. As in the other full sync updates, a failed update is logged and the pass goes on to the next volume. There is no per-cycle cap: with no state between cycles, a cap would let volumes that always fail use it up and starve the rest, and it would delay the first catch-up. A backfill that never catches up is caught by an alert instead (see Observability). A `NotFound` fault on the call means the volume is gone and is not counted as a failure.
 
-The specs come from a snapshot taken at the start of the cycle, and in the Workload flavor `UpdateVolumeMetadata` re-registers a volume that CNS reports as not registered. So each call holds the per-VC volume operations lock, the one PV deletion unregisters under, and first re-reads the PV from the lister. The volume is skipped if its PV is gone, is being deleted, no longer names the volume, or is Released with reclaim policy `Delete`. A volume unregistered while the pass runs is therefore never re-registered by it. The lock is taken per volume, so the pass never holds off PV deletion for long. PVs that are Released with reclaim policy `Delete` are also left out when the specs are built, as `pvUpdated` does.
+The specs come from a snapshot taken at the start of the cycle, and in the Workload flavor `UpdateVolumeMetadata` re-registers a volume that CNS reports as not registered. So each call holds the per-VC volume operations lock, the one PV deletion unregisters under, and first re-reads the PV from the API server. The volume is skipped if its PV is gone, is being deleted, no longer names the volume, or is Released with reclaim policy `Delete`. A volume unregistered while the pass runs is therefore never re-registered by it. The lock is taken per volume, so the pass never holds off PV deletion for long. PVs that are Released with reclaim policy `Delete` are also left out when the specs are built, as `pvUpdated` does.
 
-**Observability.** The `vsphere_cns_volume_affinity_pending{vc}` gauge reports how many volumes still need zones or a host after each cycle's comparison. It falls to zero once the backfill has caught up. Each cycle that sends updates logs one line with the number updated, failed and pending.
+**Observability.** The `vsphere_cns_volume_affinity_pending{vc}` gauge reports how many volumes still need zones or a host after each cycle's comparison. It is set before the updates are sent, so a cycle that updates every volume still reports them until the next cycle sets it to zero. Each cycle that sends updates logs one line with the number updated, failed, skipped and needed.
+
+**Alert.** A value that stays above zero across cycles means the backfill is not catching up. Every pending volume is then sent again in every cycle, and each send holds the volume operations lock. Recommended Prometheus rule, for operators to add to their monitoring (CSI does not install it):
+
+```yaml
+- alert: CnsVolumeAffinityBackfillStuck
+  expr: max by (vc) (vsphere_cns_volume_affinity_pending) > 0
+  for: 2h
+  labels:
+    severity: warning
+  annotations:
+    summary: "CNS volume affinity backfill is not catching up on {{ $labels.vc }}"
+    description: "{{ $value }} volume(s) still have no zones or host in CNS after several full sync cycles."
+```
+
+Two hours is four cycles at the 30-minute full sync interval, which is both the default and the maximum. A first catch-up that itself runs longer than that can also fire the alert, which then clears by itself. If one Prometheus scrapes several Supervisors, also group by the label that identifies the Supervisor.
+
+To find the cause, compare the counts in the syncer log line `affinity backfill updated ... volume(s)` over a few cycles:
+
+| Pattern | Likely cause |
+|---|---|
+| `updated` stays close to `needed` | CNS accepts the updates but does not return the affinity: vCenter does not persist it, or the client did not negotiate a CNS API version that has the field. |
+| `failed` stays above zero | CNS rejects the updates. The `failed to set affinity of volume` warnings give the error for each volume. |
+| `skipped` stays above zero | The PV could not be read from the API server, as the `skipping affinity of volume` warnings show, or it was deleted or replaced during the cycle. |
 
 ### 7.4 Tests
 
