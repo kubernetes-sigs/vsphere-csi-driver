@@ -241,6 +241,8 @@ type CnsVolumePolicySyncItemSpec struct {
 }
 
 // CnsVolumePolicySyncItemStatus is the outcome of one item.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.guestRequestedTime) || self.guestRequestedTime > timestamp('0001-01-01T00:00:00Z')",message="guestRequestedTime must be nonzero"
 type CnsVolumePolicySyncItemStatus struct {
 	State VolumeSyncState `json:"state"`
 	// Reason is a fixed CamelCase word from AllowedReasons for the state.
@@ -252,7 +254,9 @@ type CnsVolumePolicySyncItemStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
-	// GuestRequestedTime is when a VKS item entered AwaitingGuest. It drives guestTimeoutMinutes.
+	// GuestRequestedTime is when a VKS item entered AwaitingGuest, in UTC at second precision.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 	// +optional
 	GuestRequestedTime *metav1.Time `json:"guestRequestedTime,omitempty"`
 	// ModifyRequestedTime is when the change was requested. It drives modifyWaitMinutes.
@@ -287,11 +291,18 @@ const (
 	GuestSyncPhaseFailed GuestSyncPhase = "Failed"
 )
 
+// GuestFailureReason is a failure that pvCSI can report.
+//
+// +kubebuilder:validation:MaxLength=64
+// +kubebuilder:validation:Enum=Infeasible;StaleRequest;NoVACInGuest;AmbiguousVACInGuest;Attached;ModifyInProgress;GuestOptedOut;GuestWebhookDenied;QuotaExceeded;PatchFailed
+type GuestFailureReason string
+
 // GuestSyncStatus records the guest-side outcome and the identities and preconditions
 // frozen before the guest patch. A failure before preparation may omit those fields.
 //
 // +kubebuilder:validation:XValidation:rule="self.phase == 'Failed' || (has(self.pvUID) && has(self.pvcResourceVersion) && has(self.targetVAC) && has(self.targetVACUID))",message="Prepared and Applied require the guest PV UID, PVC resource version, target VAC and target VAC UID"
 // +kubebuilder:validation:XValidation:rule="(self.phase == 'Failed') == has(self.reason)",message="reason is required only for Failed"
+// +kubebuilder:validation:XValidation:rule="self.lastTransitionTime > timestamp('0001-01-01T00:00:00Z')",message="lastTransitionTime must be nonzero"
 type GuestSyncStatus struct {
 	Phase GuestSyncPhase `json:"phase"`
 	// PVUID is the UID of the PV bound to the guest PVC.
@@ -319,15 +330,15 @@ type GuestSyncStatus struct {
 	// +optional
 	TargetVACUID string `json:"targetVACUID,omitempty"`
 	// Reason is a GuestFailureReasons value.
-	// +kubebuilder:validation:Enum=Infeasible;StaleRequest;NoVACInGuest;AmbiguousVACInGuest;Attached;ModifyInProgress;GuestOptedOut;GuestWebhookDenied;QuotaExceeded;PatchFailed
-	// +kubebuilder:validation:MaxLength=64
 	// +optional
-	Reason string `json:"reason,omitempty"`
+	Reason GuestFailureReason `json:"reason,omitempty"`
 	// Message is a diagnostic from pvCSI, limited by TruncateMessage.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
-	// LastTransitionTime is when pvCSI entered the current guest phase.
+	// LastTransitionTime is when pvCSI entered the current guest phase, in UTC at second precision.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
 }
 

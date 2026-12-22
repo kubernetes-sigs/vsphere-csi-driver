@@ -2252,14 +2252,128 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 			_, err := h.reconcile("modify")
 			require.ErrorIs(t, err, errPatchIntentUpdate)
 			assert.Empty(t, patches, "do not patch or start another item before resolving the intent")
-			// Simulate a restart. Only the persisted start is visible to the new worker.
-			h.reconciler.pendingStart = nil
+			assert.NotEmpty(t, h.getSync("modify").Status.StartingItem)
 			_, err = h.reconcile("modify")
 			require.NoError(t, err)
 			assert.Equal(t, []string{"pvc-1", "pvc-2"}[:slots], patches)
 			assert.EqualValues(t, slots, h.getSync("modify").Status.Summary.InProgress)
 		})
 	}
+
+	t.Run("a delayed intent still reserves the only slot across restart", func(t *testing.T) {
+		h := newSweep(t, 1)
+		// The first recheck fails, so the old worker starts the second item.
+		h.volMgr.queryAsyncErrFor = "vol-1"
+		h.volMgr.queryAsyncErr = errors.New("CNS is unavailable for one volume")
+		var pending *policysyncv1alpha1.CnsVolumePolicySyncItem
+		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+				if ok && item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
+					pending = item.DeepCopy()
+					return apierrors.NewTimeoutError("intent is still in flight", 0)
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		_, err := h.reconcile("modify")
+		require.ErrorIs(t, err, errPatchIntentUpdate)
+		require.NotNil(t, pending)
+		require.Equal(t, "pvc-2", pending.Spec.PVCName)
+		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
+
+		// A new worker has no retry state. Now the first item is eligible and
+		// the reserved item fails recheck, but its original Update can still win.
+		h.reconciler = &Reconciler{
+			client: h.ctrlClient, apiReader: h.ctrlClient, volumeManager: h.volMgr,
+			k8sClient: h.k8sClient, patchPVC: h.reconciler.patchPVC, spcTracker: h.reconciler.spcTracker,
+			vmOperatorClient: h.vmClient, nowFunc: h.reconciler.nowFunc, statusUpdateThrottle: -1,
+		}
+		h.volMgr.queryAsyncErrFor = "vol-2"
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
+		require.NoError(t, h.ctrlClient.Update(ctx, pending))
+		h.volMgr.queryAsyncErr = nil
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
+		assert.Empty(t, h.getSync("modify").Status.StartingItem)
+		for name, want := range map[string]string{"pvc-1": "vac-a", "pvc-2": "vac-b"} {
+			pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName), name)
+		}
+	})
+
+	t.Run("definitive intent rejection fails the item and releases the slot", func(t *testing.T) {
+		h := newSweep(t, 1)
+		denials := 0
+		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+				if ok && item.Spec.PVCName == "pvc-1" && item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
+					denials++
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "cnsvolumepolicysyncitems"},
+						item.Name, errors.New("policy denies adding the annotation"))
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		for range 2 {
+			_, err := h.reconcile("modify")
+			require.NoError(t, err)
+		}
+		assert.Equal(t, 1, denials)
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.Failed)
+		for _, item := range h.listItems("modify-uid") {
+			pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace).Get(
+				ctx, item.Spec.PVCName, metav1.GetOptions{})
+			require.NoError(t, err)
+			if item.Spec.PVCName == "pvc-1" {
+				assert.Equal(t, policysyncv1alpha1.ReasonPatchFailed, item.Status.Reason)
+				assert.Contains(t, item.Status.Message, "policy denies")
+				assert.Equal(t, "vac-a", derefString(pvc.Spec.VolumeAttributesClassName))
+			} else {
+				assert.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, item.Status.State)
+				assert.Equal(t, "vac-b", derefString(pvc.Spec.VolumeAttributesClassName))
+			}
+		}
+	})
+
+	t.Run("a rejected retry cannot release a slot taken by a late intent", func(t *testing.T) {
+		h := newSweep(t, 1)
+		var pending *policysyncv1alpha1.CnsVolumePolicySyncItem
+		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+				if !ok || item.Spec.PVCName != "pvc-1" || item.Status.State != policysyncv1alpha1.VolumeSyncStateInProgress {
+					return c.Update(ctx, obj, opts...)
+				}
+				if pending == nil {
+					pending = item.DeepCopy()
+					return apierrors.NewTimeoutError("intent is still in flight", 0)
+				}
+				// The original update wins before the worker can mark the rejection Failed.
+				require.NoError(t, c.Update(ctx, pending))
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "cnsvolumepolicysyncitems"},
+					item.Name, errors.New("policy now denies the retry"))
+			},
+		})
+		_, err := h.reconcile("modify")
+		require.ErrorIs(t, err, errPatchIntentUpdate)
+		_, err = h.reconcile("modify")
+		require.True(t, apierrors.IsConflict(err), "expected a stale Planned version, got %v", err)
+		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
+		for name, want := range map[string]string{"pvc-1": "vac-b", "pvc-2": "vac-a"} {
+			pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName), name)
+		}
+	})
 
 	t.Run("an unconfirmed intent reserves its place while it can still commit", func(t *testing.T) {
 		h := newSweep(t, 2)
@@ -2276,7 +2390,7 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 		})
 		_, err := h.reconcile("modify")
 		require.ErrorIs(t, err, errPatchIntentUpdate)
-		require.NotNil(t, h.reconciler.pendingStart)
+		require.NotEmpty(t, h.getSync("modify").Status.StartingItem)
 		h.volMgr.queryAsyncErrFor = "vol-1"
 		h.volMgr.queryAsyncErr = errors.New("temporarily unable to recheck the reserved volume")
 		result, err := h.reconcile("modify")
@@ -2292,7 +2406,7 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 		_, err = h.reconcile("modify")
 		require.NoError(t, err)
 		assert.EqualValues(t, 2, h.getSync("modify").Status.Summary.InProgress)
-		assert.Nil(t, h.reconciler.pendingStart)
+		assert.Empty(t, h.getSync("modify").Status.StartingItem)
 	})
 
 	t.Run("live terminal item prevents recovery from a stale active item", func(t *testing.T) {

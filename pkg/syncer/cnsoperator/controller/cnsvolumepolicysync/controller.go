@@ -260,9 +260,8 @@ type Reconciler struct {
 	statusUpdateThrottle time.Duration
 	nowFunc              func() time.Time
 
-	// Only Reconcile accesses these fields, and the controller has one worker.
+	// Only Reconcile accesses these retries, and the controller has one worker.
 	itemRecheckRetries map[apitypes.UID]map[string]itemRecheckRetry
-	pendingStart       *pendingItemStart
 
 	mu                 sync.Mutex
 	watchedSweepUID    apitypes.UID
@@ -311,9 +310,6 @@ func (r *Reconciler) watchActivePVCs(
 
 func (r *Reconciler) cleanupSyncMemory(syncUID apitypes.UID) {
 	delete(r.itemRecheckRetries, syncUID)
-	if r.pendingStart != nil && r.pendingStart.sweepUID == syncUID {
-		r.pendingStart = nil
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.watchedSweepUID == syncUID {
@@ -656,6 +652,7 @@ func (r *Reconciler) failSweep(
 	updated := syncCR.DeepCopy()
 	now := metav1.NewTime(r.now())
 	updated.Status.Phase = policysyncv1alpha1.SyncPhaseFailed
+	updated.Status.StartingItem = ""
 	if updated.Status.StartTime == nil {
 		updated.Status.StartTime = &now
 	}
@@ -774,7 +771,9 @@ func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
 	return pvc
 }
 
-func (r *Reconciler) retireDeletingSweepItems(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
+func (r *Reconciler) retireDeletingSweepItems(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) error {
 	items, err := listItemsForSync(ctx, r.apiReader, syncCR)
 	if err != nil {
 		return err

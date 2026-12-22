@@ -142,8 +142,9 @@ spec:
                 properties:
                   lastTransitionTime:
                     description: LastTransitionTime is when pvCSI entered the current
-                      guest phase.
+                      guest phase, in UTC at second precision.
                     format: date-time
+                    pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
                     type: string
                   message:
                     description: Message is a diagnostic from pvCSI, limited by TruncateMessage.
@@ -210,6 +211,8 @@ spec:
                     && has(self.targetVAC) && has(self.targetVACUID))
                 - message: reason is required only for Failed
                   rule: (self.phase == 'Failed') == has(self.reason)
+                - message: lastTransitionTime must be nonzero
+                  rule: self.lastTransitionTime > timestamp('0001-01-01T00:00:00Z')
               guestPVCName:
                 maxLength: 253
                 type: string
@@ -219,9 +222,10 @@ spec:
                 maxLength: 63
                 type: string
               guestRequestedTime:
-                description: GuestRequestedTime is when a VKS item entered AwaitingGuest.
-                  It drives guestTimeoutMinutes.
+                description: GuestRequestedTime is when a VKS item entered AwaitingGuest,
+                  in UTC at second precision.
                 format: date-time
+                pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
                 type: string
               lastTransitionTime:
                 description: |-
@@ -273,6 +277,9 @@ spec:
             - lastTransitionTime
             - state
             type: object
+            x-kubernetes-validations:
+            - message: guestRequestedTime must be nonzero
+              rule: '!has(self.guestRequestedTime) || self.guestRequestedTime > timestamp(''0001-01-01T00:00:00Z'')'
         required:
         - spec
         - status

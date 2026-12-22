@@ -302,6 +302,9 @@ func TestCnsVolumePolicySyncNameRule(t *testing.T) {
 
 func TestCnsVolumePolicySyncStatusSchema(t *testing.T) {
 	status := rootSchema(loadSyncCRD(t)).Properties["status"]
+	require.NotNil(t, status.Properties["startingItem"].MaxLength)
+	assert.EqualValues(t, 253, *status.Properties["startingItem"].MaxLength)
+	assert.NotContains(t, status.Required, "startingItem")
 
 	// Status is bounded: per-volume data lives in the items, never here.
 	clusters := status.Properties["guestClusters"]
@@ -360,6 +363,16 @@ func TestGuestSyncStatusSchema(t *testing.T) {
 	assert.NotContains(t, status.Properties, "hintWrittenTime")
 	assert.Equal(t, "date-time", status.Properties["guestRequestedTime"].Format)
 	assert.Equal(t, "date-time", guest.Properties["lastTransitionTime"].Format)
+	for _, field := range []apiextensionsv1.JSONSchemaProps{
+		status.Properties["guestRequestedTime"], guest.Properties["lastTransitionTime"],
+	} {
+		assert.Regexp(t, field.Pattern, "2026-12-21T11:12:13Z")
+		assert.NotRegexp(t, field.Pattern, "2026-12-21t11:12:13z")
+		assert.NotRegexp(t, field.Pattern, "2026-12-21T11:12:13.777Z")
+	}
+	assert.Contains(t, celRules(guest), "self.lastTransitionTime > timestamp('0001-01-01T00:00:00Z')")
+	assert.Contains(t, celRules(status),
+		"!has(self.guestRequestedTime) || self.guestRequestedTime > timestamp('0001-01-01T00:00:00Z')")
 	for _, check := range []struct {
 		field apiextensionsv1.JSONSchemaProps
 		min   int64

@@ -56,6 +56,60 @@ func retirementItem(sweep *policysyncv1alpha1.CnsVolumePolicySync, name string,
 	}
 }
 
+func TestListItemsForSyncPagesAndOrphans(t *testing.T) {
+	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
+		ObjectMeta: metav1.ObjectMeta{Name: "sweep", UID: "sweep-uid"},
+	}
+	owned := retirementItem(sweep, "owned", policysyncv1alpha1.VolumeSyncStateInProgress)
+	h := newTestHarness(t, nil, []client.Object{sweep, owned}, nil)
+	orphan := retirementItem(sweep, "orphan", policysyncv1alpha1.VolumeSyncStatePlanned)
+	orphan.Spec.PVCUID = "second-uid"
+	orphan.Name = policysyncv1alpha1.ItemName(string(sweep.UID), orphan.Spec.PVCUID)
+	unrelated := orphan.DeepCopy()
+	unrelated.Name = "copied-label-and-spec"
+	expired := apierrors.NewResourceExpired("snapshot expired")
+	failLastPage := true
+	reader := interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			require.EqualValues(t, itemListPageSize, options.Limit)
+			require.Equal(t, policysyncv1alpha1.LabelSyncUID+"="+string(sweep.UID), options.LabelSelector.String())
+			page := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItemList)
+			switch options.Continue {
+			case "":
+				page.Items = []policysyncv1alpha1.CnsVolumePolicySyncItem{*owned}
+				page.Continue = "empty"
+			case "empty":
+				page.Continue = "last"
+			case "last":
+				if failLastPage {
+					return expired
+				}
+				page.Items = []policysyncv1alpha1.CnsVolumePolicySyncItem{*orphan, *unrelated}
+			default:
+				t.Fatalf("unexpected continue token %q", options.Continue)
+			}
+			return nil
+		},
+	})
+	items, err := listItemsForSync(t.Context(), reader, sweep)
+	require.ErrorIs(t, err, expired)
+	assert.Nil(t, items)
+
+	failLastPage = false
+	items, err = listItemsForSync(t.Context(), reader, sweep)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, owned.Name, items[0].Name)
+	now := metav1.Now()
+	sweep.DeletionTimestamp = &now
+	items, err = listItemsForSync(t.Context(), reader, sweep)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, orphan.Name, items[1].Name)
+	assert.False(t, itemBelongsToSweep(orphan, sweep))
+}
+
 func TestSweepDeletionRetiresOwnedItemsBeforeNextSweep(t *testing.T) {
 	ctx := t.Context()
 	now := metav1.Now()
@@ -92,7 +146,8 @@ func TestSweepDeletionRetiresOwnedItemsBeforeNextSweep(t *testing.T) {
 	}
 	pvc, _ := makeBoundPair("ns-a", "pvc", "claim-uid", "pv", "vol", "vac-a")
 	pvc.Annotations = map[string]string{"example.com/keep": "value"}
-	h := newTestHarness(t, []runtime.Object{pvc}, []client.Object{sweep, next, planned, awaiting, started, done, foreign}, nil)
+	objects := []client.Object{sweep, next, planned, awaiting, started, done, foreign}
+	h := newTestHarness(t, []runtime.Object{pvc}, objects, nil)
 
 	// Another item writer can win a race. Leave the sweep deleting until the
 	// next reconcile can retire all outstanding items.

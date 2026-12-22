@@ -35,6 +35,7 @@ import (
 
 const (
 	maxGuestClusterRefs            = 256
+	itemListPageSize               = 500
 	defaultStatusUpdateThrottle    = 5 * time.Second
 	cacheLagCompletionRequeue      = 1 * time.Second
 	eventReasonPolicySyncRequested = "PolicySyncRequested"
@@ -53,18 +54,45 @@ func listItemsForSync(
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	itemList := &policysyncv1alpha1.CnsVolumePolicySyncItemList{}
-	if err := reader.List(ctx, itemList,
-		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}); err != nil {
-		return nil, err
+	selector := client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}
+	// Dry runs can use the controller-runtime cache, which cannot follow continue tokens.
+	limit := client.Limit(itemListPageSize)
+	if syncCR.Spec.DryRun {
+		limit = 0
 	}
-	items := itemList.Items[:0]
-	for i := range itemList.Items {
-		if itemBelongsToSweep(&itemList.Items[i], syncCR) {
-			items = append(items, itemList.Items[i])
+	var items []policysyncv1alpha1.CnsVolumePolicySyncItem
+	var token client.Continue
+	for {
+		page := &policysyncv1alpha1.CnsVolumePolicySyncItemList{}
+		if err := reader.List(ctx, page, selector, limit, token); err != nil {
+			// Never infer loss or allocate slots from a partial snapshot.
+			return nil, err
 		}
+		if token == "" {
+			items = page.Items[:0]
+		}
+		for i := range page.Items {
+			item := &page.Items[i]
+			if itemBelongsToSweep(item, syncCR) || orphanForRetirement(item, syncCR) {
+				items = append(items, *item)
+			}
+		}
+		if page.Continue == "" {
+			return items, nil
+		}
+		token = client.Continue(page.Continue)
 	}
-	return items, nil
+}
+
+// Orphan propagation can strip the owner before the sweep finalizer runs.
+// Only retirement may use the immutable sweep identity and deterministic name
+// in place of a controller reference. Never use this check to authorize a patch.
+func orphanForRetirement(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) bool {
+	return !syncCR.DeletionTimestamp.IsZero() && len(item.OwnerReferences) == 0 &&
+		item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
+		item.Name == policysyncv1alpha1.ItemName(item.Spec.SyncUID, item.Spec.PVCUID)
 }
 
 func itemBelongsToSweep(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
@@ -287,6 +315,16 @@ func (r *Reconciler) syncParentStatus(
 	updated.Status.Summary = summary
 	updated.Status.GuestClusters = guestClusters
 	updated.Status.GuestClustersTruncated = truncated
+	// The reservation matters only until the item update is visible. Clear it
+	// together with the next summary write, preserving it during a recheck retry.
+	if name := updated.Status.StartingItem; name != "" {
+		for i := range items {
+			if items[i].Name == name && items[i].Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
+				updated.Status.StartingItem = ""
+				break
+			}
+		}
+	}
 
 	scanComplete := meta.IsStatusConditionTrue(updated.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
 

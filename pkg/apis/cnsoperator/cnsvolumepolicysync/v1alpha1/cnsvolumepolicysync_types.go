@@ -217,6 +217,12 @@ type GuestClusterRef struct {
 type CnsVolumePolicySyncStatus struct {
 	// +optional
 	Phase SyncPhase `json:"phase,omitempty"`
+	// StartingItem is the UID-derived item name reserved by the serialized worker
+	// before changing Planned to InProgress. While that item is still Planned,
+	// a previous worker's update may still commit. Otherwise its state is authoritative.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	StartingItem string `json:"startingItem,omitempty"`
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 	// +optional

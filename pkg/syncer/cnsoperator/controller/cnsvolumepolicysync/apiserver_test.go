@@ -19,7 +19,6 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -33,9 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/clientcmd"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,25 +60,14 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, env.Stop()) })
 
 	ctx := t.Context()
-	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-	require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
-		Clusters: map[string]*clientcmdapi.Cluster{
-			"test": {Server: cfg.Host, CertificateAuthorityData: cfg.CAData},
-		},
-		AuthInfos: map[string]*clientcmdapi.AuthInfo{
-			"admin": {ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData},
-		},
-		Contexts: map[string]*clientcmdapi.Context{
-			"test": {Cluster: "test", AuthInfo: "admin"},
-		},
-		CurrentContext: "test",
-	}, kubeconfig))
-	t.Setenv("KUBECONFIG", kubeconfig)
+	// All writes must use envtest even if the process has an explicit --kubeconfig.
+	crds, err := apiextensionsclient.NewForConfig(cfg)
+	require.NoError(t, err)
 	install := func(t *testing.T) {
 		t.Helper()
-		require.NoError(t, k8s.CreateOrUpdateCustomResourceDefinitionFromManifest(ctx, crdconfig.EmbedCnsVolumePolicySyncCRFile,
+		require.NoError(t, k8s.CreateOrUpdateCRDWithClient(ctx, crds, crdconfig.EmbedCnsVolumePolicySyncCRFile,
 			crdconfig.EmbedCnsVolumePolicySyncCRFileName))
-		require.NoError(t, k8s.CreateOrUpdateCustomResourceDefinitionFromManifest(ctx, crdconfig.EmbedCnsVolumePolicySyncItemCRFile,
+		require.NoError(t, k8s.CreateOrUpdateCRDWithClient(ctx, crds, crdconfig.EmbedCnsVolumePolicySyncItemCRFile,
 			crdconfig.EmbedCnsVolumePolicySyncItemCRFileName))
 	}
 	install(t)
@@ -106,9 +93,20 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	require.NoError(t, api.Status().Update(ctx, sweep))
 
 	t.Run("upgrade preserves stored items", func(t *testing.T) {
-		crds, err := apiextensionsclient.NewForConfig(cfg)
-		require.NoError(t, err)
 		extensions := crds.ApiextensionsV1().CustomResourceDefinitions()
+		parent, err := extensions.Get(ctx, apis.CnsVolumePolicySyncPlural+"."+apis.GroupName, metav1.GetOptions{})
+		require.NoError(t, err)
+		delete(parent.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"].Properties, "startingItem")
+		_, err = extensions.Update(ctx, parent, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		// An older CRD can accept the status patch while silently pruning the reservation.
+		r := &Reconciler{client: client.NewDryRunClient(api)}
+		planned := retirementItem(sweep, "planned", policysyncv1alpha1.VolumeSyncStatePlanned)
+		require.Eventually(t, func() bool {
+			err := r.reserveStart(ctx, sweep.DeepCopy(), planned)
+			return err != nil && strings.Contains(err.Error(), "did not persist the reservation")
+		}, 5*time.Second, 50*time.Millisecond)
+
 		before, err := extensions.Get(ctx, apis.CnsVolumePolicySyncItemPlural+"."+apis.GroupName,
 			metav1.GetOptions{})
 		require.NoError(t, err)
@@ -117,8 +115,13 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		specFields, statusFields := root.Properties["spec"].Properties, root.Properties["status"].Properties
 		delete(specFields, "guestPVCUID")
 		delete(statusFields, "guest")
-		statusFields["hintWrittenTime"] = statusFields["guestRequestedTime"]
+		legacyTime := statusFields["guestRequestedTime"]
+		legacyTime.Pattern = ""
+		statusFields["hintWrittenTime"] = legacyTime
 		delete(statusFields, "guestRequestedTime")
+		status := root.Properties["status"]
+		status.XValidations = nil
+		root.Properties["status"] = status
 		root.XValidations = nil
 		_, err = extensions.Update(ctx, before, metav1.UpdateOptions{})
 		require.NoError(t, err)
@@ -128,6 +131,9 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		require.NoError(t, controllerutil.SetControllerReference(sweep, legacy, scheme))
 		require.NoError(t, api.Create(ctx, legacy))
 		install(t)
+		require.Eventually(t, func() bool {
+			return r.reserveStart(ctx, sweep.DeepCopy(), planned) == nil
+		}, 5*time.Second, 50*time.Millisecond)
 		var got policysyncv1alpha1.CnsVolumePolicySyncItem
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(legacy), &got))
 		assert.Equal(t, legacy.UID, got.UID)
@@ -137,7 +143,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	})
 
 	awaiting := retirementItem(sweep, "awaiting", policysyncv1alpha1.VolumeSyncStateAwaitingGuest)
-	awaiting.Spec.GuestCluster, awaiting.Spec.GuestClusterID, awaiting.Spec.GuestPVCUID = "guest", "cluster-uid", "guest-pvc-uid"
+	awaiting.Spec.GuestCluster, awaiting.Spec.GuestClusterID = "guest", "cluster-uid"
+	awaiting.Spec.GuestPVCUID = "guest-pvc-uid"
 	awaiting.Status.GuestRequestedTime = &now
 	prepared := policysyncv1alpha1.GuestSyncStatus{
 		Phase: policysyncv1alpha1.GuestSyncPhasePrepared,
@@ -147,19 +154,45 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	awaiting.Status.Guest = &prepared
 	require.NoError(t, controllerutil.SetControllerReference(sweep, awaiting, scheme))
 
+	// Established can predate the new schema. Probe an invalid request that the old schema accepted.
+	require.Eventually(t, func() bool {
+		probe := awaiting.DeepCopy()
+		probe.Spec.GuestPVCUID = ""
+		return apierrors.IsInvalid(api.Create(ctx, probe, client.DryRunAll))
+	}, 5*time.Second, 50*time.Millisecond)
+
+	t.Run("raw guest timestamps survive typed updates", func(t *testing.T) {
+		// A typed request would serialize a zero time as null and normalize the other timestamps.
+		for _, path := range [][]string{{"status", "guestRequestedTime"}, {"status", "guest", "lastTransitionTime"}} {
+			for _, stamp := range []string{
+				"0001-01-01T00:00:00Z", "2026-12-21t11:12:13z", "2026-12-21T11:12:13.777Z", "2026-12-21T11:12:13Z",
+			} {
+				raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(awaiting)
+				require.NoError(t, err)
+				probe := &unstructured.Unstructured{Object: raw}
+				probe.SetGroupVersionKind(apis.SchemeGroupVersion.WithKind("CnsVolumePolicySyncItem"))
+				require.NoError(t, unstructured.SetNestedField(raw, stamp, path...))
+				err = api.Create(ctx, probe, client.DryRunAll)
+				if stamp == "2026-12-21T11:12:13Z" {
+					require.NoError(t, err)
+				} else {
+					assert.Truef(t, apierrors.IsInvalid(err), "expected rejection for %s at %v, got %v", stamp, path, err)
+				}
+			}
+		}
+	})
+
+	stored := awaiting.DeepCopy()
+	require.NoError(t, api.Create(ctx, stored))
 	t.Run("guest schema and atomic state writes", func(t *testing.T) {
-		// An existing CRD can report Established while the API server is still
-		// switching validation to the new schema.
-		require.Eventually(t, func() bool {
-			probe := awaiting.DeepCopy()
-			return api.Create(ctx, probe, client.DryRunAll) == nil && probe.Status.Guest != nil
-		}, 5*time.Second, 50*time.Millisecond)
 		for _, tc := range []struct {
 			name   string
 			change func(*policysyncv1alpha1.CnsVolumePolicySyncItem)
 		}{
 			{"missing-guest-pvc-uid", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) { item.Spec.GuestPVCUID = "" }},
-			{"missing-guest-request-time", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) { item.Status.GuestRequestedTime = nil }},
+			{"missing-guest-request-time", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
+				item.Status.GuestRequestedTime = nil
+			}},
 			{"missing-phase-time", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
 				item.Status.Guest.LastTransitionTime = metav1.Time{}
 			}},
@@ -187,13 +220,11 @@ func TestPolicySyncAPIServer(t *testing.T) {
 			})
 		}
 
-		require.NoError(t, api.Create(ctx, awaiting))
-		require.NotNil(t, awaiting.Status.Guest, "guest fields were pruned")
-		assert.True(t, equality.Semantic.DeepEqual(prepared, *awaiting.Status.Guest))
-		original := awaiting.DeepCopy()
-		awaiting.Spec.GuestPVCUID = "replacement"
-		assert.True(t, apierrors.IsInvalid(api.Update(ctx, awaiting)))
-		*awaiting = *original
+		require.NotNil(t, stored.Status.Guest, "guest fields were pruned")
+		assert.True(t, equality.Semantic.DeepEqual(prepared, *stored.Status.Guest))
+		replacement := stored.DeepCopy()
+		replacement.Spec.GuestPVCUID = "replacement"
+		assert.True(t, apierrors.IsInvalid(api.Update(ctx, replacement)))
 		asUnstructured := &unstructured.Unstructured{}
 		asUnstructured.SetGroupVersionKind(apis.SchemeGroupVersion.WithKind("CnsVolumePolicySyncItem"))
 		asUnstructured.SetNamespace(awaiting.Namespace)
@@ -205,7 +236,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 			early := retirementItem(sweep, "early-"+strings.ToLower(reason), policysyncv1alpha1.VolumeSyncStateFailed)
 			early.Status.Reason = reason
 			early.Status.Guest = &policysyncv1alpha1.GuestSyncStatus{
-				Phase: policysyncv1alpha1.GuestSyncPhaseFailed, Reason: reason, LastTransitionTime: now,
+				Phase: policysyncv1alpha1.GuestSyncPhaseFailed, Reason: policysyncv1alpha1.GuestFailureReason(reason),
+				LastTransitionTime: now,
 			}
 			require.NoError(t, api.Create(ctx, early))
 			require.NoError(t, api.Delete(ctx, early))
@@ -247,6 +279,57 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.Equal(t, pvc.Labels, updated.Labels)
 	})
 
+	t.Run("a late reservation cannot overwrite the next start", func(t *testing.T) {
+		r := &Reconciler{client: api, apiReader: api}
+		stale := sweep.DeepCopy()
+		first := retirementItem(sweep, "first", policysyncv1alpha1.VolumeSyncStatePlanned)
+		second := retirementItem(sweep, "second", policysyncv1alpha1.VolumeSyncStatePlanned)
+		require.NoError(t, r.reserveStart(ctx, sweep, first))
+		require.ErrorIs(t, r.reserveStart(ctx, stale, second), errSweepStopped)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(sweep), sweep))
+		assert.Equal(t, first.Name, sweep.Status.StartingItem)
+		assert.Equal(t, policysyncv1alpha1.SyncPhaseModifying, sweep.Status.Phase)
+		assert.EqualValues(t, 1, sweep.Status.Summary.Scanned)
+		sweep.Status.StartingItem = ""
+		require.NoError(t, api.Status().Update(ctx, sweep))
+	})
+
+	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
+		parent := &policysyncv1alpha1.CnsVolumePolicySync{
+			ObjectMeta: metav1.ObjectMeta{Name: "orphan", Finalizers: sweep.Finalizers},
+			Spec:       sweep.Spec,
+		}
+		require.NoError(t, api.Create(ctx, parent))
+		parent.Status = sweep.Status
+		require.NoError(t, api.Status().Update(ctx, parent))
+		item := awaiting.DeepCopy()
+		item.Spec.SyncName, item.Spec.SyncUID = parent.Name, string(parent.UID)
+		item.Name = policysyncv1alpha1.ItemName(item.Spec.SyncUID, item.Spec.PVCUID)
+		item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+		item.OwnerReferences = nil
+		require.NoError(t, controllerutil.SetControllerReference(parent, item, scheme))
+		require.NoError(t, api.Create(ctx, item))
+		require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
+
+		// envtest has no garbage collector. Simulate its two writes before the CSI worker runs.
+		key := client.ObjectKeyFromObject(parent)
+		require.NoError(t, api.Get(ctx, key, parent))
+		require.Contains(t, parent.Finalizers, metav1.FinalizerOrphanDependents)
+		item.OwnerReferences = nil
+		require.NoError(t, api.Update(ctx, item))
+		controllerutil.RemoveFinalizer(parent, metav1.FinalizerOrphanDependents)
+		require.NoError(t, api.Update(ctx, parent))
+
+		r := &Reconciler{client: api, apiReader: api}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.True(t, apierrors.IsNotFound(api.Get(ctx, key, parent)))
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
 	t.Run("deletion event retires request and removes finalizer", func(t *testing.T) {
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
 		require.NoError(t, err)
@@ -277,7 +360,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		}
 		require.NoError(t, api.Delete(ctx, sweep, client.PropagationPolicy(metav1.DeletePropagationBackground)))
 		require.Eventually(t, func() bool {
-			return apierrors.IsNotFound(api.Get(ctx, client.ObjectKeyFromObject(sweep), &policysyncv1alpha1.CnsVolumePolicySync{}))
+			var current policysyncv1alpha1.CnsVolumePolicySync
+			return apierrors.IsNotFound(api.Get(ctx, client.ObjectKeyFromObject(sweep), &current))
 		}, 10*time.Second, 50*time.Millisecond)
 		// envtest has no garbage collector, so the retired item is still observable.
 		var retired policysyncv1alpha1.CnsVolumePolicySyncItem

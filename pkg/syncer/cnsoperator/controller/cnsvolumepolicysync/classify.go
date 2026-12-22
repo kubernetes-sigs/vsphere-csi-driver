@@ -45,8 +45,7 @@ type classifyInput struct {
 	coveringSPC      string
 	hasMigrationPair bool
 	policies         *policySnapshot
-	// allowVKSPath controls whether VKS-backed PVCs are Planned (true, PR 4) or Skipped with
-	// ReasonGuestClusterUnavailable (false, PR 2).
+	// VKS-backed PVCs stay Skipped with ReasonGuestClusterUnavailable until guest sync is enabled.
 	allowVKSPath bool
 }
 
