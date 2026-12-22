@@ -121,10 +121,10 @@ func detectVKSBackedPVC(pvc *corev1.PersistentVolumeClaim) guestPVCInfo {
 	return info
 }
 
-// isVKSNodeOrBootDiskPVC reports whether pvc is owned by a VirtualMachine or VSphereMachine
+// IsVKSNodeOrBootDiskPVC reports whether pvc is owned by a VirtualMachine or VSphereMachine
 // (a VKS node disk or VM boot disk). Such PVCs are excluded from policy sync and are not counted
 // as guest workload PVCs.
-func isVKSNodeOrBootDiskPVC(pvc *corev1.PersistentVolumeClaim) bool {
+func IsVKSNodeOrBootDiskPVC(pvc *corev1.PersistentVolumeClaim) bool {
 	if pvc == nil {
 		return false
 	}

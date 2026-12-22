@@ -186,6 +186,27 @@ func IsBlocking(value string) bool {
 	return v.Mode.IsDependent() && !v.VKSNode
 }
 
+// IsPendingIndependentMode returns true if the PVC annotations show a disk attached to a
+// VKS node VM in dependent persistent mode, so the disk has not moved to independent
+// persistent yet. Both the batch attachment keys (usedby-vm-*) and the legacy attachment
+// keys (usedby-legacy-*) are checked. A value that is empty or cannot be parsed does not
+// count, because the mode of that attachment is not known.
+func IsPendingIndependentMode(annotations map[string]string) bool {
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, UsedByVMPrefix) && !strings.HasPrefix(key, UsedByLegacyPrefix) {
+			continue
+		}
+		parsed, err := ParseValue(value)
+		if err != nil {
+			continue
+		}
+		if parsed.VKSNode {
+			return true
+		}
+	}
+	return false
+}
+
 // Decision is the outcome of Decide.
 type Decision int
 

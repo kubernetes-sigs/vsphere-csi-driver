@@ -251,3 +251,38 @@ func TestKeyLengthLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestIsPendingIndependentMode(t *testing.T) {
+	const (
+		vmKeyA    = UsedByVMPrefix + "uuid-a"
+		vmKeyB    = UsedByVMPrefix + "uuid-b"
+		legacyKey = UsedByLegacyPrefix + "bios-a"
+	)
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        bool
+	}{
+		{"no annotations", nil, false},
+		{"vks node batch attach", map[string]string{vmKeyA: "dependent_persistent,vks-node"}, true},
+		{"vks node legacy attach", map[string]string{legacyKey: "dependent_persistent,vks-node"}, true},
+		{"already independent persistent", map[string]string{vmKeyA: "independent_persistent"}, false},
+		{"dependent on a VM that is not a VKS node", map[string]string{vmKeyA: "dependent_persistent"}, false},
+		{"dependent nonpersistent", map[string]string{vmKeyA: "dependent_nonpersistent"}, false},
+		{"legacy attach on a VM that is not a VKS node", map[string]string{legacyKey: "dependent_persistent"}, false},
+		{"empty value, mode unknown", map[string]string{vmKeyA: ""}, false},
+		{"value that cannot be parsed", map[string]string{vmKeyA: "vks-node"}, false},
+		{"vks-node on a mode that does not allow it", map[string]string{vmKeyA: "independent_persistent,vks-node"}, false},
+		{"one independent and one vks node attach",
+			map[string]string{vmKeyA: "independent_persistent", vmKeyB: "dependent_persistent,vks-node"}, true},
+		{"vks-node value under another key", map[string]string{"example.com/note": "dependent_persistent,vks-node"}, false},
+		{"snapshot marker", map[string]string{SnapshottingPrefix + "snapcontent-1": ""}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPendingIndependentMode(tc.annotations); got != tc.want {
+				t.Errorf("IsPendingIndependentMode(%v) = %v, want %v", tc.annotations, got, tc.want)
+			}
+		})
+	}
+}

@@ -48,6 +48,7 @@ import (
 	cnsvolumemetadatav1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
 	cnsoperatorconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/config"
 	wcpcapapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/wcpcapabilities"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	commonconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -64,6 +65,7 @@ import (
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/controller"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/controller/attachbackfill"
 )
 
 var (
@@ -294,12 +296,28 @@ func InitCnsOperator(ctx context.Context, clusterFlavor cnstypes.CnsClusterFlavo
 			// This handles cases where CnsNodeVMBatchAttachment CRs are deleted before
 			// removing finalizers from their associated PVCs.
 			log.Info("Starting go routine to cleanup orphaned PVC finalizers from batch attach.")
+
+			// The same routine counts the PVCs that have not moved to independent persistent mode
+			// yet, once the attach-state backfill is done. Both settings are read once at startup.
+			countPendingMode := attachbackfill.IsFeatureOn(ctx)
+			var backfillDone backfillDoneChecker
+			if countPendingMode {
+				coreClient, clientErr := newForConfig(restConfig)
+				if clientErr != nil {
+					log.Errorf("failed to create the core API client. Not counting PVCs that have not moved "+
+						"to independent persistent mode. Err: %+v", clientErr)
+					countPendingMode = false
+				} else {
+					backfillDone = attachintent.NewBackfillDoneReader(coreClient, commonconfig.GetCSINamespace())
+				}
+			}
 			go func() {
 				for {
 					ctx, log = logger.GetNewContextWithLogger()
 					log.Info("Triggering PVC finalizer cleanup routine")
 					cleanupOrphanedBatchAttachPVCs(ctx, *restConfig)
 					log.Info("Completed PVC finalizer cleanup")
+					countPendingIndependentModePVCs(ctx, countPendingMode, backfillDone)
 					for i := 1; i <= cnsOperator.configInfo.GetCfg().Global.CnsPVCProtectionCleanupIntervalInMin; i++ {
 						time.Sleep(1 * time.Minute)
 					}

@@ -131,7 +131,7 @@ func classifyPVC(in classifyInput) classifyResult {
 
 	// 5. Owned by VirtualMachine or VSphereMachine (VKS node disk or VM boot disk).
 	// Intentionally omits guest cluster fields: node and boot disks are not guest workload PVCs.
-	if isVKSNodeOrBootDiskPVC(in.pvc) {
+	if IsVKSNodeOrBootDiskPVC(in.pvc) {
 		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
 		res.reason = policysyncv1alpha1.ReasonVKSNodeVolume
 		res.message = "PVC is owned by a VirtualMachine or VSphereMachine (node or boot disk)"

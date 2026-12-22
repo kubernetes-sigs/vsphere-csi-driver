@@ -523,3 +523,76 @@ func TestCleanupPVCs(t *testing.T) {
 		})
 	})
 }
+
+// fakeBackfillDone is a backfillDoneChecker with a fixed answer.
+type fakeBackfillDone struct {
+	done bool
+}
+
+func (f fakeBackfillDone) IsDone(context.Context) bool { return f.done }
+
+func TestCountPendingIndependentModePVCs(t *testing.T) {
+	coUtilOrig := commonco.ContainerOrchestratorUtility
+	publishOrig := publishPendingIndependentMode
+	defer func() {
+		commonco.ContainerOrchestratorUtility = coUtilOrig
+		publishPendingIndependentMode = publishOrig
+	}()
+
+	const (
+		vmKeyA    = attachintent.UsedByVMPrefix + "uuid-a"
+		vmKeyB    = attachintent.UsedByVMPrefix + "uuid-b"
+		legacyKey = attachintent.UsedByLegacyPrefix + "bios-a"
+		vksNode   = "dependent_persistent,vks-node"
+	)
+	pvcWith := func(name string, annotations map[string]string) *corev1.PersistentVolumeClaim {
+		pvc := createTestPVC(name, "ns1", false)
+		pvc.Annotations = annotations
+		return pvc
+	}
+	pvcs := []*corev1.PersistentVolumeClaim{
+		pvcWith("moved", map[string]string{vmKeyA: "independent_persistent"}),
+		pvcWith("pending-batch", map[string]string{vmKeyA: vksNode}),
+		pvcWith("pending-legacy", map[string]string{legacyKey: vksNode}),
+		// Attached to two VKS nodes: counted once.
+		pvcWith("pending-shared", map[string]string{vmKeyA: vksNode, vmKeyB: vksNode}),
+		pvcWith("not-attached", nil),
+		pvcWith("other-vm", map[string]string{vmKeyA: "dependent_persistent"}),
+	}
+
+	for _, kind := range []string{"VirtualMachine", "VSphereMachine"} {
+		node := pvcWith("node-disk-"+kind, map[string]string{vmKeyA: vksNode})
+		node.OwnerReferences = []metav1.OwnerReference{{Kind: kind, Name: "node"}}
+		pvcs = append(pvcs, node)
+	}
+
+	tests := []struct {
+		name      string
+		enabled   bool
+		backfill  backfillDoneChecker
+		wantCount int
+		wantCalls int
+	}{
+		{"published when enabled and backfill done", true, fakeBackfillDone{done: true}, 3, 1},
+		{"not published before the backfill is done", true, fakeBackfillDone{done: false}, 0, 0},
+		{"not published when the feature is off", false, fakeBackfillDone{done: true}, 0, 0},
+		{"not published without a backfill checker", true, nil, 0, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeOrch := &unittestcommon.FakeK8SOrchestrator{}
+			fakeOrch.SetPVCs(pvcs)
+			commonco.ContainerOrchestratorUtility = fakeOrch
+
+			var published []int
+			publishPendingIndependentMode = func(count int) { published = append(published, count) }
+
+			countPendingIndependentModePVCs(context.Background(), tc.enabled, tc.backfill)
+
+			assert.Len(t, published, tc.wantCalls)
+			if tc.wantCalls > 0 {
+				assert.Equal(t, tc.wantCount, published[0])
+			}
+		})
+	}
+}

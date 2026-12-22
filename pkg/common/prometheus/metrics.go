@@ -17,6 +17,8 @@ limitations under the License.
 package prometheus
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -233,3 +235,29 @@ var (
 			"Set before each full sync sends its updates, so it falls to zero one cycle after the backfill catches up.",
 	}, []string{"vc"})
 )
+
+var (
+	// vksPVCPendingIndependentModeGauge is the number of PVCs attached to VKS node VMs in
+	// dependent persistent mode that have not moved to independent persistent yet. Node and boot
+	// disks are not counted. Users cannot force the move: a PVC moves only when it is attached
+	// again. It is not built with promauto: it is registered by the first call of
+	// SetVKSPVCPendingIndependentMode, so the series is absent, instead of 0, wherever the count
+	// is not known (the feature is off, or the attach state of existing disks is not recorded yet).
+	vksPVCPendingIndependentModeGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "vsphere_csi_vks_pvc_pending_independent_mode",
+		Help: "Number of PVCs attached to VKS node VMs in dependent persistent mode that have not moved " +
+			"to independent persistent yet. Node and boot disks owned by a VirtualMachine or " +
+			"VSphereMachine are not counted. Users cannot force the move: a PVC moves only when " +
+			"it is attached again.",
+	})
+	registerVKSPVCPendingIndependentMode sync.Once
+)
+
+// SetVKSPVCPendingIndependentMode publishes the number of PVCs that have not moved to independent
+// persistent mode. The first call registers the metric.
+func SetVKSPVCPendingIndependentMode(count int) {
+	registerVKSPVCPendingIndependentMode.Do(func() {
+		prometheus.MustRegister(vksPVCPendingIndependentModeGauge)
+	})
+	vksPVCPendingIndependentModeGauge.Set(float64(count))
+}
