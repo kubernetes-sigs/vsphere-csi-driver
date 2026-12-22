@@ -13,7 +13,7 @@ require (
 	github.com/pkg/sftp v1.13.10
 	github.com/vmware-tanzu/vm-operator/api v1.9.1-0.20261215222613-c0e9c07e77f6
 	github.com/vmware-tanzu/vm-operator/external/byok v0.0.0-20261215222613-c0e9c07e77f6
-	github.com/vmware/govmomi v0.57.0-alpha.0.0.20261215041807-242f85d8a805
+	github.com/vmware/govmomi v0.57.0-alpha.0.0.20261217184448-7148084157ae
 	golang.org/x/crypto v0.61.0
 	gopkg.in/gcfg.v1 v1.2.3
 	gopkg.in/yaml.v2 v2.4.0

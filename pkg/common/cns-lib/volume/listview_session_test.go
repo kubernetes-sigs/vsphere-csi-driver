@@ -39,7 +39,7 @@ import (
 )
 
 // newSimulatorVirtualCenter connects a VirtualCenter to a fresh vcsim.
-func newSimulatorVirtualCenter(t *testing.T) *cnsvsphere.VirtualCenter {
+func newSimulatorVirtualCenter(t *testing.T, registries ...*simulator.Registry) *cnsvsphere.VirtualCenter {
 	t.Helper()
 	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
 	require.NoError(t, os.WriteFile(confPath, []byte(
@@ -53,6 +53,9 @@ func newSimulatorVirtualCenter(t *testing.T) *cnsvsphere.VirtualCenter {
 	require.NoError(t, model.Create())
 	model.Service.TLS = new(tls.Config)
 	server := model.Service.NewServer()
+	for _, registry := range registries {
+		model.Service.RegisterSDK(registry)
+	}
 	// vcsim ends a WaitForUpdatesEx only when its collector is cancelled or
 	// destroyed, and the destroy of a collector whose session was logged out
 	// fails, so its long poll outlives the client. Close would wait for it
