@@ -197,7 +197,7 @@ spec:
       priorityClassName: system-node-critical # Guarantees scheduling for critical system pods
       containers:
         - name: csi-attacher
-          image: registry.k8s.io/sig-storage/csi-attacher:v4.9.0
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.12.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -217,7 +217,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: vsphere-csi-controller
-          image: gcr.io/cloud-provider-vsphere/csi/release/driver:v3.7.0
+          image: gcr.io/cloud-provider-vsphere/csi/release/driver:v3.10.0
           args:
             - "--supervisor-fss-name=csi-feature-states"
             - "--supervisor-fss-namespace=$(CSI_NAMESPACE)"
@@ -297,7 +297,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: vsphere-syncer
-          image: gcr.io/cloud-provider-vsphere/csi/release/syncer:v3.7.0
+          image: gcr.io/cloud-provider-vsphere/csi/release/syncer:v3.10.0
           args:
             - "--leader-election"
             - "--leader-election-lease-duration=120s"
@@ -336,7 +336,7 @@ spec:
             name: pvcsi-config-volume
             readOnly: true
         - name: liveness-probe
-          image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+          image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
           args:
             - "--csi-address=$(ADDRESS)"
           imagePullPolicy: "IfNotPresent"
@@ -347,7 +347,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-provisioner
-          image: registry.k8s.io/sig-storage/csi-provisioner:v4.0.1
+          image: registry.k8s.io/sig-storage/csi-provisioner:v6.3.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -375,7 +375,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-resizer
-          image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+          image: registry.k8s.io/sig-storage/csi-resizer:v2.2.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -394,7 +394,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
         - name: csi-snapshotter
-          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.6.0
           args:
             - "--v=4"
             - "--timeout=300s"
@@ -456,9 +456,10 @@ spec:
       priorityClassName: system-node-critical # Guarantees scheduling for critical system pods
       nodeSelector:
         kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
       containers:
       - name: node-driver-registrar
-        image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+        image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
         imagePullPolicy: "IfNotPresent"
         args:
           - "--v=5"
@@ -488,7 +489,7 @@ spec:
           periodSeconds: 10
           failureThreshold: 3
       - name: vsphere-csi-node
-        image: gcr.io/cloud-provider-vsphere/csi/release/driver:v3.7.0
+        image: gcr.io/cloud-provider-vsphere/csi/release/driver:v3.10.0
         args:
           - "--supervisor-fss-name=csi-feature-states"
           - "--supervisor-fss-namespace=$(CSI_NAMESPACE)"
@@ -530,7 +531,7 @@ spec:
         - name: sys-devices-dir
           mountPath: /sys/devices
       - name: liveness-probe
-        image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+        image: registry.k8s.io/sig-storage/livenessprobe:v2.19.0
         args:
         - --csi-address=/csi/csi.sock
         imagePullPolicy: "IfNotPresent"
@@ -598,7 +599,7 @@ spec:
         kubernetes.io/os: windows
       containers:
       - name: node-driver-registrar
-        image: registry.k8s.io/sig-storage/csi-node-driver-win-registrar:v2.13.0
+        image: registry.k8s.io/sig-storage/csi-node-driver-win-registrar:v2.17.0
         imagePullPolicy: "IfNotPresent"
         command:
           - "csi-node-driver-registrar.exe"
@@ -620,7 +621,7 @@ spec:
           - name: registration-dir
             mountPath: /registration
       - name: vsphere-csi-node
-        image: gcr.io/cloud-provider-vsphere/csi/release/driver-win:v3.7.0
+        image: gcr.io/cloud-provider-vsphere/csi/release/driver-win:v3.10.0
         command:
           - "csi.exe"
         args:
@@ -654,7 +655,7 @@ spec:
         - name: pods-mount-dir
           mountPath: 'C:\var\lib\kubelet'
       - name: liveness-probe
-        image: registry.k8s.io/sig-storage/livenessprobe-win:v2.15.0
+        image: registry.k8s.io/sig-storage/livenessprobe-win:v2.19.0
         command:
           - "livenessprobe.exe"
         args:
@@ -682,6 +683,143 @@ spec:
         - effect: NoSchedule
           operator: Exists
 ---
+kind: DaemonSet
+apiVersion: apps/v1
+metadata:
+  name: vsphere-csi-node-arm64
+  namespace: {{ .PVCSINamespace }}
+spec:
+  selector:
+    matchLabels:
+      app: vsphere-csi-node-arm64
+  updateStrategy:
+    type: "RollingUpdate"
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: vsphere-csi-node-arm64
+        role: vsphere-csi-arm64
+    spec:
+      hostNetwork: true
+      dnsPolicy: "ClusterFirstWithHostNet"
+      serviceAccountName: vsphere-csi-node
+      priorityClassName: system-node-critical # Guarantees scheduling for critical system pods
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: arm64
+      containers:
+      - name: node-driver-registrar
+        image: registry.k8s.io/sig-storage/csi-node-driver-arm64-registrar:v2.17.0
+        imagePullPolicy: "IfNotPresent"
+        args:
+          - "--v=5"
+          - "--csi-address=$(ADDRESS)"
+          - "--kubelet-registration-path=$(DRIVER_REG_SOCK_PATH)"
+          - "--http-endpoint=:9809"
+        ports:
+          - containerPort: 9809
+            name: healthz
+            protocol: TCP
+        env:
+          - name: ADDRESS
+            value: /csi/csi.sock
+          - name: DRIVER_REG_SOCK_PATH
+            value: /var/lib/kubelet/plugins/csi.vsphere.vmware.com/csi.sock
+        volumeMounts:
+          - name: plugin-dir
+            mountPath: /csi
+          - name: registration-dir
+            mountPath: /registration
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: healthz
+          initialDelaySeconds: 30
+          timeoutSeconds: 15
+          periodSeconds: 10
+          failureThreshold: 3
+      - name: vsphere-csi-node
+        image: gcr.io/cloud-provider-vsphere/csi/release/driver-arm64:v3.10.0
+        args:
+          - "--supervisor-fss-name=csi-feature-states"
+          - "--supervisor-fss-namespace=$(CSI_NAMESPACE)"
+          - "--fss-name=internal-feature-states.csi.vsphere.vmware.com"
+          - "--fss-namespace=$(CSI_NAMESPACE)"
+        imagePullPolicy: "IfNotPresent"
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: CSI_ENDPOINT
+          value: unix:///csi/csi.sock
+        - name: X_CSI_MODE
+          value: "node"
+        - name: X_CSI_SPEC_REQ_VALIDATION
+          value: "false"
+        - name: CLUSTER_FLAVOR
+          value: "GUEST_CLUSTER"
+        - name: LOGGER_LEVEL
+          value: "PRODUCTION" # Options: DEVELOPMENT, PRODUCTION
+        - name: CSI_NAMESPACE
+          value: {{ .PVCSINamespace }}
+        securityContext:
+          privileged: true
+          capabilities:
+            add: ["SYS_ADMIN"]
+          allowPrivilegeEscalation: true
+        volumeMounts:
+        - name: plugin-dir
+          mountPath: /csi
+        - name: pods-mount-dir
+          mountPath: /var/lib/kubelet
+          mountPropagation: "Bidirectional"
+        - name: device-dir
+          mountPath: /dev
+        - name: blocks-dir
+          mountPath: /sys/block
+        - name: sys-devices-dir
+          mountPath: /sys/devices
+      - name: liveness-probe
+        image: registry.k8s.io/sig-storage/livenessprobe-arm64:v2.19.0
+        args:
+        - --csi-address=/csi/csi.sock
+        imagePullPolicy: "IfNotPresent"
+        volumeMounts:
+        - name: plugin-dir
+          mountPath: /csi
+      volumes:
+      - name: registration-dir
+        hostPath:
+          path: /var/lib/kubelet/plugins_registry
+          type: Directory
+      - name: plugin-dir
+        hostPath:
+          path: /var/lib/kubelet/plugins/csi.vsphere.vmware.com/
+          type: DirectoryOrCreate
+      - name: pods-mount-dir
+        hostPath:
+          path: /var/lib/kubelet
+          type: Directory
+      - name: device-dir
+        hostPath:
+          path: /dev
+      - name: blocks-dir
+        hostPath:
+          path: /sys/block
+          type: Directory
+      - name: sys-devices-dir
+        hostPath:
+          path: /sys/devices
+          type: Directory
+      tolerations:
+        - effect: NoExecute
+          operator: Exists
+        - effect: NoSchedule
+          operator: Exists
+---
 apiVersion: v1
 data:
   cns-csi.conf: |
@@ -702,7 +840,7 @@ data:
   "csi-sv-feature-states-replication": "false" # Do not enable for guest cluster, Refer PR#2386 for details
   "block-volume-snapshot": "true"
   "tkgs-ha": "true"
-  "high-pv-node-density": "false" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
+  "high-pv-node-density": "true" # When enabled, increases the MAX_VOLUMES_PER_NODE from 59 to 255 for guest cluster nodes
   "cnsmgr-suspend-create-volume": "true"
   "csi-windows-support": "true"
   "workload-domain-isolation": "true"
@@ -731,6 +869,7 @@ metadata:
   labels:
     app: vsphere-csi-controller
 spec:
+  ipFamilyPolicy: PreferDualStack
   ports:
     - name: ctlr
       port: 2112
