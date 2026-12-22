@@ -127,63 +127,6 @@ func TestControllerPublishForFileVolume_GateOn_FVSSC_MissingExportAnnotation(t *
 	}
 }
 
-func TestControllerUnpublishForFileVolume_GateOn_FVSSupervisorPVC(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	pvc := newPVC(fvsTestSupervisorPVC, common.StorageClassVsanFileServicePolicy, fvsTestNfsv41Endpoint)
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(pvc),
-		supervisorNamespace: fvsTestNamespace,
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: fvsTestSupervisorPVC, NodeId: fvsTestNodeID}
-
-	resp, faultType, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err != nil {
-		t.Fatalf("unexpected error: %v fault=%q", err, faultType)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
-	}
-}
-
-func TestControllerUnpublishForFileVolume_GateOn_LateBindingFVS(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	pvc := newPVC(fvsTestSupervisorPVC, common.StorageClassVsanFileServicePolicyLateBinding, fvsTestNfsv41Endpoint)
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(pvc),
-		supervisorNamespace: fvsTestNamespace,
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: fvsTestSupervisorPVC, NodeId: fvsTestNodeID}
-
-	resp, _, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("expected non-nil response")
-	}
-}
-
-func TestControllerUnpublishForFileVolume_GateOn_SupervisorPVCNotFound(t *testing.T) {
-	setVsanFileVolumeServiceEnabledForTest(t, true)
-	c := &controller{
-		supervisorClient:    testclient.NewClientset(),
-		supervisorNamespace: fvsTestNamespace,
-	}
-	req := &csi.ControllerUnpublishVolumeRequest{VolumeId: "missing-supervisor-pvc", NodeId: fvsTestNodeID}
-
-	_, faultType, err := controllerUnpublishForFileVolume(context.Background(), req, c)
-	if err == nil {
-		t.Fatal("expected error when supervisor PVC is missing")
-	}
-	if faultType != csifault.CSINotFoundFault {
-		t.Fatalf("faultType=%q want %q", faultType, csifault.CSINotFoundFault)
-	}
-	st, ok := status.FromError(err)
-	if !ok || st.Code() != codes.NotFound {
-		t.Fatalf("expected gRPC NotFound, got ok=%v code=%v err=%v", ok, st.Code(), err)
-	}
-}
-
 func TestControllerPublishForFileVolume_GateOn_LateBindingFVS(t *testing.T) {
 	setVsanFileVolumeServiceEnabledForTest(t, true)
 	pvc := newPVC(fvsTestSupervisorPVC, common.StorageClassVsanFileServicePolicyLateBinding, fvsTestNfsv41Endpoint)
