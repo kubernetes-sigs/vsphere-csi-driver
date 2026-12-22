@@ -2306,6 +2306,140 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 		}
 	})
 
+	for _, code := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("persistent %d on every write to the reserved item", code), func(t *testing.T) {
+			h := newSweep(t, 10)
+			var blocked string
+			h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+					if !ok || item.Spec.PVCName != "pvc-1" {
+						return c.Update(ctx, obj, opts...)
+					}
+					blocked = item.Name
+					err := errors.New("item writes disabled")
+					if code == http.StatusForbidden {
+						return apierrors.NewForbidden(schema.GroupResource{Resource: "cnsvolumepolicysyncitems"}, item.Name, err)
+					}
+					return apierrors.NewInternalError(err)
+				},
+			})
+			_, err := h.reconcile("modify")
+			require.ErrorIs(t, err, errPatchIntentUpdate)
+			require.NotEmpty(t, blocked)
+			next := &policysyncv1alpha1.CnsVolumePolicySync{
+				ObjectMeta: metav1.ObjectMeta{Name: "next", UID: "next-uid",
+					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
+				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{DryRun: true, AllVolumes: true},
+			}
+			require.NoError(t, h.ctrlClient.Create(ctx, next))
+			_, err = h.reconcile("next")
+			require.NoError(t, err)
+			require.Equal(t, policysyncv1alpha1.SyncPhasePending, h.getSync("next").Status.Phase)
+
+			h.currentTime = h.currentTime.Add(startRetryWindow - time.Second)
+			result, err := h.reconcile("modify")
+			require.NoError(t, err)
+			require.Equal(t, time.Second, result.RequeueAfter)
+			require.Equal(t, blocked, h.getSync("modify").Status.StartingItem)
+			h.currentTime = h.currentTime.Add(time.Second)
+			_, err = h.reconcile("modify")
+			require.NoError(t, err)
+			status := h.getSync("modify").Status
+			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+			require.NotNil(t, status.CompletionTime)
+			require.Empty(t, status.StartingItem)
+			ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			require.Equal(t, policysyncv1alpha1.ReasonStartTimedOut, ready.Reason)
+			require.Contains(t, ready.Message, "ns-a/"+blocked)
+			require.Contains(t, ready.Message, "item writes disabled")
+			require.EqualValues(t, 1, status.Summary.Skipped)
+			require.EqualValues(t, 1, status.Summary.Planned)
+			for _, action := range h.k8sClient.Actions() {
+				require.False(t, action.Matches("patch", "persistentvolumeclaims"))
+			}
+			require.Len(t, h.eventCh, 1)
+			require.Equal(t, "next", (<-h.eventCh).Object.GetName())
+			_, err = h.reconcile("next")
+			require.NoError(t, err)
+			require.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync("next").Status.Phase)
+		})
+	}
+
+	t.Run("a new reservation gets its own retry window", func(t *testing.T) {
+		h := newSweep(t, 1)
+		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok &&
+					item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
+					return apierrors.NewInternalError(errors.New("intent unavailable"))
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		_, err := h.reconcile("modify")
+		require.ErrorIs(t, err, errPatchIntentUpdate)
+		first := h.getSync("modify")
+		h.currentTime = h.currentTime.Add(startRetryWindow)
+		_, err = h.reconcile("modify")
+		require.ErrorIs(t, err, errPatchIntentUpdate)
+		second := h.getSync("modify")
+		require.NotEqual(t, first.Status.StartingItem, second.Status.StartingItem)
+		require.Equal(t, startRetryWindow, startDeadline(second).Sub(h.currentTime))
+
+		h.reconciler.client = h.ctrlClient
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		parent := h.getSync("modify")
+		require.Empty(t, parent.Status.StartingItem)
+		require.True(t, startDeadline(parent).IsZero())
+		require.EqualValues(t, 1, parent.Status.Summary.Failed)
+		require.EqualValues(t, 1, parent.Status.Summary.InProgress)
+	})
+
+	t.Run("a settled PVC finishes the stopping sweep before its deadline and starts TTL", func(t *testing.T) {
+		h := newSweep(t, 2)
+		sweep := h.getSync("modify")
+		ttl := int32(60)
+		sweep.Spec.TTLSecondsAfterFinished = &ttl
+		require.NoError(t, h.ctrlClient.Update(ctx, sweep))
+		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok && item.Spec.PVCName == "pvc-2" {
+					return apierrors.NewInternalError(errors.New("item unavailable"))
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+		_, err := h.reconcile("modify")
+		require.ErrorIs(t, err, errPatchIntentUpdate)
+		h.currentTime = h.currentTime.Add(startRetryWindow)
+		result, err := h.reconcile("modify")
+		require.NoError(t, err)
+		require.Equal(t, effectiveModifyWaitDuration(sweep)-startRetryWindow, result.RequeueAfter)
+		require.Nil(t, h.getSync("modify").Status.CompletionTime)
+
+		pvcs := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a")
+		pvc, err := pvcs.Get(ctx, "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, "modify", h.reconciler.activeSweepForPVC(pvc))
+		pvc.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
+		_, err = pvcs.UpdateStatus(ctx, pvc, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		result, err = h.reconcile("modify")
+		require.NoError(t, err)
+		require.Equal(t, time.Minute, result.RequeueAfter)
+		require.Empty(t, h.reconciler.activeSweepForPVC(pvc))
+		status := h.getSync("modify").Status
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
+		require.EqualValues(t, 1, status.Summary.Succeeded)
+		h.currentTime = h.currentTime.Add(time.Minute)
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		require.False(t, h.getSync("modify").DeletionTimestamp.IsZero())
+	})
+
 	t.Run("definitive intent rejection fails the item and releases the slot", func(t *testing.T) {
 		h := newSweep(t, 1)
 		denials := 0

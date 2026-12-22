@@ -123,8 +123,9 @@ func (r *Reconciler) trackInProgressItem(
 
 	specVAC := derefString(pvc.Spec.VolumeAttributesClassName)
 	native := item.Spec.GuestCluster == "" && item.Spec.GuestClusterID == ""
+	canRefresh := native && canRefreshNativePatch(item)
 	if specVAC != item.Spec.TargetVAC &&
-		(specVAC != item.Spec.PreviousVAC || (native && !canReplayNativePatch(item, pvc))) {
+		(specVAC != item.Spec.PreviousVAC || (native && !canRefresh && !canReplayNativePatch(item, pvc))) {
 		return 0, r.markItemOvertaken(ctx, syncCR, item, pvc)
 	}
 
@@ -152,6 +153,11 @@ func (r *Reconciler) trackInProgressItem(
 
 	now := r.now()
 	if !now.Before(deadline) {
+		if throttle := throttleFor(item); specVAC != item.Spec.TargetVAC && canRefresh && throttle.Attempts > 0 {
+			return 0, r.transitionItem(ctx, syncCR, item, pvc,
+				policysyncv1alpha1.VolumeSyncStateFailed, policysyncv1alpha1.ReasonPatchFailed,
+				fmt.Sprintf("PVC patch was throttled %d time(s) before the modification deadline", throttle.Attempts), nil)
+		}
 		msg := r.buildStillWaitingMessage(ctx, pvc, item, effectiveModifyWaitDuration(syncCR))
 		return 0, r.transitionItem(ctx, syncCR, item, pvc,
 			policysyncv1alpha1.VolumeSyncStateUnresolved,
@@ -159,7 +165,7 @@ func (r *Reconciler) trackInProgressItem(
 			msg, nil)
 	}
 
-	if native && specVAC != item.Spec.TargetVAC {
+	if native && specVAC != item.Spec.TargetVAC && !startTimedOut(syncCR) {
 		if delay := throttleFor(item).NotBefore.Sub(now); delay > 0 {
 			return min(delay, deadline.Sub(now)), nil
 		}

@@ -153,8 +153,12 @@ func TestSweepDeletionRetiresOwnedItemsBeforeNextSweep(t *testing.T) {
 	// next reconcile can retire all outstanding items.
 	conflict := apierrors.NewConflict(apis.SchemeGroupVersion.WithResource("cnsvolumepolicysyncitems").GroupResource(),
 		awaiting.Name, errors.New("guest updated the item"))
+	unavailable := apierrors.NewInternalError(errors.New("planned item update unavailable"))
 	h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetName() == planned.Name {
+				return unavailable
+			}
 			if _, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok && obj.GetName() == awaiting.Name {
 				return conflict
 			}
@@ -162,7 +166,12 @@ func TestSweepDeletionRetiresOwnedItemsBeforeNextSweep(t *testing.T) {
 		},
 	})
 	_, err := h.reconcile(sweep.Name)
+	require.ErrorIs(t, err, unavailable)
 	require.ErrorIs(t, err, conflict)
+	var retired policysyncv1alpha1.CnsVolumePolicySyncItem
+	require.NoError(t, h.ctrlClient.Get(ctx, client.ObjectKeyFromObject(started), &retired))
+	require.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, retired.Status.State)
+	require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, retired.Status.Reason)
 	require.Contains(t, h.getSync(sweep.Name).Finalizers, cnsoperatortypes.CNSVolumePolicySyncFinalizer)
 	result, err := h.reconcile(next.Name)
 	require.NoError(t, err)

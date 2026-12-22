@@ -339,6 +339,7 @@ func (r *Reconciler) syncParentStatus(
 		for i := range items {
 			if items[i].Name == name && items[i].Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
 				updated.Status.StartingItem = ""
+				meta.RemoveStatusCondition(&updated.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked)
 				break
 			}
 		}

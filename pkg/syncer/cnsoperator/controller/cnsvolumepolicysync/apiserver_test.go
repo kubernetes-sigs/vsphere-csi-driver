@@ -347,6 +347,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		clients, err := clientset.NewForConfig(cfg)
 		require.NoError(t, err)
 		testNativeReplay(t, api, clients)
+		t.Run("start timeout", func(t *testing.T) { testNativeStartTimeout(t, api, clients) })
+		t.Run("conflict recovery", func(t *testing.T) { testNativeConflictRecovery(t, api, clients) })
 		t.Run("throttle handling", func(t *testing.T) { testNativePatchThrottling(t, api, clients, cfg) })
 		t.Run("item loss at completion", func(t *testing.T) { testItemLossAtCompletion(t, api, clients) })
 	})

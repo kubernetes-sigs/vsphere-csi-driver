@@ -410,6 +410,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.mu.Unlock()
 	}
 
+	if startTimedOut(syncCR) {
+		return r.finishTimedOutStart(ctx, syncCR)
+	}
+
 	// Cached lists suffice for a dry run. For a real sweep, both tracking and
 	// slot allocation need the current items, even if a cached list is full.
 	reader := r.apiReader
@@ -419,6 +423,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	items, err := listNonDeletingItemsForSync(ctx, reader, syncCR)
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if deadline := startDeadline(syncCR); !deadline.IsZero() && !r.now().Before(deadline) {
+		if err := r.resolveStartTimeout(ctx, syncCR, items); err != nil {
+			return reconcile.Result{}, err
+		}
+		if startTimedOut(syncCR) {
+			// Re-list after the stop is durable. An earlier intent may have won
+			// the race and authorized a PVC patch before this status write.
+			return r.finishTimedOutStart(ctx, syncCR)
+		}
 	}
 	if expected := expectedItemCount(syncCR); len(items) < expected {
 		if syncCR.Spec.DryRun {
@@ -676,6 +690,7 @@ func (r *Reconciler) failSweep(
 	now := metav1.NewTime(r.now())
 	updated.Status.Phase = policysyncv1alpha1.SyncPhaseFailed
 	updated.Status.StartingItem = ""
+	meta.RemoveStatusCondition(&updated.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked)
 	if updated.Status.StartTime == nil {
 		updated.Status.StartTime = &now
 	}
@@ -802,6 +817,8 @@ func (r *Reconciler) retireDeletingSweepItems(
 		return err
 	}
 	if err := r.retireItems(ctx, syncCR, items, "sweep was deleted"); err != nil {
+		// TODO(next PR): define how to recover from a permanently unwritable
+		// item without releasing the finalizer while a guest can still act.
 		return err
 	}
 	items, err = listItemsForSync(ctx, r.apiReader, syncCR)
@@ -821,7 +838,11 @@ func (r *Reconciler) retireDeletingSweepItems(
 func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	items []policysyncv1alpha1.CnsVolumePolicySyncItem, message string,
 ) error {
+	var failures []error
 	for i := range items {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		item := &items[i]
 		if item.Status.State.IsFinal(syncCR.Spec.DryRun) {
 			continue
@@ -832,9 +853,9 @@ func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1
 		}
 		if err := r.transitionItem(ctx, syncCR, item, nil, state, policysyncv1alpha1.ReasonSweepAborted,
 			message, nil); err != nil {
-			return err
+			failures = append(failures, err)
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
