@@ -68,6 +68,12 @@ type ListViewImpl struct {
 	viewMu viewLock
 	// isReady defines the ready state of the listview + property collector mechanism
 	isReady bool
+	// viewGeneration counts the times ResetVirtualCenter moved the view to another
+	// vCenter session. It is guarded by mu. The listener compares it to the value it
+	// saw when it started waiting, to tell a wait that was cancelled for the move
+	// from one that failed: the move already carries every pending task over, so
+	// failing them would defeat it.
+	viewGeneration uint64
 	// afterViewRLock, if set, is called by AddTask and RemoveTask once they
 	// hold viewMu shared, before they talk to vCenter. Tests only: it lets a
 	// test change vCenter state at a point the listener cannot overtake.
@@ -272,16 +278,148 @@ func (l *ListViewImpl) newListView(ctx context.Context, client *vim25.Client,
 	return nil
 }
 
-// ResetVirtualCenter updates the VC object reference.
-// use case: ReloadConfiguration
+// ResetVirtualCenter points the ListView at virtualCenter after a configuration
+// reload.
+//
+// When the reload reconnected, virtualCenter is a new instance with its own
+// session, and the caller logs the previous instance out soon after. The ListView
+// object and the property collector the listener waits in belong to the session
+// they were created on, so they are moved first: a new view on the new session
+// takes over every pending task, and the listener restarts its wait there. Tasks
+// registered before the reload, and operations that wait on them, then keep their
+// real result instead of failing with ErrTaskMonitoring when the old session ends.
+//
+// If the move cannot be done, the view is marked not ready, which makes the
+// listener rebuild it on the new instance; pending tasks then fail with
+// ErrTaskMonitoring, as they would when the old session is logged out.
+//
+// It does not fail: the reload is not rolled back over a monitoring problem the
+// listener recovers from by itself.
 func (l *ListViewImpl) ResetVirtualCenter(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter) {
 	log := logger.GetLogger(ctx)
-	log.Info("attempting to acquire lock before updating vc object")
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	log.Info("acquired lock before updating vc object")
-	l.virtualCenter = virtualCenter
+	if virtualCenter == l.vc() {
+		// The same instance, reconfigured in place (no reconnect): its session and
+		// the view on it are still the ones in use.
+		log.Info("ListView already uses this VirtualCenter instance")
+		return
+	}
+	if err := l.moveViewToVirtualCenter(ctx, virtualCenter); err != nil {
+		log.Warnf("could not move the ListView to the new vCenter session, rebuilding it instead: %v", err)
+		l.mu.Lock()
+		l.virtualCenter = virtualCenter
+		l.mu.Unlock()
+		l.SetListViewNotReady(ctx)
+	}
 	log.Info("updated VirtualCenter object reference in ListView")
+}
+
+// moveViewToVirtualCenter makes virtualCenter the instance the ListView uses and,
+// if the view is in service, replaces it with one on virtualCenter's session that
+// holds every pending task. The previous view and session stay untouched until
+// the new view is in place, so a failure leaves the ListView as it was.
+func (l *ListViewImpl) moveViewToVirtualCenter(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter) error {
+	log := logger.GetLogger(ctx)
+	// The caller's context may be near its end; the move gets its own budget. Like
+	// every ListView call it is bounded, and nothing below may wait on a vCenter
+	// call with l.mu held.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listViewCallTimeout)
+	defer cancel()
+
+	// Connect validates the session and does not need to be held against the view.
+	if err := virtualCenter.Connect(ctx); err != nil {
+		return fmt.Errorf("failed to connect to the new vCenter instance: %w", err)
+	}
+	client := virtualCenter.VimClient()
+	if client == nil {
+		return errors.New("the new vCenter instance has no client")
+	}
+
+	// Exclusive, so that no task is added to or removed from the view being
+	// replaced while its tasks are copied.
+	if err := l.viewMu.Lock(ctx); err != nil {
+		return fmt.Errorf("failed to acquire the listview lock: %w", err)
+	}
+	defer l.viewMu.Unlock()
+
+	l.mu.RLock()
+	ready, oldView := l.isReady, l.listView
+	l.mu.RUnlock()
+	if !ready || oldView == nil {
+		// The listener is already rebuilding the view, and builds it on whichever
+		// instance l.virtualCenter names once it holds viewMu, which we hold now.
+		l.mu.Lock()
+		l.virtualCenter = virtualCenter
+		l.mu.Unlock()
+		log.Info("ListView is not ready; the listener will build its view on the new vCenter instance")
+		return nil
+	}
+
+	var pending []types.ManagedObjectReference
+	waiters := make(map[types.ManagedObjectReference]chan TaskResult)
+	for _, details := range l.taskMap.GetAll() {
+		// A task marked for removal has no waiter left; it only waits to be purged.
+		if !details.MarkedForRemoval {
+			pending = append(pending, details.Reference)
+			waiters[details.Reference] = details.ResultCh
+		}
+	}
+	newView, err := view.NewManager(client).CreateListView(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create a ListView on the new session: %w", err)
+	}
+	if len(pending) > 0 {
+		// One call for all pending tasks, however many there are.
+		unresolved, err := newView.Add(ctx, pending)
+		if err != nil {
+			l.destroyView(newView)
+			return fmt.Errorf("failed to add %d pending task(s) to the new ListView: %w", len(pending), err)
+		}
+		// A task vCenter no longer knows can never produce an update.
+		for _, ref := range unresolved {
+			l.reportMonitoringErrorOnTask(ref, waiters[ref],
+				fmt.Errorf("task %v is unknown to vCenter on the new session", ref))
+		}
+	}
+
+	l.mu.Lock()
+	l.virtualCenter = virtualCenter
+	l.listView = newView
+	l.viewGeneration++
+	if l.waitForUpdatesCancelFunc != nil {
+		// The listener's wait is on the old session; it restarts on the new one.
+		l.waitForUpdatesCancelFunc()
+	}
+	l.waitForUpdatesContext, l.waitForUpdatesCancelFunc = context.WithCancel(context.Background())
+	l.mu.Unlock()
+	log.Infof("moved %d pending task(s) from ListView %v to ListView %v on the new vCenter session",
+		len(pending), oldView.Reference(), newView.Reference())
+
+	// The old session is still valid, so this succeeds; if it did not, the view
+	// would still end with that session.
+	l.destroyView(oldView)
+	return nil
+}
+
+// destroyView removes a ListView object from vCenter, with its own bounded
+// context. Failure is only logged: a view ends with the session that created it.
+func (l *ListViewImpl) destroyView(listView *view.ListView) {
+	ctx, cancel := context.WithTimeout(logger.NewContextWithLogger(context.Background()), listViewCallTimeout)
+	defer cancel()
+	if err := listView.Destroy(ctx); err != nil {
+		logger.GetLogger(ctx).Warnf("failed to destroy ListView %v: %v", listView.Reference(), err)
+	}
+}
+
+// reportMonitoringErrorOnTask tells one waiter its task can no longer be observed,
+// without blocking.
+func (l *ListViewImpl) reportMonitoringErrorOnTask(ref types.ManagedObjectReference, ch chan TaskResult, err error) {
+	log := logger.GetLogger(context.Background())
+	select {
+	case ch <- TaskResult{Err: fmt.Errorf("%w: %w", ErrTaskMonitoring, err)}:
+		log.Infof("reported error for task %+v", ref)
+	default:
+		log.Warnf("failed to report error for task %+v: channel blocked", ref)
+	}
 }
 
 func getListViewWaitFilter(listView *view.ListView) *property.WaitFilter {
@@ -531,7 +669,6 @@ func (l *ListViewImpl) connect() error {
 // it spawns a new goroutine to process each task update and return the result to the caller
 func (l *ListViewImpl) listenToTaskUpdates() {
 	log := logger.GetLogger(l.ctx)
-	filter := getListViewWaitFilter(l.listView)
 	l.mu.Lock()
 	l.waitForUpdatesContext, l.waitForUpdatesCancelFunc = context.WithCancel(context.Background())
 	l.mu.Unlock()
@@ -551,7 +688,8 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 		// Read the client before taking any ListView lock: VimClient waits on
 		// the VirtualCenter's ClientMutex, and nothing below may hold viewMu or
 		// l.mu while waiting on a connection.
-		vimClient := l.vc().VimClient()
+		vc := l.vc()
+		vimClient := vc.VimClient()
 		if vimClient == nil {
 			log.Error("vCenter client is nil after a successful connect")
 			time.Sleep(waitForUpdatesRetry)
@@ -567,6 +705,15 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 		}
 		l.mu.Lock()
 		log.Infof("acquired lock before re-creating listview")
+		if l.virtualCenter != vc {
+			// ResetVirtualCenter switched instances after the client above was read,
+			// so it belongs to a session that is about to end. Start over with the
+			// new one.
+			l.mu.Unlock()
+			l.viewMu.Unlock()
+			setupCancel()
+			continue
+		}
 		if recreateView {
 			if l.listView != nil {
 				destroyListviewErr := l.listView.Destroy(setupCtx)
@@ -590,10 +737,14 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 			}
 			log.Info("successfully created listview")
 
-			filter = getListViewWaitFilter(l.listView)
 			l.waitForUpdatesContext, l.waitForUpdatesCancelFunc = context.WithCancel(context.Background())
 			recreateView = false
 		}
+		// Built from the current view on every pass: ResetVirtualCenter may have
+		// replaced it since the last one.
+		filter := getListViewWaitFilter(l.listView)
+		// What this wait belongs to, read while the view cannot change.
+		waitCtx, generation := l.waitForUpdatesContext, l.viewGeneration
 
 		log.Info("Starting listening for task updates...")
 		log.Infof("waitForUpdatesContext %v", l.waitForUpdatesContext)
@@ -610,7 +761,7 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 		l.mu.Unlock()
 		l.viewMu.Unlock()
 		setupCancel()
-		err := property.WaitForUpdatesEx(l.waitForUpdatesContext, pc, filter, func(updates []types.ObjectUpdate) bool {
+		err := property.WaitForUpdatesEx(waitCtx, pc, filter, func(updates []types.ObjectUpdate) bool {
 			log.Debugf("Got %d property collector update(s)", len(updates))
 			for _, update := range updates {
 				for _, prop := range update.ChangeSet {
@@ -636,9 +787,16 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 		// we want to immediately return a fault for all the pending tasks in the map
 		// note: this is not a task error but an error from the vc
 		if err != nil {
-			log.Errorf("WaitForUpdates returned err: %v for vc: %+v", err,
-				l.virtualCenter.Config.Host)
-			recreateView = true
+			l.mu.RLock()
+			moved := l.viewGeneration != generation
+			l.mu.RUnlock()
+			if moved {
+				// Expected after a reload: the old session ended under the wait
+				// that ResetVirtualCenter cancelled.
+				log.Infof("WaitForUpdates on the previous vCenter session ended: %v", err)
+			} else {
+				log.Errorf("WaitForUpdates returned err: %v for vc: %+v", err, l.vc().Config.Host)
+			}
 			if err := l.viewMu.Lock(l.ctx); err != nil {
 				log.Errorf("failed to acquire listview lock after collector failure: %v", err)
 				return
@@ -646,6 +804,17 @@ func (l *ListViewImpl) listenToTaskUpdates() {
 			log.Info("waiting for lock before setting listview ready state to false")
 			l.mu.Lock()
 			log.Info("acquired lock before setting listview ready state to false")
+			if l.viewGeneration != generation {
+				// ResetVirtualCenter cancelled this wait to move the view to another
+				// session, and already put every pending task on the new view. That
+				// is not a vCenter failure: nothing is reported, and the next pass
+				// waits on the new view.
+				l.mu.Unlock()
+				l.viewMu.Unlock()
+				log.Infof("the ListView was moved to a new vCenter session; restarting the wait there")
+				continue
+			}
+			recreateView = true
 			log.Infof("setting listview ready state to false. current ready state: %v", l.isReady)
 			l.isReady = false
 			log.Infof("listview ready state is %v", l.isReady)

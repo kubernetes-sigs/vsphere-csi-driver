@@ -15,10 +15,12 @@ type ListViewIf interface {
 	AddTask(ctx context.Context, taskMoRef types.ManagedObjectReference, ch chan TaskResult) error
 	// RemoveTask removes task from listview and the internal map
 	RemoveTask(ctx context.Context, taskMoRef types.ManagedObjectReference) error
-	// ResetVirtualCenter updates the VC object reference.
-	// It also triggers a restart of listview object and connection to VC.
-	// This is required as VC.Connect() can return true as the VC object points to latest config
-	// but adding a task to a listview object created with an older VC object will error out
+	// ResetVirtualCenter points the listview at a new VC object after a configuration reload.
+	// When the new object is a different instance (the reload reconnected), the listview
+	// object and property collector, which belong to the old instance's session, are moved to
+	// the new session together with every pending task, so operations waiting on a CNS task
+	// keep their result when the old session is logged out. If the move fails, the listview
+	// is rebuilt on the new instance instead and pending tasks fail with ErrTaskMonitoring.
 	// use case: ReloadConfiguration
 	ResetVirtualCenter(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter)
 	// MarkTaskForDeletion marks a given task MoRef for deletion by a cleanup goroutine
