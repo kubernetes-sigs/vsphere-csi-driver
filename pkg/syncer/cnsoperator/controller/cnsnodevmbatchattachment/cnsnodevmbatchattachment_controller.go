@@ -785,7 +785,8 @@ func (r *Reconciler) detachVolumes(ctx context.Context,
 
 	for _, volumeID := range slices.Sorted(maps.Keys(volumesToDetach)) {
 		volume := volumesToDetach[volumeID]
-		if cond := findDetachedConditionForVolume(instance, volumeID, volume); isTerminalDetachCooldown(cond, instance.Generation) {
+		cond := findDetachedConditionForVolume(instance, volumeID, volume)
+		if isTerminalDetachCooldown(cond, instance.Generation) {
 			log.Infof("Skipping detach of volume %s of PVC %q in namespace %s for instance %s: "+
 				"previous terminal detach failure at %s is within max backoff %s",
 				volumeID, volume.pvc, instance.Namespace, instance.Name,
@@ -849,7 +850,8 @@ func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtta
 	volume volumeToDetach, err error, reason string) {
 	entries := detachStatusEntries(instance, volumeID, volume)
 	if len(entries) == 0 {
-		logger.GetLogger(ctx).Infof("No status entry for volume %s of PVC %s to record its detach error in", volumeID, volume.pvc)
+		logger.GetLogger(ctx).Infof("No status entry for volume %s of PVC %s to record its detach error in",
+			volumeID, volume.pvc)
 		return
 	}
 	for _, i := range entries {

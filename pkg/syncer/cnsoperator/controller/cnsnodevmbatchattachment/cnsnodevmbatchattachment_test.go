@@ -5699,7 +5699,8 @@ func TestDetachCooldownUsesLastDetachingFallback(t *testing.T) {
 	}
 	assert.Equal(t, 1, manager.detachCalls["vol"])
 	assert.Equal(t, v1alpha1.ReasonDetachFailed, findVolumeDetachedCondition(instance.Status.VolumeStatus[0]).Reason)
-	assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal, findVolumeDetachedCondition(instance.Status.VolumeStatus[1]).Reason)
+	assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal,
+		findVolumeDetachedCondition(instance.Status.VolumeStatus[1]).Reason)
 }
 
 func TestNewSpecGenerationRetriesTerminalDetach(t *testing.T) {
