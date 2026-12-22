@@ -53,6 +53,7 @@ const (
 	// The item records the PVC PATCH precondition so recovery can determine whether
 	// an earlier request might still commit.
 	patchResourceVersionAnnotation = "cns.vmware.com/policy-sync-patch-resource-version"
+	patchReplayAnnotation          = "cns.vmware.com/policy-sync-patch-replay"
 )
 
 var (
@@ -256,6 +257,14 @@ func (r *Reconciler) executeItemModify(
 		if err := r.checkPatchAuthorized(ctx, syncCR, item, pvc.ResourceVersion); err != nil {
 			return err
 		}
+		if resuming && item.Annotations[patchReplayAnnotation] != "true" {
+			if err := r.recordPatchReplay(ctx, item); err != nil {
+				return err
+			}
+			if err := r.checkPatchAuthorized(ctx, syncCR, item, pvc.ResourceVersion); err != nil {
+				return err
+			}
+		}
 		if !r.now().Before(nativeModifyDeadline(syncCR, item)) {
 			return nil
 		}
@@ -395,6 +404,26 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 	setPatchVersion(updated)
 	if err := r.client.Update(ctx, updated); err != nil {
 		return fmt.Errorf("%w for %s/%s: %w", errPatchIntentUpdate, item.Namespace, item.Name, err)
+	}
+	*item = *updated
+	return nil
+}
+
+// recordPatchReplay advances the item version before the first replay. This
+// makes any pending terminal update or precondition refresh from the original
+// attempt conflict. The replay keeps the recorded PVC version and deadline.
+func (r *Reconciler) recordPatchReplay(
+	ctx context.Context, item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+) error {
+	updated := item.DeepCopy()
+	// A replay is only possible with an existing patch version annotation.
+	updated.Annotations[patchReplayAnnotation] = "true"
+	patch := client.MergeFromWithOptions(item, client.MergeFromWithOptimisticLock{})
+	if err := r.client.Patch(ctx, updated, patch); err != nil {
+		return fmt.Errorf("failed to record policy sync patch replay for %s/%s: %w", item.Namespace, item.Name, err)
+	}
+	if updated.ResourceVersion == item.ResourceVersion || updated.Annotations[patchReplayAnnotation] != "true" {
+		return fmt.Errorf("patch replay was not recorded for item %s/%s", item.Namespace, item.Name)
 	}
 	*item = *updated
 	return nil

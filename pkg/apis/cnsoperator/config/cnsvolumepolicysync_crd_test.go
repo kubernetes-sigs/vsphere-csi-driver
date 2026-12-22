@@ -361,6 +361,8 @@ func TestGuestSyncStatusSchema(t *testing.T) {
 	assert.ElementsMatch(t, []string{"phase", "lastTransitionTime"}, guest.Required)
 	assert.NotContains(t, status.Required, "guest")
 	assert.NotContains(t, status.Properties, "hintWrittenTime")
+	assert.Contains(t, celRules(root), "self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC) && "+
+		"size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) && size(self.spec.toStoragePolicyID) > 0)")
 	assert.Equal(t, "date-time", status.Properties["guestRequestedTime"].Format)
 	assert.Equal(t, "date-time", guest.Properties["lastTransitionTime"].Format)
 	for _, field := range []apiextensionsv1.JSONSchemaProps{

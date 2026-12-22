@@ -290,6 +290,10 @@ spec:
           rule: self.status.state != 'AwaitingGuest' || (has(self.spec.guestCluster)
             && size(self.spec.guestCluster) > 0 && has(self.spec.guestClusterID) &&
             size(self.spec.guestClusterID) > 0 && has(self.spec.guestPVCUID) && has(self.status.guestRequestedTime))
+        - message: AwaitingGuest requires the target VAC and storage policy ID
+          rule: self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC)
+            && size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) &&
+            size(self.spec.toStoragePolicyID) > 0)
     served: true
     storage: true
     subresources: {}

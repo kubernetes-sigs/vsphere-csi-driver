@@ -72,7 +72,7 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	}
 	install(t)
 	scheme := testScheme(t)
-	api, err := client.New(cfg, client.Options{Scheme: scheme})
+	api, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
 	require.NoError(t, api.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a"}}))
 
@@ -145,6 +145,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	awaiting := retirementItem(sweep, "awaiting", policysyncv1alpha1.VolumeSyncStateAwaitingGuest)
 	awaiting.Spec.GuestCluster, awaiting.Spec.GuestClusterID = "guest", "cluster-uid"
 	awaiting.Spec.GuestPVCUID = "guest-pvc-uid"
+	awaiting.Spec.TargetVAC = "supervisor-vac-b"
+	awaiting.Spec.ToStoragePolicyID = "policy-b"
 	awaiting.Status.GuestRequestedTime = &now
 	prepared := policysyncv1alpha1.GuestSyncStatus{
 		Phase: policysyncv1alpha1.GuestSyncPhasePrepared,
@@ -190,6 +192,10 @@ func TestPolicySyncAPIServer(t *testing.T) {
 			change func(*policysyncv1alpha1.CnsVolumePolicySyncItem)
 		}{
 			{"missing-guest-pvc-uid", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) { item.Spec.GuestPVCUID = "" }},
+			{"missing-target-vac", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) { item.Spec.TargetVAC = "" }},
+			{"missing-target-policy", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
+				item.Spec.ToStoragePolicyID = ""
+			}},
 			{"missing-guest-request-time", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
 				item.Status.GuestRequestedTime = nil
 			}},
@@ -292,6 +298,12 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.EqualValues(t, 1, sweep.Status.Summary.Scanned)
 		sweep.Status.StartingItem = ""
 		require.NoError(t, api.Status().Update(ctx, sweep))
+	})
+
+	t.Run("native replay", func(t *testing.T) {
+		clients, err := clientset.NewForConfig(cfg)
+		require.NoError(t, err)
+		testNativeReplay(t, api, clients)
 	})
 
 	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
