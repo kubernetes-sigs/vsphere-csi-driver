@@ -47,12 +47,14 @@ import (
 const (
 	defaultMaxConcurrentModifications = int32(10)
 	maxPatchConflictRetries           = 3
+	maxThrottleAttempts               = 3
 	maxItemRecheckAttempts            = 5
 	itemRecheckBackoff                = 5 * time.Second
 	patchRecoveryPeriod               = 5 * time.Second
 	// The item records the PVC PATCH precondition so recovery can determine whether
 	// an earlier request might still commit.
 	patchResourceVersionAnnotation = "cns.vmware.com/policy-sync-patch-resource-version"
+	patchThrottleAnnotation        = "cns.vmware.com/policy-sync-patch-throttle"
 	patchReplayAnnotation          = "cns.vmware.com/policy-sync-patch-replay"
 )
 
@@ -65,6 +67,56 @@ var (
 type itemRecheckRetry struct {
 	attempts int
 	next     time.Time
+}
+
+// patchThrottle tracks explicit rejections. A prior replay still has an unknown outcome.
+type patchThrottle struct {
+	Attempts  int       `json:"attempts"`
+	NotBefore time.Time `json:"notBefore"`
+}
+
+func throttleFor(item *policysyncv1alpha1.CnsVolumePolicySyncItem) patchThrottle {
+	var t patchThrottle
+	if raw := item.Annotations[patchThrottleAnnotation]; raw != "" {
+		if json.Unmarshal([]byte(raw), &t) != nil || t.Attempts <= 0 {
+			return patchThrottle{}
+		}
+	}
+	return t
+}
+
+func patchRetryDelay(item *policysyncv1alpha1.CnsVolumePolicySyncItem, now time.Time) time.Duration {
+	if delay := throttleFor(item).NotBefore.Sub(now); delay > 0 {
+		return delay
+	}
+	return patchRecoveryPeriod
+}
+
+// Consume the retry marker with an optimistic lock before sending another PATCH.
+// A restart after consumption must assume the request may have reached the server.
+func (r *Reconciler) setPatchThrottle(ctx context.Context, item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	retry *patchThrottle,
+) error {
+	updated := item.DeepCopy()
+	if retry == nil {
+		delete(updated.Annotations, patchThrottleAnnotation)
+	} else {
+		data, err := json.Marshal(retry)
+		if err != nil {
+			return err
+		}
+		updated.Annotations[patchThrottleAnnotation] = string(data)
+	}
+	want := updated.Annotations[patchThrottleAnnotation]
+	patch := client.MergeFromWithOptions(item, client.MergeFromWithOptimisticLock{})
+	if err := r.client.Patch(ctx, updated, patch); err != nil {
+		return err
+	}
+	if updated.ResourceVersion == item.ResourceVersion || updated.Annotations[patchThrottleAnnotation] != want {
+		return fmt.Errorf("could not persist throttle change for item %s/%s", item.Namespace, item.Name)
+	}
+	*item = *updated
+	return nil
 }
 
 var singleVolumePolicySelection = &cnstypes.CnsQuerySelection{
@@ -146,7 +198,7 @@ func (r *Reconciler) startPlannedItems(
 		}
 		if item.Status.State.HoldsSlot() {
 			available--
-			requeueAfter = minPositiveDuration(requeueAfter, patchRecoveryPeriod)
+			requeueAfter = minPositiveDuration(requeueAfter, patchRetryDelay(item, r.now()))
 		}
 		if err == nil || item.Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
 			delete(r.itemRecheckRetries[syncCR.UID], item.Name)
@@ -207,6 +259,7 @@ func (r *Reconciler) executeItemModify(
 		goneState = policysyncv1alpha1.VolumeSyncStateUnresolved
 	}
 	pvcs := r.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace)
+	retry := throttleFor(item)
 	for attempt := 1; ; attempt++ {
 		pvc, err := pvcs.Get(ctx, item.Spec.PVCName, metav1.GetOptions{})
 		switch {
@@ -232,6 +285,11 @@ func (r *Reconciler) executeItemModify(
 			}
 		}
 
+		// A definite first rejection allows normal error classification again.
+		// A 429 received on replay cannot resolve an earlier uncertain write.
+		if !retry.NotBefore.IsZero() && item.Annotations[patchReplayAnnotation] != "true" {
+			resuming = false
+		}
 		skipReason, skipMsg, err := r.recheckBeforePatch(ctx, item, pvc)
 		if err != nil {
 			return err
@@ -245,6 +303,12 @@ func (r *Reconciler) executeItemModify(
 				policysyncv1alpha1.VolumeSyncStateSkipped, skipReason, skipMsg, nil)
 		}
 
+		if !retry.NotBefore.IsZero() {
+			if err := r.setPatchThrottle(ctx, item, nil); err != nil {
+				return err
+			}
+			retry.NotBefore = time.Time{}
+		}
 		if !resuming {
 			if err := r.recordPatchIntent(ctx, syncCR, item, pvc); err != nil {
 				return err
@@ -279,6 +343,21 @@ func (r *Reconciler) executeItemModify(
 			return nil
 		}
 
+		if apierrors.IsTooManyRequests(err) {
+			retry.Attempts++
+			delay := patchRecoveryPeriod
+			if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
+				delay = time.Duration(seconds) * time.Second
+			}
+			retry.NotBefore = r.now().Add(delay)
+			exhausted := retry.Attempts >= maxThrottleAttempts || !retry.NotBefore.Before(nativeModifyDeadline(syncCR, item))
+			if !resuming && exhausted {
+				return r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateFailed,
+					policysyncv1alpha1.ReasonPatchFailed,
+					fmt.Sprintf("PVC patch throttled %d time(s): %v", retry.Attempts, err), nil)
+			}
+			return r.setPatchThrottle(ctx, item, &retry)
+		}
 		if resuming || (!apierrors.IsConflict(err) && !isNonRetryableClientError(err)) {
 			// A response to a replay says nothing about the earlier attempt.
 			log.Warnf("PVC %s/%s patch outcome requires a live recheck: %v", pvc.Namespace, pvc.Name, err)

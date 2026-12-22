@@ -454,6 +454,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 		trackRequeue = minPositiveDuration(trackRequeue, startRequeue)
 	}
+	// Item deletions during tracking do not change the parent's resource version.
+	// Confirm the final inventory before committing a terminal summary.
+	if !syncCR.Spec.DryRun && len(items) > 0 && allItemsTerminal(items) {
+		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if expected := expectedItemCount(syncCR); len(items) < expected {
+			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
+		}
+		if !allItemsTerminal(items) {
+			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
+		}
+	}
 	completedNow, statusRequeue, err := r.syncParentStatus(ctx, syncCR, items)
 	if err != nil {
 		return reconcile.Result{}, err
@@ -482,6 +496,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return reconcile.Result{}, nil
+}
+
+func allItemsTerminal(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	for i := range items {
+		if !items[i].Status.State.IsTerminal() {
+			return false
+		}
+	}
+	return true
 }
 
 func minPositiveDuration(a, b time.Duration) time.Duration {

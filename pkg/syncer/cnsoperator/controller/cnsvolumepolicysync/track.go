@@ -160,13 +160,16 @@ func (r *Reconciler) trackInProgressItem(
 	}
 
 	if native && specVAC != item.Spec.TargetVAC {
+		if delay := throttleFor(item).NotBefore.Sub(now); delay > 0 {
+			return min(delay, deadline.Sub(now)), nil
+		}
 		if err := r.executeItemModify(ctx, syncCR, item, true); err != nil {
 			return 0, err
 		}
 		if !item.Status.State.HoldsSlot() {
 			return 0, nil
 		}
-		return minPositiveDuration(patchRecoveryPeriod, max(time.Second, deadline.Sub(r.now()))), nil
+		return minPositiveDuration(patchRetryDelay(item, r.now()), max(time.Second, deadline.Sub(r.now()))), nil
 	}
 
 	remaining := deadline.Sub(now)
