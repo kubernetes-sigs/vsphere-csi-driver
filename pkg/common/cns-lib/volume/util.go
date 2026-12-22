@@ -397,6 +397,31 @@ func linkedCloneNotSupportedReason(fault *types.LocalizedMethodFault,
 	return reason
 }
 
+// errVirtualCenterRetired marks a failure that comes from the VirtualCenter an
+// operation started with having been logged out by a configuration reload (its
+// client is gone). It says nothing about what happened on CNS.
+var errVirtualCenterRetired = errors.New("the vCenter instance was retired by a configuration reload")
+
+// isNotAuthenticatedErr reports whether err is a NotAuthenticated fault, that is a
+// call made on a session that has ended.
+func isNotAuthenticatedErr(err error) bool {
+	// govmomi's checks do not look through wrapping, and callers wrap with %w.
+	for ; err != nil; err = errors.Unwrap(err) {
+		if soap.IsSoapFault(err) {
+			switch soap.ToSoapFault(err).VimFault().(type) {
+			case types.NotAuthenticated, *types.NotAuthenticated:
+				return true
+			}
+			return false
+		}
+		if soap.IsVimFault(err) {
+			_, ok := soap.ToVimFault(err).(*types.NotAuthenticated)
+			return ok
+		}
+	}
+	return false
+}
+
 // getCnsVolumeInfoFromTaskResult retrieves the datastoreURL and returns the
 // CnsVolumeInfo object.
 func getCnsVolumeInfoFromTaskResult(ctx context.Context, virtualCenter *cnsvsphere.VirtualCenter, volumeName string,
@@ -429,8 +454,8 @@ func getCnsVolumeInfoFromTaskResult(ctx context.Context, virtualCenter *cnsvsphe
 					// time. The extra hold is a pointer read, next to a vCenter round trip.
 					vimClient := virtualCenter.VimClient()
 					if vimClient == nil {
-						err := fmt.Errorf("vCenter %q has no active client to read the datastore of volume %q",
-							virtualCenter.Config.Host, volumeID.Id)
+						err := fmt.Errorf("%w: vCenter %q has no active client to read the datastore of volume %q",
+							errVirtualCenterRetired, virtualCenter.Config.Host, volumeID.Id)
 						log.Error(err)
 						return nil, csifault.CSIInternalFault, err
 					}

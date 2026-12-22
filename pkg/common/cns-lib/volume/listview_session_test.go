@@ -41,6 +41,14 @@ import (
 // newSimulatorVirtualCenter connects a VirtualCenter to a fresh vcsim.
 func newSimulatorVirtualCenter(t *testing.T, registries ...*simulator.Registry) *cnsvsphere.VirtualCenter {
 	t.Helper()
+	return startSimulator(t, registries...)()
+}
+
+// startSimulator starts a vcsim and returns a function that connects a new
+// VirtualCenter to it each time it is called. Every VirtualCenter has its own
+// session, as the instances before and after a reconnecting reload do.
+func startSimulator(t *testing.T, registries ...*simulator.Registry) func() *cnsvsphere.VirtualCenter {
+	t.Helper()
 	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
 	require.NoError(t, os.WriteFile(confPath, []byte(
 		"[Global]\ncluster-id = \"listview-session-test\"\n\n"+
@@ -64,18 +72,20 @@ func newSimulatorVirtualCenter(t *testing.T, registries ...*simulator.Registry) 
 
 	port, err := strconv.Atoi(server.URL.Port())
 	require.NoError(t, err)
-	vc := &cnsvsphere.VirtualCenter{
-		Config: &cnsvsphere.VirtualCenterConfig{
-			Host:     commontypes.NewFQDN(server.URL.Hostname()),
-			Port:     port,
-			Insecure: true,
-			Username: "user", // simulator.DefaultLogin
-			Password: "pass",
-		},
-		ClientMutex: &sync.Mutex{},
+	return func() *cnsvsphere.VirtualCenter {
+		vc := &cnsvsphere.VirtualCenter{
+			Config: &cnsvsphere.VirtualCenterConfig{
+				Host:     commontypes.NewFQDN(server.URL.Hostname()),
+				Port:     port,
+				Insecure: true,
+				Username: "user", // simulator.DefaultLogin
+				Password: "pass",
+			},
+			ClientMutex: &sync.Mutex{},
+		}
+		require.NoError(t, vc.Connect(context.Background()))
+		return vc
 	}
-	require.NoError(t, vc.Connect(context.Background()))
-	return vc
 }
 
 // newReconfigureTask starts a task on the simulator that always succeeds. It

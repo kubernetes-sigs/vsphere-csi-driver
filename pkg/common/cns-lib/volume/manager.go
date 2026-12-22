@@ -604,7 +604,7 @@ func (m *defaultManager) monitorCreateVolumeTask(ctx context.Context, vc *cnsvsp
 	resp, faultType, err := getCnsVolumeInfoFromTaskResult(ctx, vc, volNameFromInputSpec,
 		volumeOperationRes.VolumeId, taskResult)
 	if err != nil {
-		if isContextFailure(ctx, err) {
+		if isResumableLookupFailure(ctx, err) {
 			// The task succeeded; only the placement lookup this call makes
 			// afterwards ran out of context. Recording Error here would clear
 			// the task ID and leave the volume CNS just created orphaned,
@@ -970,6 +970,16 @@ func isContextFailure(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// isResumableLookupFailure reports whether a failed read of a created volume's
+// placement says nothing about the volume itself, so the create must stay
+// resumable: the request ran out of context, or the VirtualCenter the operation
+// started with was retired by a configuration reload while it waited (no client,
+// or its session ended). Recording Error for these would clear the task ID and
+// the retry would create a second volume.
+func isResumableLookupFailure(ctx context.Context, err error) bool {
+	return isContextFailure(ctx, err) || errors.Is(err, errVirtualCenterRetired) || isNotAuthenticatedErr(err)
+}
+
 // operationNameID returns the form of a volume or snapshot ID used in the name of a
 // CnsVolumeOperationRequest. The ID is a UUID, and a static PV or pre-provisioned snapshot may
 // spell it in capital letters, which a Kubernetes object name does not allow. CNS IDs are
@@ -1243,7 +1253,7 @@ func (m *defaultManager) createVolume(ctx context.Context, vc *cnsvsphere.Virtua
 	// Return CnsVolumeInfo from the taskResult.
 	info, faultType, err := getCnsVolumeInfoFromTaskResult(ctx, vc, volNameFromInputSpec,
 		volumeOperationRes.VolumeId, taskResult)
-	if err != nil && isContextFailure(ctx, err) {
+	if err != nil && isResumableLookupFailure(ctx, err) {
 		// The volume was created; only the placement lookup ran out of
 		// context. There is no persisted record on this path, but the caller
 		// still needs to be able to tell this apart from a failed create.

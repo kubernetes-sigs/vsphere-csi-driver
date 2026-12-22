@@ -182,6 +182,82 @@ func TestPlacementLookupTimeoutKeepsCreateResumable(t *testing.T) {
 	require.Equal(t, volumeID, record.VolumeID)
 }
 
+// TestPlacementLookupOnRetiredInstanceKeepsCreateResumable covers a CreateVolume
+// that is waiting when a configuration reload retires the VirtualCenter it
+// started with. Now that the wait survives the reload, the task result arrives,
+// but the placement lookup that follows runs on the retired instance: it has no
+// client left, or its session has ended. That says nothing about the volume CNS
+// created. Recording it as an error would clear the task ID, and the retry would
+// create a second volume; the record must stay resumable, and the retry (on the
+// current instance) must recover the same volume with its placement.
+func TestPlacementLookupOnRetiredInstanceKeepsCreateResumable(t *testing.T) {
+	notAuthenticated := func() error {
+		fault := &soap.Fault{Code: "ServerFaultCode", String: "The session is not authenticated."}
+		fault.Detail.Fault = types.NotAuthenticated{}
+		return soap.WrapSoapFault(fault)
+	}
+	cases := []struct {
+		name    string
+		retire  func(m *defaultManager)
+		lookup  error
+		wantTry bool // whether the datastore lookup is expected to reach vCenter
+	}{
+		{name: "no client left", retire: func(m *defaultManager) {
+			vc := m.vc()
+			vc.ClientMutex.Lock()
+			vc.Client = nil
+			vc.ClientMutex.Unlock()
+		}},
+		{name: "session ended", lookup: notAuthenticated(), wantTry: true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(logger.NewContextWithLogger(context.Background()), 10*time.Second)
+			defer cancel()
+			volumeName := fmt.Sprintf("pvc-retired-%d", i)
+			taskID, volumeID := fmt.Sprintf("task-9%d", i), fmt.Sprintf("volume-9%d", i)
+			ref := types.ManagedObjectReference{Type: "Task", Value: taskID}
+			store := newFakeOperationStore()
+			store.records[volumeName] = cnsvolumeoperationrequest.CreateVolumeOperationRequestDetails(
+				volumeName, "", "", 0, nil, metav1.Now(), taskID, "", "",
+				taskInvocationStatusInProgress, "", "")
+			spec := &cnstypes.CnsVolumeCreateSpec{Name: volumeName, Metadata: cnstypes.CnsVolumeMetadata{
+				ContainerClusterArray: []cnstypes.CnsContainerCluster{{ClusterId: "cluster"}},
+			}}
+
+			first := newTaskUpdateView()
+			transport := &datastoreLookupTransport{err: tc.lookup, calls: make(chan struct{}, 1)}
+			m := newPlacementTestManager(store, first, newLookupClient(transport))
+			firstDone := runCreate(t, ctx, m, first, spec, ref)
+			if tc.retire != nil {
+				tc.retire(m) // the reload logs the instance out while the create waits
+			}
+			first.view.processTaskUpdate(datastorePlacementUpdate(ref, volumeID))
+			require.ErrorIs(t, (<-firstDone).err, ErrTaskMonitoring)
+			if tc.wantTry {
+				require.Len(t, transport.calls, 1, "the datastore lookup must have been attempted")
+			}
+			record := store.records[volumeName]
+			require.Equal(t, taskInvocationStatusInProgress, record.OperationDetails.TaskStatus,
+				"a lookup on a retired instance says nothing about the task and must not mark it failed")
+			require.Equal(t, taskID, record.OperationDetails.TaskID)
+			require.True(t, IsTaskPending(record))
+
+			// Retry on the current instance: the same task, the same volume.
+			second := newTaskUpdateView()
+			secondManager := newPlacementTestManager(store, second,
+				newLookupClient(&datastoreLookupTransport{calls: make(chan struct{}, 1)}))
+			secondDone := runCreate(t, ctx, secondManager, second, spec, ref)
+			second.view.processTaskUpdate(datastorePlacementUpdate(ref, volumeID))
+			outcome := <-secondDone
+			require.NoError(t, outcome.err)
+			require.Equal(t, volumeID, outcome.info.VolumeID.Id)
+			require.Equal(t, placementDatastoreURL, outcome.info.DatastoreURL)
+			require.Equal(t, taskInvocationStatusSuccess, store.records[volumeName].OperationDetails.TaskStatus)
+		})
+	}
+}
+
 // TestPlacementLookupFailureRecordsVolumeID covers a lookup failure that is not
 // a context expiry. That is a real failure and still gets recorded as one, but
 // the volume CNS created exists, and this record is the only place its ID is
