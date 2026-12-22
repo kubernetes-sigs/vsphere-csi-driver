@@ -29,19 +29,21 @@ import (
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 )
 
 const (
-	maxGuestClusterRefs           = 256
-	defaultStatusUpdateThrottle   = 5 * time.Second
-	cacheLagCompletionRequeue     = 1 * time.Second
-	eventReasonPolicySyncSuccess  = "PolicySyncSucceeded"
-	eventReasonPolicySyncFailed   = "PolicySyncFailed"
-	eventReasonPolicySyncSkipped  = "PolicySyncSkipped"
-	eventReasonPolicySyncUnres    = "PolicySyncUnresolved"
-	eventReasonQuotaExceeded      = "PolicySyncQuotaExceeded"
-	eventReasonUnmatchedVolumeIDs = "UnmatchedVolumeIDs"
+	maxGuestClusterRefs            = 256
+	defaultStatusUpdateThrottle    = 5 * time.Second
+	cacheLagCompletionRequeue      = 1 * time.Second
+	eventReasonPolicySyncRequested = "PolicySyncRequested"
+	eventReasonPolicySyncSuccess   = "PolicySyncSucceeded"
+	eventReasonPolicySyncFailed    = "PolicySyncFailed"
+	eventReasonPolicySyncSkipped   = "PolicySyncSkipped"
+	eventReasonPolicySyncUnres     = "PolicySyncUnresolved"
+	eventReasonQuotaExceeded       = "PolicySyncQuotaExceeded"
+	eventReasonUnmatchedVolumeIDs  = "UnmatchedVolumeIDs"
 )
 
 // listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
@@ -56,7 +58,22 @@ func listItemsForSync(
 		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}); err != nil {
 		return nil, err
 	}
-	return itemList.Items, nil
+	items := itemList.Items[:0]
+	for i := range itemList.Items {
+		if itemBelongsToSweep(&itemList.Items[i], syncCR) {
+			items = append(items, itemList.Items[i])
+		}
+	}
+	return items, nil
+}
+
+func itemBelongsToSweep(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) bool {
+	owner := metav1.GetControllerOfNoCopy(item)
+	return item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name &&
+		owner != nil && owner.UID == syncCR.UID && owner.Name == syncCR.Name &&
+		owner.Kind == "CnsVolumePolicySync" && owner.APIVersion == apis.SchemeGroupVersion.String()
 }
 
 func expectedItemCount(syncCR *policysyncv1alpha1.CnsVolumePolicySync) int {
@@ -93,9 +110,6 @@ func (r *Reconciler) transitionItem(
 			item.Namespace, item.Name, state, err)
 	}
 	*item = *updated
-	if state.IsTerminal() {
-		r.unmarkInFlightStart(syncCR.UID, item)
-	}
 	r.emitPVCTransitionEvent(syncCR, item, pvc)
 	return nil
 }

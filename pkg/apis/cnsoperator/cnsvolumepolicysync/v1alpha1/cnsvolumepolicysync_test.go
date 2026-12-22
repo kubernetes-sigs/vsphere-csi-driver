@@ -105,7 +105,7 @@ func TestAllowedReasons(t *testing.T) {
 		assert.False(t, IsAllowedReason(VolumeSyncStateFailed, r), r)
 	}
 
-	// Rejections of the patch come straight from Planned and are Failed.
+	// Definitive patch rejections are Failed.
 	for _, r := range []string{ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed} {
 		assert.True(t, IsAllowedReason(VolumeSyncStateFailed, r), r)
 	}
@@ -115,8 +115,8 @@ func TestAllowedReasons(t *testing.T) {
 		assert.True(t, IsAllowedReason(VolumeSyncStateFailed, r), "guest reason %s must be a Failed reason", r)
 	}
 	assert.NotContains(t, GuestFailureReasons, ReasonGuestNotResponding)
-	assert.NotContains(t, GuestFailureReasons, ReasonInvalidGuestResult)
-	assert.NotContains(t, GuestFailureReasons, ReasonQuotaExceeded)
+	assert.Contains(t, GuestFailureReasons, ReasonQuotaExceeded)
+	assert.Contains(t, GuestFailureReasons, ReasonPatchFailed)
 
 	// Attached and ModifyInProgress appear under both Skipped and Failed: Skipped means the
 	// Supervisor found the condition, Failed means pvCSI found it in the guest.
@@ -176,150 +176,6 @@ func TestDryRunIsAlwaysSerialized(t *testing.T) {
 	assert.Contains(t, string(b), `"dryRun":false`)
 }
 
-func TestPolicySyncHintRoundTrip(t *testing.T) {
-	when := metav1.NewTime(time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC))
-	hint := PolicySyncHint{
-		Sweep: "relocate-2026-12-09", SweepUID: "9b2f0c3e-1111-2222-3333-444455556666",
-		TargetVAC: "vsan-gold", PreviousVAC: "vsan-silver",
-		StoragePolicyID: "bbbb", FromStoragePolicyID: "aaaa", Time: when,
-	}
-	value, err := MarshalPolicySyncHint(hint)
-	require.NoError(t, err)
-	assert.Less(t, len(value), 1024, "the hint must stay small: it is an annotation")
-
-	got, err := ParsePolicySyncHint(value)
-	require.NoError(t, err)
-	assert.Equal(t, PolicySyncPayloadVersion, got.Version, "the version is always written")
-	assert.Equal(t, hint.Sweep, got.Sweep)
-	assert.Equal(t, hint.SweepUID, got.SweepUID)
-	assert.Equal(t, "vsan-gold", got.TargetVAC)
-	assert.Equal(t, "vsan-silver", got.PreviousVAC, "pvCSI needs the previous VAC to recognise an unchanged PVC")
-	assert.True(t, when.Equal(&got.Time))
-
-	// A PVC that had no VAC yields a hint without the field, and parses back as empty.
-	hint.PreviousVAC = ""
-	value, err = MarshalPolicySyncHint(hint)
-	require.NoError(t, err)
-	assert.NotContains(t, value, "previousVAC")
-	got, err = ParsePolicySyncHint(value)
-	require.NoError(t, err)
-	assert.Empty(t, got.PreviousVAC)
-}
-
-// A pvCSI that cannot use a hint reports Failed / InvalidSupervisorHint, and the Supervisor
-// matches results only by sweepUID, so a rejected hint must still yield its sweepUID.
-func TestParsePolicySyncHintKeepsSweepUIDOnError(t *testing.T) {
-	for name, value := range map[string]string{
-		"newer version":    `{"version":2,"sweepUID":"u","targetVAC":"v"}`,
-		"no version":       `{"sweepUID":"u","targetVAC":"v"}`,
-		"no targetVAC":     `{"version":1,"sweepUID":"u"}`,
-		"wrong field type": " \n" + `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
-		"changed schema":   `{"version":2,"sweepUID":"u","targetVAC":{"name":"v"}}`,
-		// time fails in metav1.Time's own unmarshaler with a *time.ParseError, not a type error.
-		"unparsable time": `{"version":1,"sweepUID":"u","targetVAC":"v","time":"2026-12-09"}`,
-		"numeric time":    `{"version":1,"sweepUID":"u","targetVAC":"v","time":5}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			h, err := ParsePolicySyncHint(value)
-			assert.Error(t, err)
-			require.NotNil(t, h)
-			assert.Equal(t, "u", h.SweepUID)
-		})
-	}
-}
-
-func TestParsePolicySyncHintRejectsNonObjects(t *testing.T) {
-	for _, value := range []string{`not json`, `{`, `"x"`, `[1]`, `123`, `true`, " \nnull", ""} {
-		t.Run(value, func(t *testing.T) {
-			h, err := ParsePolicySyncHint(value)
-			assert.Error(t, err)
-			assert.Nil(t, h)
-		})
-	}
-}
-
-func TestParsePolicySyncHintRejectsUnusableHints(t *testing.T) {
-	tests := map[string]string{
-		"unknown version":  `{"version":2,"sweepUID":"u","targetVAC":"v"}`,
-		"no version":       `{"sweepUID":"u","targetVAC":"v"}`,
-		"no sweepUID":      `{"version":1,"targetVAC":"v"}`,
-		"no targetVAC":     `{"version":1,"sweepUID":"u"}`,
-		"wrong field type": `{"version":"1","sweepUID":"u","targetVAC":"v"}`,
-	}
-	for name, value := range tests {
-		t.Run(name, func(t *testing.T) {
-			_, err := ParsePolicySyncHint(value)
-			assert.Error(t, err)
-		})
-	}
-}
-
-func TestPolicySyncResultRoundTrip(t *testing.T) {
-	result := PolicySyncResult{
-		SweepUID: "9b2f0c3e", State: PolicySyncResultFailed, GuestPVCNamespace: "app-ns", GuestPVCName: "data.db-0",
-		Reason: ReasonNoVACInGuest, Message: "no guest VAC maps to vsan-gold",
-		Time: metav1.NewTime(time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)),
-	}
-	value, err := MarshalPolicySyncResult(result)
-	require.NoError(t, err)
-	assert.Less(t, len(value), 1024)
-
-	got, err := ParsePolicySyncResult(value)
-	require.NoError(t, err)
-	assert.Equal(t, PolicySyncResultFailed, got.State)
-	assert.Equal(t, "app-ns", got.GuestPVCNamespace)
-	assert.Equal(t, "data.db-0", got.GuestPVCName)
-	assert.Equal(t, ReasonNoVACInGuest, got.Reason)
-	// pvCSI reports only reasons the item table knows for Failed.
-	assert.True(t, IsAllowedReason(VolumeSyncStateFailed, got.Reason))
-
-	_, err = ParsePolicySyncResult(`{"version":1,"sweepUID":"u","state":"Applied"}`)
-	assert.NoError(t, err)
-	for _, r := range GuestFailureReasons {
-		_, err = ParsePolicySyncResult(`{"version":1,"sweepUID":"u","state":"Failed","reason":"` + r + `"}`)
-		assert.NoError(t, err, r)
-	}
-}
-
-// The result is written by a VKS cluster, outside the Supervisor's trust boundary: anything the
-// Supervisor would copy into an item must be valid for it.
-func TestParsePolicySyncResultRejectsUntrustedValues(t *testing.T) {
-	for name, value := range map[string]string{
-		"not json":                `{`,
-		"unknown state":           `{"version":1,"sweepUID":"u","state":"Succeeded"}`,
-		"unknown version":         `{"version":9,"sweepUID":"u","state":"Applied"}`,
-		"no sweepUID":             `{"version":1,"state":"Applied"}`,
-		"Failed without reason":   `{"version":1,"sweepUID":"u","state":"Failed"}`,
-		"Failed, Skipped reason":  `{"version":1,"sweepUID":"u","state":"Failed","reason":"AlreadyInSync"}`,
-		"Failed, Supervisor-only": `{"version":1,"sweepUID":"u","state":"Failed","reason":"GuestNotResponding"}`,
-		"Failed, unknown reason":  `{"version":1,"sweepUID":"u","state":"Failed","reason":"Whatever"}`,
-		"Applied with a reason":   `{"version":1,"sweepUID":"u","state":"Applied","reason":"Attached"}`,
-		"Failed, over-long reason": `{"version":1,"sweepUID":"u","state":"Failed","reason":"` +
-			strings.Repeat("A", 65) + `"}`,
-		"invalid namespace": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCNamespace":"app.ns"}`,
-		"over-long namespace": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCNamespace":"` +
-			strings.Repeat("a", 64) + `"}`,
-		"invalid PVC name": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCName":"Bad_Name"}`,
-		"over-long PVC name": `{"version":1,"sweepUID":"u","state":"Applied","guestPVCName":"` +
-			strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 62) + `"}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, err := ParsePolicySyncResult(value)
-			assert.Error(t, err)
-		})
-	}
-
-	// A long message is cut to the item's limit, so copying it never makes the item write fail.
-	value, err := MarshalPolicySyncResult(PolicySyncResult{
-		SweepUID: "u", State: PolicySyncResultFailed, Reason: ReasonGuestWebhookDenied,
-		Message: strings.Repeat("é", 4*MaxMessageLength),
-	})
-	require.NoError(t, err)
-	got, err := ParsePolicySyncResult(value)
-	require.NoError(t, err)
-	assert.Equal(t, MaxMessageLength, utf8.RuneCountInString(got.Message))
-}
-
 func TestDeepCopy(t *testing.T) {
 	ttl := int32(60)
 	in := &CnsVolumePolicySync{
@@ -340,9 +196,16 @@ func TestDeepCopy(t *testing.T) {
 	assert.Equal(t, "x", in.Status.UnmatchedVolumeIDs[0])
 
 	now := metav1.Now()
-	item := &CnsVolumePolicySyncItem{Status: CnsVolumePolicySyncItemStatus{ModifyRequestedTime: &now}}
+	item := &CnsVolumePolicySyncItem{Status: CnsVolumePolicySyncItemStatus{
+		ModifyRequestedTime: &now, GuestRequestedTime: now.DeepCopy(),
+		Guest: &GuestSyncStatus{Phase: GuestSyncPhasePrepared, LastTransitionTime: now},
+	}}
 	cp := item.DeepCopy()
 	cp.Status.ModifyRequestedTime.Time = cp.Status.ModifyRequestedTime.Add(time.Hour)
 	assert.True(t, now.Time.Before(cp.Status.ModifyRequestedTime.Time))
+	cp.Status.GuestRequestedTime.Time = cp.Status.GuestRequestedTime.Add(time.Hour)
+	cp.Status.Guest.Phase = GuestSyncPhaseApplied
+	assert.True(t, now.Time.Before(cp.Status.GuestRequestedTime.Time))
+	assert.Equal(t, GuestSyncPhasePrepared, item.Status.Guest.Phase)
 	assert.NotNil(t, item.DeepCopyObject())
 }

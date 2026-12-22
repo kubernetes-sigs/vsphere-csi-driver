@@ -605,7 +605,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 				clusterFlavor, common.VMPVCStoragePolicyMutability,
 				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
 		}
-		// The policy sync hint watcher needs the pvCSI FSS and the Supervisor capability. As with
+		// The guest policy sync feature needs the pvCSI FSS and the Supervisor capability. As with
 		// VM/PVC storage-policy mutability, both are looked up by the pvCSI FSS name, which
 		// IsFSSEnabled maps to the capability on the Supervisor.
 		policySyncPVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(

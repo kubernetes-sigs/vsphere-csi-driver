@@ -794,7 +794,7 @@ const (
 
 	// CNSBatchRelocatePolicySync is the WCP capability of a Supervisor that supports syncing the
 	// Kubernetes view of a volume's storage policy after a CNS batch relocate: the
-	// CnsVolumePolicySync controller, its CRDs, and the hint handling on Supervisor PVCs. WCP
+	// CnsVolumePolicySync controller and its CRDs. WCP
 	// sets it at build time; there is no vCenter side switch.
 	//
 	// It is in WCPFeatureStatesSupportsLateEnablement, which only makes IsFSSEnabled re-read the
@@ -806,33 +806,15 @@ const (
 	// is a GET on the Capabilities CR.
 	CNSBatchRelocatePolicySync = "supports_CNS_batch_relocate_policy_sync"
 	// CNSBatchRelocatePolicySyncFSS is the pvCSI FSS paired with CNSBatchRelocatePolicySync. The
-	// hint watcher in a VKS cluster runs only when both are enabled.
+	// item watcher in a VKS cluster runs only when both are enabled.
 	CNSBatchRelocatePolicySyncFSS = "CNS_BATCH_RELOCATE_POLICY_SYNC"
 
-	// AnnVolumePolicySync is set by a CnsVolumePolicySync sweep on the PVC it changed, with the
-	// name of the sweep as the value, so the change can be traced. It is set on the Supervisor
-	// PVC for a Supervisor PVC, and by pvCSI on the guest PVC for a VKS-backed PVC. Its key differs
-	// from the item label cnsvolumepolicysync/v1alpha1.LabelSync on purpose: it is an annotation,
-	// so a label selector on PVCs never matches it.
+	// AnnVolumePolicySync records the sweep name on a guest PVC changed by pvCSI.
 	AnnVolumePolicySync = "cns.vmware.com/volume-policy-synced-by"
-	// AnnVolumePolicySyncUID identifies which sweep patched a Supervisor PVC, even if the name is reused.
-	AnnVolumePolicySyncUID = "cns.vmware.com/volume-policy-synced-by-uid"
-	// AnnVolumePolicySyncPreviousVAC records the VAC (possibly empty) a guest PVC had before
-	// pvCSI applied a sweep's hint.
+	// AnnVolumePolicySyncPreviousVAC records the guest PVC's VAC before pvCSI applied a request.
 	AnnVolumePolicySyncPreviousVAC = "cns.vmware.com/volume-policy-sync-previous-vac"
-	// LabelPolicySyncPending is set to "true" on a Supervisor PVC that backs a VKS guest PVC
-	// while a sweep's hint is on it. A hint is JSON and cannot be a label, so the label exists
-	// only so that pvCSI can run one cheap, filtered watch instead of reading every PVC.
-	LabelPolicySyncPending = "cns.vmware.com/policy-sync-pending"
-	// AnnPolicySyncTarget is the Supervisor PVC annotation that carries the hint (a JSON
-	// PolicySyncHint). Only the Supervisor CSI service account may write it.
-	AnnPolicySyncTarget = "cns.vmware.com/policy-sync-target"
-	// AnnPolicySyncResult is the Supervisor PVC annotation that carries pvCSI's result for a hint
-	// (a JSON PolicySyncResult). Only the pvCSI service account of the owning VKS cluster, or the
-	// Supervisor CSI service account when it cleans up, may write it.
-	AnnPolicySyncResult = "cns.vmware.com/policy-sync-result"
-	// AnnPolicySyncOptOut opts a guest PVC, or a whole guest namespace, out of hints from the
-	// Supervisor when its value is PolicySyncOptOutDisabled.
+	// AnnPolicySyncOptOut opts a guest PVC or namespace out of Supervisor policy sync
+	// when its value is PolicySyncOptOutDisabled.
 	AnnPolicySyncOptOut = "cns.vmware.com/policy-sync"
 	// PolicySyncOptOutDisabled is the AnnPolicySyncOptOut value that opts out.
 	PolicySyncOptOutDisabled = "disabled"

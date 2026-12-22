@@ -128,6 +128,13 @@ func TestCnsVolumePolicySyncCRDEnumsMatchGoTypes(t *testing.T) {
 		string(policysyncv1alpha1.VolumeSyncStateFailed), string(policysyncv1alpha1.VolumeSyncStateSkipped),
 		string(policysyncv1alpha1.VolumeSyncStateUnresolved),
 	}, enumValues(itemStatus.Properties["state"]))
+	guest := itemStatus.Properties["guest"]
+	assert.ElementsMatch(t, []string{
+		string(policysyncv1alpha1.GuestSyncPhasePrepared),
+		string(policysyncv1alpha1.GuestSyncPhaseApplied),
+		string(policysyncv1alpha1.GuestSyncPhaseFailed),
+	}, enumValues(guest.Properties["phase"]))
+	assert.ElementsMatch(t, policysyncv1alpha1.GuestFailureReasons, enumValues(guest.Properties["reason"]))
 }
 
 // jsonFields lists the JSON field names of a struct, flattening inlined structs.
@@ -181,6 +188,8 @@ func TestCnsVolumePolicySyncCRDDeclaresEveryGoField(t *testing.T) {
 		{"item spec", itemRoot.Properties["spec"], reflect.TypeOf(policysyncv1alpha1.CnsVolumePolicySyncItemSpec{})},
 		{"item status", itemRoot.Properties["status"],
 			reflect.TypeOf(policysyncv1alpha1.CnsVolumePolicySyncItemStatus{})},
+		{"item guest status", itemRoot.Properties["status"].Properties["guest"],
+			reflect.TypeOf(policysyncv1alpha1.GuestSyncStatus{})},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,4 +348,37 @@ func TestCnsVolumePolicySyncItemSchema(t *testing.T) {
 	assert.EqualValues(t, 63, *status.Properties["guestPVCNamespace"].MaxLength)
 	require.NotNil(t, status.Properties["guestPVCName"].MaxLength)
 	assert.EqualValues(t, 253, *status.Properties["guestPVCName"].MaxLength)
+}
+
+func TestGuestSyncStatusSchema(t *testing.T) {
+	root := rootSchema(loadItemCRD(t))
+	spec := root.Properties["spec"]
+	status := root.Properties["status"]
+	guest := status.Properties["guest"]
+	assert.ElementsMatch(t, []string{"phase", "lastTransitionTime"}, guest.Required)
+	assert.NotContains(t, status.Required, "guest")
+	assert.NotContains(t, status.Properties, "hintWrittenTime")
+	assert.Equal(t, "date-time", status.Properties["guestRequestedTime"].Format)
+	assert.Equal(t, "date-time", guest.Properties["lastTransitionTime"].Format)
+	for _, check := range []struct {
+		field apiextensionsv1.JSONSchemaProps
+		min   int64
+		max   int64
+	}{
+		{spec.Properties["guestPVCUID"], 1, 36},
+		{guest.Properties["pvUID"], 1, 36},
+		{guest.Properties["pvcResourceVersion"], 1, 64},
+		{guest.Properties["previousVAC"], 0, 253},
+		{guest.Properties["targetVAC"], 1, 253},
+		{guest.Properties["targetVACUID"], 1, 36},
+		{guest.Properties["reason"], 0, 64},
+		{guest.Properties["message"], 0, 1024},
+	} {
+		require.NotNil(t, check.field.MaxLength)
+		assert.Equal(t, check.max, *check.field.MaxLength)
+		if check.min > 0 {
+			require.NotNil(t, check.field.MinLength)
+			assert.Equal(t, check.min, *check.field.MinLength)
+		}
+	}
 }

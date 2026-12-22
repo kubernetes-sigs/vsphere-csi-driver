@@ -205,11 +205,11 @@ func classifyPVC(in classifyInput) classifyResult {
 		return res
 	}
 
-	// 12. VKS-backed PVC before the pvCSI hint path is enabled.
+	// 12. VKS-backed PVC before the pvCSI item handling is enabled.
 	if vks.isVKS && !in.allowVKSPath {
 		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
 		res.reason = policysyncv1alpha1.ReasonGuestClusterUnavailable
-		res.message = "VKS guest cluster hint-based policy sync is not yet enabled"
+		res.message = "VKS policy sync is not yet enabled"
 		return res
 	}
 

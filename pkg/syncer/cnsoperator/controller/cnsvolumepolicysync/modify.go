@@ -30,8 +30,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
+	restclient "k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
@@ -53,7 +55,24 @@ const (
 	patchResourceVersionAnnotation = "cns.vmware.com/policy-sync-patch-resource-version"
 )
 
-var errSweepStopped = errors.New("policy sync sweep is no longer active")
+var (
+	errSweepStopped      = errors.New("policy sync sweep is no longer active")
+	errItemChanged       = errors.New("policy sync item changed before patch")
+	errPatchIntentUpdate = errors.New("failed to record policy sync patch intent")
+)
+
+// A start whose update did not return success can still commit at the submitted version.
+type pendingItemStart struct {
+	sweepUID apitypes.UID
+	itemUID  apitypes.UID
+	key      client.ObjectKey
+	version  string
+}
+
+func (p *pendingItemStart) matches(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	return p != nil && p.key == client.ObjectKeyFromObject(item) && p.itemUID == item.UID &&
+		p.version == item.ResourceVersion
+}
 
 type itemRecheckRetry struct {
 	attempts int
@@ -80,77 +99,76 @@ func derefString(p *string) string {
 	return *p
 }
 
-// startPlannedItems starts Planned items up to the remaining concurrency slots in the sweep's
-// shared window, counting both active items from the cache and recently started items that may not
-// have appeared in the cache yet.
+// startPlannedItems fills the remaining slots after tracking. Items must come from
+// a live list, including after startup or a write with an unknown outcome.
 func (r *Reconciler) startPlannedItems(
 	ctx context.Context,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
 ) (time.Duration, error) {
-	maxConcurrent := effectiveMaxConcurrentModifications(syncCR)
-	activeKeys := make(map[string]struct{})
+	available := effectiveMaxConcurrentModifications(syncCR)
 	var planned []*policysyncv1alpha1.CnsVolumePolicySyncItem
-
+	var reserved *policysyncv1alpha1.CnsVolumePolicySyncItem
 	for i := range items {
 		item := &items[i]
-		key := item.Namespace + "/" + item.Name
 		if item.Status.State.HoldsSlot() {
-			activeKeys[key] = struct{}{}
+			available--
 		}
 		if item.Status.State == policysyncv1alpha1.VolumeSyncStatePlanned {
 			planned = append(planned, item)
+			if p := r.pendingStart; p != nil && p.sweepUID == syncCR.UID && p.matches(item) {
+				reserved = item
+			}
 		}
 	}
-
-	// Include started-but-not-yet-observed-in-cache items so a fast re-reconcile never exceeds
-	// maxConcurrentModifications due to informer cache lag.
-	r.mu.Lock()
-	for key := range r.inFlightStarts[syncCR.UID] {
-		activeKeys[key] = struct{}{}
+	if reserved == nil {
+		// Either the write committed and is counted above, or the original CAS
+		// cannot succeed anymore. An unchanged Planned item still needs resolution.
+		r.pendingStart = nil
 	}
-	r.mu.Unlock()
-
-	available := maxConcurrent - len(activeKeys)
 	if available <= 0 || len(planned) == 0 {
 		return 0, nil
 	}
 
 	sort.Slice(planned, func(i, j int) bool {
+		if planned[i] == reserved || planned[j] == reserved {
+			return planned[i] == reserved && planned[j] != reserved
+		}
 		if planned[i].Namespace != planned[j].Namespace {
 			return planned[i].Namespace < planned[j].Namespace
 		}
 		return planned[i].Name < planned[j].Name
 	})
 
-	started := 0
 	var requeueAfter time.Duration
 	var itemErrors error
 	for _, item := range planned {
-		if started >= available {
+		if available <= 0 {
 			break
-		}
-		key := item.Namespace + "/" + item.Name
-		if _, alreadyStarting := activeKeys[key]; alreadyStarting {
-			continue
 		}
 		retry := r.itemRecheckRetries[syncCR.UID][item.Name]
 		if delay := retry.next.Sub(r.now()); delay > 0 {
 			requeueAfter = minPositiveDuration(requeueAfter, delay)
+			if item == reserved {
+				break
+			}
 			continue
 		}
-		consumedSlot, err := r.executeItemModify(ctx, syncCR, item, false)
+		err := r.executeItemModify(ctx, syncCR, item, false)
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		if errors.Is(err, errSweepStopped) {
+		if errors.Is(err, errSweepStopped) || errors.Is(err, errItemChanged) || errors.Is(err, errPatchIntentUpdate) {
 			return 0, err
 		}
-		if consumedSlot || item.Status.State.HoldsSlot() {
-			started++
+		if item.Status.State.HoldsSlot() {
+			available--
 			requeueAfter = minPositiveDuration(requeueAfter, patchRecoveryPeriod)
 		}
 		if err == nil || item.Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
+			if item == reserved {
+				r.pendingStart = nil
+			}
 			delete(r.itemRecheckRetries[syncCR.UID], item.Name)
 			itemErrors = errors.Join(itemErrors, err)
 			continue
@@ -162,7 +180,13 @@ func (r *Reconciler) startPlannedItems(
 			if updateErr := r.transitionItem(ctx, syncCR, item, nil, policysyncv1alpha1.VolumeSyncStateFailed,
 				policysyncv1alpha1.ReasonRecheckFailed, message, nil); updateErr != nil {
 				itemErrors = errors.Join(itemErrors, updateErr)
+				if item == reserved {
+					break
+				}
 			} else {
+				if item == reserved {
+					r.pendingStart = nil
+				}
 				delete(r.itemRecheckRetries[syncCR.UID], item.Name)
 			}
 			continue
@@ -180,145 +204,130 @@ func (r *Reconciler) startPlannedItems(
 		logger.GetLogger(ctx).Warnf("Recheck for item %s/%s failed, retrying in %s: %v",
 			item.Namespace, item.Name, delay, err)
 		requeueAfter = minPositiveDuration(requeueAfter, delay)
+		if item == reserved {
+			break
+		}
 	}
 	return requeueAfter, itemErrors
 }
 
-// executeItemModify runs the re-check and PVC patch for a single item. When resuming is false,
-// the item starts in Planned and is moved to InProgress before patching (crash-safe order of
-// writes). When resuming is true, the item is already InProgress (crash between item write and
-// PVC patch) and is patched directly if the re-check still passes.
-//
-// Returns consumedSlot=true when the item ends in InProgress (holding a concurrency slot).
+// executeItemModify persists the PVC precondition before a native patch. A
+// resumed attempt may have already reached the API server and uses only that
+// version. A fresh, definitively rejected 409 can repeat planning at a new one.
 func (r *Reconciler) executeItemModify(
 	ctx context.Context,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 	resuming bool,
-) (consumedSlot bool, err error) {
+) error {
 	log := logger.GetLogger(ctx).With(
 		"sync", syncCR.Name,
 		"item", item.Namespace+"/"+item.Name,
 		"pvc", item.Namespace+"/"+item.Spec.PVCName,
 	)
-
-	conflicts := 0
-	priorPatchVersion := item.Annotations[patchResourceVersionAnnotation]
-	for {
-		pvc, getErr := r.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace).Get(
-			ctx, item.Spec.PVCName, metav1.GetOptions{})
-		if apierrors.IsNotFound(getErr) {
-			if resuming {
-				return false, r.transitionItem(ctx, syncCR, item, nil,
-					policysyncv1alpha1.VolumeSyncStateUnresolved,
-					policysyncv1alpha1.ReasonPVCDeleted,
-					"PVC was deleted before policy sync patch completed", nil)
-			}
-			return false, r.transitionItem(ctx, syncCR, item, nil,
-				policysyncv1alpha1.VolumeSyncStateSkipped,
-				policysyncv1alpha1.ReasonPVCDeleted,
-				"PVC was deleted before policy sync patch", nil)
-		}
-		if getErr != nil {
-			return false, fmt.Errorf("failed to get PVC %s/%s: %w", item.Namespace, item.Spec.PVCName, getErr)
-		}
-
-		if string(pvc.UID) != item.Spec.PVCUID {
-			if resuming {
-				return false, r.transitionItem(ctx, syncCR, item, nil,
-					policysyncv1alpha1.VolumeSyncStateUnresolved,
-					policysyncv1alpha1.ReasonPVCReplaced,
-					fmt.Sprintf("PVC UID changed from %s to %s before policy sync patch completed",
-						item.Spec.PVCUID, pvc.UID), nil)
-			}
-			return false, r.transitionItem(ctx, syncCR, item, nil,
-				policysyncv1alpha1.VolumeSyncStateSkipped,
-				policysyncv1alpha1.ReasonPVCReplaced,
+	goneState := policysyncv1alpha1.VolumeSyncStateSkipped
+	if item.Status.State.HoldsSlot() {
+		goneState = policysyncv1alpha1.VolumeSyncStateUnresolved
+	}
+	pvcs := r.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace)
+	for attempt := 1; ; attempt++ {
+		pvc, err := pvcs.Get(ctx, item.Spec.PVCName, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return r.transitionItem(ctx, syncCR, item, nil, goneState,
+				policysyncv1alpha1.ReasonPVCDeleted, "PVC was deleted before policy sync patch", nil)
+		case err != nil:
+			return fmt.Errorf("failed to get PVC %s/%s: %w", item.Namespace, item.Spec.PVCName, err)
+		case string(pvc.UID) != item.Spec.PVCUID:
+			return r.transitionItem(ctx, syncCR, item, nil, goneState, policysyncv1alpha1.ReasonPVCReplaced,
 				fmt.Sprintf("PVC was deleted and recreated (UID %s -> %s)", item.Spec.PVCUID, pvc.UID), nil)
-		}
-
-		if pvc.DeletionTimestamp != nil {
-			if resuming {
-				return false, r.transitionItem(ctx, syncCR, item, pvc,
-					policysyncv1alpha1.VolumeSyncStateUnresolved,
-					policysyncv1alpha1.ReasonPVCDeleted,
-					"PVC is being deleted before policy sync patch completed", nil)
-			}
-			return false, r.transitionItem(ctx, syncCR, item, pvc,
-				policysyncv1alpha1.VolumeSyncStateSkipped,
-				policysyncv1alpha1.ReasonPVCDeleted,
+		case pvc.DeletionTimestamp != nil:
+			return r.transitionItem(ctx, syncCR, item, pvc, goneState, policysyncv1alpha1.ReasonPVCDeleted,
 				"PVC is being deleted", nil)
 		}
 
-		// A retried patch may conflict after the API server committed the previous attempt.
-		if item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress &&
-			pvcPatchedBySweep(pvc, syncCR, item) {
+		if resuming {
 			if derefString(pvc.Spec.VolumeAttributesClassName) == item.Spec.TargetVAC {
-				return true, nil
+				return nil // The target is already requested. Tracking will evaluate the result.
 			}
-			return false, r.markItemOvertaken(ctx, syncCR, item, pvc)
+			if !canReplayNativePatch(item, pvc) {
+				return r.markItemOvertaken(ctx, syncCR, item, pvc)
+			}
 		}
-		// Hold the slot if a previous request can still commit. A PVC update fences
-		// that request because its resourceVersion precondition can no longer pass.
-		patchMayStillCommit := priorPatchVersion != "" && priorPatchVersion == pvc.ResourceVersion
 
-		skipReason, skipMsg, recheckErr := r.recheckBeforePatch(ctx, item, pvc)
-		if recheckErr != nil {
-			return false, recheckErr
+		skipReason, skipMsg, err := r.recheckBeforePatch(ctx, item, pvc)
+		if err != nil {
+			return err
 		}
 		if skipReason != "" {
-			if patchMayStillCommit {
-				return true, nil
+			if resuming {
+				// A previous request can still commit at this PVC version.
+				return nil
 			}
-			if err := r.transitionItem(ctx, syncCR, item, pvc,
-				policysyncv1alpha1.VolumeSyncStateSkipped, skipReason, skipMsg, nil); err != nil {
-				return false, err
-			}
-			return false, nil
+			return r.transitionItem(ctx, syncCR, item, pvc,
+				policysyncv1alpha1.VolumeSyncStateSkipped, skipReason, skipMsg, nil)
 		}
 
-		if err := r.recordPatchIntent(ctx, syncCR, item, pvc); err != nil {
-			return false, err
+		if !resuming {
+			if err := r.recordPatchIntent(ctx, syncCR, item, pvc); err != nil {
+				return err
+			}
+			goneState = policysyncv1alpha1.VolumeSyncStateUnresolved
 		}
-		if err := r.checkSweepActive(ctx, syncCR); err != nil {
-			return false, err
+		if err := r.checkPatchAuthorized(ctx, syncCR, item, pvc.ResourceVersion); err != nil {
+			return err
 		}
-		patchErr := r.patchPVCVAC(ctx, syncCR, pvc, item.Spec.TargetVAC)
-		if patchErr == nil {
-			log.Infof("Patched PVC %s/%s to VolumeAttributesClass %q",
-				pvc.Namespace, pvc.Name, item.Spec.TargetVAC)
-			return true, nil
+		if !r.now().Before(nativeModifyDeadline(syncCR, item)) {
+			return nil
 		}
 
-		if apierrors.IsConflict(patchErr) {
-			conflicts++
-			log.Infof("PVC %s/%s patch conflict (%d/%d); re-running re-check",
-				pvc.Namespace, pvc.Name, conflicts, maxPatchConflictRetries)
-			if conflicts < maxPatchConflictRetries {
+		err = r.patchPVCVAC(ctx, pvc, item.Spec.TargetVAC)
+		if err == nil {
+			log.Infof("Patched PVC %s/%s to VolumeAttributesClass %q", pvc.Namespace, pvc.Name, item.Spec.TargetVAC)
+			if r.recorder != nil {
+				r.recorder.Eventf(pvc, corev1.EventTypeNormal, eventReasonPolicySyncRequested,
+					"CnsVolumePolicySync %q requested VolumeAttributesClass %q", syncCR.Name, item.Spec.TargetVAC)
+			}
+			return nil
+		}
+
+		if resuming || (!apierrors.IsConflict(err) && !isNonRetryableClientError(err)) {
+			// A response to a replay says nothing about the earlier attempt.
+			log.Warnf("PVC %s/%s patch outcome requires a live recheck: %v", pvc.Namespace, pvc.Name, err)
+			return nil
+		}
+		if apierrors.IsConflict(err) {
+			log.Infof("PVC %s/%s patch conflict (%d/%d)", pvc.Namespace, pvc.Name, attempt, maxPatchConflictRetries)
+			if attempt < maxPatchConflictRetries {
 				continue
 			}
-			if patchMayStillCommit {
-				return true, nil
-			}
-			return false, r.transitionItem(ctx, syncCR, item, pvc,
+			return r.transitionItem(ctx, syncCR, item, pvc,
 				policysyncv1alpha1.VolumeSyncStateFailed, policysyncv1alpha1.ReasonPatchFailed,
-				fmt.Sprintf("PVC patch conflicted %d times in a row: %v", conflicts, patchErr), nil)
-		}
-		if patchMayStillCommit || !isNonRetryableClientError(patchErr) {
-			// A lost response can follow a committed write. Keep the item InProgress
-			// and use the live PVC on the next reconcile.
-			log.Warnf("PVC %s/%s patch outcome requires a live recheck: %v", pvc.Namespace, pvc.Name, patchErr)
-			return true, nil
+				fmt.Sprintf("PVC patch conflicted %d times in a row: %v", attempt, err), nil)
 		}
 
-		failReason := classifyPatchError(patchErr)
-		if failReason == policysyncv1alpha1.ReasonQuotaExceeded {
+		if apierrors.IsNotFound(err) || apierrors.IsInvalid(err) {
+			// A delete or replacement can race the PATCH itself. Verify the claim
+			// before attributing the server's rejection to admission.
+			live, getErr := pvcs.Get(ctx, pvc.Name, metav1.GetOptions{})
+			switch {
+			case apierrors.IsNotFound(getErr):
+				return r.transitionItem(ctx, syncCR, item, nil, goneState,
+					policysyncv1alpha1.ReasonPVCDeleted, "PVC disappeared before the patch was accepted", nil)
+			case getErr == nil && live.UID != pvc.UID:
+				return r.transitionItem(ctx, syncCR, item, nil, goneState,
+					policysyncv1alpha1.ReasonPVCReplaced, "PVC was replaced before the patch was accepted", nil)
+			case getErr == nil && live.DeletionTimestamp != nil:
+				return r.transitionItem(ctx, syncCR, item, live, goneState,
+					policysyncv1alpha1.ReasonPVCDeleted, "PVC is being deleted", nil)
+			}
+		}
+
+		reason := classifyPatchError(err)
+		if reason == policysyncv1alpha1.ReasonQuotaExceeded {
 			r.recordQuotaExceededEvent(syncCR, item.Namespace, item.Spec.ToStoragePolicyID, item.Spec.TargetVAC)
 		}
-		return false, r.transitionItem(ctx, syncCR, item, pvc,
-			policysyncv1alpha1.VolumeSyncStateFailed,
-			failReason,
-			patchErr.Error(), nil)
+		return r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateFailed, reason, err.Error(), nil)
 	}
 }
 
@@ -327,6 +336,12 @@ func (r *Reconciler) executeItemModify(
 func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	item *policysyncv1alpha1.CnsVolumePolicySyncItem, pvc *corev1.PersistentVolumeClaim,
 ) error {
+	if pvc.ResourceVersion == "" {
+		return fmt.Errorf("PVC %s/%s has no resourceVersion for policy sync", pvc.Namespace, pvc.Name)
+	}
+	if err := r.checkSweepActive(ctx, syncCR); err != nil {
+		return err
+	}
 	setPatchVersion := func(it *policysyncv1alpha1.CnsVolumePolicySyncItem) {
 		if it.Annotations == nil {
 			it.Annotations = make(map[string]string)
@@ -334,15 +349,19 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 		it.Annotations[patchResourceVersionAnnotation] = pvc.ResourceVersion
 	}
 	if item.Status.State != policysyncv1alpha1.VolumeSyncStateInProgress {
+		reservation := &pendingItemStart{
+			sweepUID: syncCR.UID, itemUID: item.UID, key: client.ObjectKeyFromObject(item),
+			version: item.ResourceVersion,
+		}
 		now := metav1.NewTime(r.now())
 		if err := r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateInProgress, "", "",
 			func(it *policysyncv1alpha1.CnsVolumePolicySyncItem) {
 				it.Status.ModifyRequestedTime = &now
 				setPatchVersion(it)
 			}); err != nil {
-			return err
+			r.pendingStart = reservation
+			return fmt.Errorf("%w: %w", errPatchIntentUpdate, err)
 		}
-		r.markInFlightStart(syncCR.UID, item)
 		return nil
 	}
 	if item.Annotations[patchResourceVersionAnnotation] == pvc.ResourceVersion {
@@ -351,7 +370,7 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 	updated := item.DeepCopy()
 	setPatchVersion(updated)
 	if err := r.client.Update(ctx, updated); err != nil {
-		return err
+		return fmt.Errorf("%w for %s/%s: %w", errPatchIntentUpdate, item.Namespace, item.Name, err)
 	}
 	*item = *updated
 	return nil
@@ -366,10 +385,34 @@ func (r *Reconciler) checkSweepActive(ctx context.Context, syncCR *policysyncv1a
 	if err != nil {
 		return fmt.Errorf("failed to check whether sweep %q is active: %w", syncCR.Name, err)
 	}
-	if live.UID != syncCR.UID || !live.DeletionTimestamp.IsZero() || live.Status.Phase.IsTerminal() {
+	if live.UID != syncCR.UID || !live.DeletionTimestamp.IsZero() || live.Spec.DryRun ||
+		live.Status.Phase != policysyncv1alpha1.SyncPhaseModifying ||
+		!meta.IsStatusConditionTrue(live.Status.Conditions, policysyncv1alpha1.ConditionScanComplete) {
 		return errSweepStopped
 	}
 	return nil
+}
+
+// The live item must still authorize this exact write. The parent check also
+// catches a sweep deleted while the controller was rechecking eligibility.
+func (r *Reconciler) checkPatchAuthorized(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	item *policysyncv1alpha1.CnsVolumePolicySyncItem, pvcVersion string,
+) error {
+	live := &policysyncv1alpha1.CnsVolumePolicySyncItem{}
+	err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(item), live)
+	if apierrors.IsNotFound(err) {
+		return errItemChanged
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check policy sync item %s/%s before PVC patch: %w", item.Namespace, item.Name, err)
+	}
+	if live.UID != item.UID || live.ResourceVersion != item.ResourceVersion || !itemBelongsToSweep(live, syncCR) ||
+		!live.DeletionTimestamp.IsZero() || live.Status.State != policysyncv1alpha1.VolumeSyncStateInProgress ||
+		live.Annotations[patchResourceVersionAnnotation] != pvcVersion || pvcVersion == "" {
+		return errItemChanged
+	}
+	return r.checkSweepActive(ctx, syncCR)
 }
 
 // recheckBeforePatch runs the §6.4 safety checks on a freshly read PVC and a fresh single-ID CNS
@@ -382,8 +425,8 @@ func (r *Reconciler) recheckBeforePatch(
 	if isVKSNodeOrBootDiskPVC(pvc) {
 		return policysyncv1alpha1.ReasonVKSNodeVolume, "PVC is now owned by a VirtualMachine or VSphereMachine", nil
 	}
-	if detectVKSBackedPVC(pvc).isVKS {
-		return policysyncv1alpha1.ReasonGuestClusterUnavailable, "VKS-backed PVCs require hint-based policy sync", nil
+	if item.Spec.GuestCluster != "" || item.Spec.GuestClusterID != "" || detectVKSBackedPVC(pvc).isVKS {
+		return policysyncv1alpha1.ReasonGuestClusterUnavailable, "VKS-backed PVCs require guest policy sync", nil
 	}
 	if pvc.Status.Phase != corev1.ClaimBound || pvc.Spec.VolumeName == "" {
 		return policysyncv1alpha1.ReasonPVCChanged, "PVC is no longer bound", nil
@@ -559,17 +602,13 @@ func querySingleVolumePolicy(
 
 func (r *Reconciler) patchPVCVAC(
 	ctx context.Context,
-	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	pvc *corev1.PersistentVolumeClaim,
 	targetVAC string,
 ) error {
 	patchBody := map[string]interface{}{
 		"metadata": map[string]interface{}{
 			"resourceVersion": pvc.ResourceVersion,
-			"annotations": map[string]interface{}{
-				common.AnnVolumePolicySync:    syncCR.Name,
-				common.AnnVolumePolicySyncUID: string(syncCR.UID),
-			},
+			"uid":             pvc.UID,
 		},
 		"spec": map[string]interface{}{
 			"volumeAttributesClassName": targetVAC,
@@ -580,9 +619,14 @@ func (r *Reconciler) patchPVCVAC(
 		return fmt.Errorf("failed to marshal PVC patch: %w", err)
 	}
 
-	_, err = r.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(
-		ctx, pvc.Name, apitypes.MergePatchType, patchBytes, metav1.PatchOptions{})
-	return err
+	return r.patchPVC(ctx, pvc, patchBytes)
+}
+
+func patchPVCOnce(ctx context.Context, api restclient.Interface, pvc *corev1.PersistentVolumeClaim, patch []byte) error {
+	// A 409 authorizes a fresh attempt only when no prior write could have
+	// committed. Disable client-go's automatic retries on Retry-After responses.
+	return api.Patch(apitypes.MergePatchType).Namespace(pvc.Namespace).Resource("persistentvolumeclaims").
+		Name(pvc.Name).MaxRetries(0).Body(patch).Do(ctx).Error()
 }
 
 // isNonRetryableClientError reports definite client rejections. Conflicts trigger
