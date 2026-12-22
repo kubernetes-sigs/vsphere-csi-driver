@@ -416,13 +416,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if syncCR.Spec.DryRun {
 		reader = r.client
 	}
-	items, err := listItemsForSync(ctx, reader, syncCR)
+	items, err := listNonDeletingItemsForSync(ctx, reader, syncCR)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 	if expected := expectedItemCount(syncCR); len(items) < expected {
 		if syncCR.Spec.DryRun {
-			liveItems, err := listItemsForSync(ctx, r.apiReader, syncCR)
+			liveItems, err := listNonDeletingItemsForSync(ctx, r.apiReader, syncCR)
 			if err != nil {
 				return reconcile.Result{}, err
 			}

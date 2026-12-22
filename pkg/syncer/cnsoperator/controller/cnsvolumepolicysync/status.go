@@ -19,6 +19,7 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -77,11 +78,28 @@ func listItemsForSync(
 				items = append(items, *item)
 			}
 		}
-		if page.Continue == "" {
+		// The cache sets a synthetic continue token even for a complete list.
+		if limit == 0 || page.Continue == "" {
 			return items, nil
 		}
 		token = client.Continue(page.Continue)
 	}
+}
+
+// listNonDeletingItemsForSync treats items pending deletion as missing after the scan.
+// Keep them visible to the sweep finalizer so it can retire outstanding requests.
+func listNonDeletingItemsForSync(
+	ctx context.Context,
+	reader client.Reader,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	items, err := listItemsForSync(ctx, reader, syncCR)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+		return !item.DeletionTimestamp.IsZero()
+	}), nil
 }
 
 // Orphan propagation can strip the owner before the sweep finalizer runs.

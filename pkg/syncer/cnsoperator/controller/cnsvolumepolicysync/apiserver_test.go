@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
@@ -75,6 +76,48 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	api, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
 	require.NoError(t, api.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a"}}))
+
+	t.Run("dry run completes with the manager cache", func(t *testing.T) {
+		ctx := t.Context()
+		dryRun := &policysyncv1alpha1.CnsVolumePolicySync{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "dry-run", Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer},
+			},
+			Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true, DryRun: true},
+		}
+		require.NoError(t, api.Create(ctx, dryRun))
+		dryRun.Status.Phase = policysyncv1alpha1.SyncPhaseScanning
+		dryRun.Status.Summary.Scanned = 1
+		dryRun.Status.Conditions = []metav1.Condition{{
+			Type: policysyncv1alpha1.ConditionScanComplete, Status: metav1.ConditionTrue,
+			Reason: policysyncv1alpha1.ReasonScanned, LastTransitionTime: metav1.Now(),
+		}}
+		require.NoError(t, api.Status().Update(ctx, dryRun))
+		plan := retirementItem(dryRun, "dry-run-plan", policysyncv1alpha1.VolumeSyncStatePlanned)
+		require.NoError(t, controllerutil.SetControllerReference(dryRun, plan, scheme))
+		require.NoError(t, api.Create(ctx, plan))
+
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
+		require.NoError(t, err)
+		_, err = mgr.GetCache().GetInformer(ctx, plan)
+		require.NoError(t, err)
+		startPolicySyncTestManager(t, mgr)
+		cacheCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		require.True(t, mgr.GetCache().WaitForCacheSync(cacheCtx))
+		require.NoError(t, mgr.GetClient().Get(cacheCtx, client.ObjectKeyFromObject(plan), plan))
+
+		r := &Reconciler{client: mgr.GetClient(), apiReader: mgr.GetAPIReader()}
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(dryRun)}
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, req.NamespacedName, dryRun))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, dryRun.Status.Phase)
+		require.EqualValues(t, 1, dryRun.Status.Summary.Planned)
+		blocker, err := r.findBlockingSweep(ctx, &policysyncv1alpha1.CnsVolumePolicySync{})
+		require.NoError(t, err)
+		require.Empty(t, blocker)
+	})
 
 	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
 		ObjectMeta: metav1.ObjectMeta{
@@ -306,6 +349,12 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		testNativeReplay(t, api, clients)
 	})
 
+	t.Run("foreground item deletion stops the sweep", func(t *testing.T) {
+		clients, err := clientset.NewForConfig(cfg)
+		require.NoError(t, err)
+		testForegroundItemDeletion(t, api, clients)
+	})
+
 	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
 		parent := &policysyncv1alpha1.CnsVolumePolicySync{
 			ObjectMeta: metav1.ObjectMeta{Name: "orphan", Finalizers: sweep.Finalizers},
@@ -346,9 +395,15 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
 		require.NoError(t, err)
 		r := &Reconciler{client: mgr.GetClient(), apiReader: mgr.GetAPIReader()}
+		key := client.ObjectKeyFromObject(sweep)
+		onlyThisSweep := predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return client.ObjectKeyFromObject(obj) == key
+		})
 		reconciled := make(chan error, 1)
+		// Watch only the parent so the test depends on the sweep deletion event.
 		require.NoError(t, ctrl.NewControllerManagedBy(mgr).
-			For(sweep, builder.WithPredicates(sweepWatchPredicate())).Owns(awaiting).
+			Named("policy-sync-deletion-"+string(sweep.UID)).
+			For(sweep, builder.WithPredicates(sweepWatchPredicate(), onlyThisSweep)).
 			Complete(reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 				result, err := r.Reconcile(ctx, req)
 				select {
@@ -357,13 +412,7 @@ func TestPolicySyncAPIServer(t *testing.T) {
 				}
 				return result, err
 			})))
-		mgrCtx, cancel := context.WithCancel(ctx)
-		done := make(chan error, 1)
-		go func() { done <- mgr.Start(mgrCtx) }()
-		t.Cleanup(func() {
-			cancel()
-			assert.NoError(t, <-done)
-		})
+		startPolicySyncTestManager(t, mgr)
 		select {
 		case err := <-reconciled:
 			require.NoError(t, err)
@@ -383,5 +432,16 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, retired.Status.Reason)
 		require.NotNil(t, retired.Status.Guest)
 		assert.True(t, equality.Semantic.DeepEqual(prepared, *retired.Status.Guest))
+	})
+}
+
+func startPolicySyncTestManager(t *testing.T, mgr ctrl.Manager) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		assert.NoError(t, <-done)
 	})
 }

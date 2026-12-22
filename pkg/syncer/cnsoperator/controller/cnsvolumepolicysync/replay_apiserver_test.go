@@ -26,6 +26,7 @@ import (
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -133,6 +134,43 @@ func testNativeReplay(t *testing.T, api client.WithWatch, k8sClient clientset.In
 		require.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
 		require.Equal(t, policysyncv1alpha1.ReasonOvertaken, item.Status.Reason)
 	})
+}
+
+func testForegroundItemDeletion(t *testing.T, api client.WithWatch, k8sClient clientset.Interface) {
+	t.Helper()
+	ctx := t.Context()
+	r, req, items := newNativeReplayFixture(t, api, k8sClient, "deleting-item", 2)
+	first, second := items[0], items[1]
+	require.NoError(t, api.Delete(ctx, first, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(first), first))
+	require.False(t, first.DeletionTimestamp.IsZero())
+
+	for range 2 {
+		result, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.Empty(t, result)
+	}
+
+	var sweep policysyncv1alpha1.CnsVolumePolicySync
+	require.NoError(t, api.Get(ctx, req.NamespacedName, &sweep))
+	require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, sweep.Status.Phase)
+	ready := meta.FindStatusCondition(sweep.Status.Conditions, policysyncv1alpha1.ConditionReady)
+	require.NotNil(t, ready)
+	require.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
+	require.Empty(t, sweep.Status.StartingItem)
+	require.EqualValues(t, 1, sweep.Status.Summary.Unresolved)
+	require.EqualValues(t, 1, sweep.Status.Summary.Skipped)
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(first), first))
+	require.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, first.Status.State)
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(second), second))
+	require.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, second.Status.State)
+	require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, second.Status.Reason)
+	for _, item := range items {
+		pvcs := k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace)
+		pvc, err := pvcs.Get(ctx, item.Spec.PVCName, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, "vac-a", derefString(pvc.Spec.VolumeAttributesClassName))
+	}
 }
 
 // Use real PVCs, PVs and policy sync resources for version checks. The harness
