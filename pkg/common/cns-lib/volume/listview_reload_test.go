@@ -74,10 +74,15 @@ type reloadFixture struct {
 	newTsk func() types.ManagedObjectReference
 }
 
-func newReloadFixture(t *testing.T) *reloadFixture {
+func newReloadFixture(t *testing.T, beforeListView ...func(oldVC, newVC *cnsvsphere.VirtualCenter)) *reloadFixture {
 	t.Helper()
 	connect := startSimulator(t)
 	oldVC, newVC := connect(), connect()
+	// Runs before the listener starts, so a test can wrap a client's transport
+	// without racing the listener's calls.
+	for _, fn := range beforeListView {
+		fn(oldVC, newVC)
+	}
 	ctx, cancel := context.WithCancel(logger.NewContextWithLogger(context.Background()))
 	l, err := NewListViewImpl(ctx, oldVC)
 	require.NoError(t, err)
@@ -280,4 +285,163 @@ func TestReloadWhenTheViewCannotMoveFallsBackToRebuild(t *testing.T) {
 	nextCh := make(chan TaskResult, 1)
 	require.NoError(t, f.l.AddTask(f.ctx, next, nextCh))
 	requireTaskSucceeded(t, nextCh)
+}
+
+// stallOldSession stands for a vCenter that has gone away or slowed to a crawl:
+// once armed, it holds the calls a retired session's cleanup makes (cancelling
+// the wait, destroying the filter, the collector and the view) until released.
+type stallOldSession struct {
+	inner   soap.RoundTripper
+	armed   atomic.Bool
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stallOldSession) RoundTrip(ctx context.Context, req, res soap.HasFault) error {
+	if s.armed.Load() {
+		switch req.(type) {
+		case *methods.CancelWaitForUpdatesBody, *methods.DestroyPropertyFilterBody,
+			*methods.DestroyPropertyCollectorBody, *methods.DestroyViewBody:
+			<-s.release
+			return errors.New("injected: the old vCenter did not answer")
+		}
+	}
+	return s.inner.RoundTrip(ctx, req, res)
+}
+
+func (s *stallOldSession) releaseAll() { s.once.Do(func() { close(s.release) }) }
+
+func armStallOnOldSession(t *testing.T) (*stallOldSession, func(oldVC, newVC *cnsvsphere.VirtualCenter)) {
+	t.Helper()
+	stall := &stallOldSession{release: make(chan struct{})}
+	t.Cleanup(stall.releaseAll)
+	return stall, func(oldVC, _ *cnsvsphere.VirtualCenter) {
+		stall.inner = oldVC.VimClient().RoundTripper
+		oldVC.VimClient().RoundTripper = stall
+	}
+}
+
+// TestReloadDoesNotWaitForTheOldSessionsCleanup: when the old vCenter does not
+// answer the calls that tear down its collector, view and filter, the listener
+// must still be listening on the new view at once. A task that finishes after
+// the reload is reported, registrations right after the reload succeed, and the
+// reload itself returns without waiting for the old view's destruction.
+func TestReloadDoesNotWaitForTheOldSessionsCleanup(t *testing.T) {
+	slowReconfigure(t, 2*time.Second)
+	stall, install := armStallOnOldSession(t)
+	f := newReloadFixture(t, install)
+
+	before := f.newTsk()
+	beforeCh := make(chan TaskResult, 1)
+	require.NoError(t, f.l.AddTask(f.ctx, before, beforeCh))
+	requireTaskPending(t, f.newVC, before)
+
+	stall.armed.Store(true)
+	start := time.Now()
+	f.l.ResetVirtualCenter(f.ctx, f.newVC)
+	require.Less(t, time.Since(start), 10*time.Second, "the reload must not wait for the old view's destruction")
+
+	// New registrations are not held up behind the move or the old cleanup.
+	after := f.newTsk()
+	afterCh := make(chan TaskResult, 1)
+	addStart := time.Now()
+	require.NoError(t, f.l.AddTask(f.ctx, after, afterCh))
+	require.Less(t, time.Since(addStart), 10*time.Second)
+
+	// Both finish after the reload, and are reported although nothing the old
+	// session's cleanup does has returned.
+	requireTaskSucceeded(t, beforeCh)
+	requireTaskSucceeded(t, afterCh)
+	require.True(t, f.l.IsListViewReady())
+}
+
+// TestReloadBeforeTheListenerHasBuiltItsViewRebuildsOnTheNewInstance is the case
+// where the view is not in service when the reload lands (here: before the
+// listener's first pass). The listener must not use a view created on the
+// instance that is being retired just because it is the one it already holds.
+func TestReloadBeforeTheListenerHasBuiltItsViewRebuildsOnTheNewInstance(t *testing.T) {
+	connect := startSimulator(t)
+	oldVC, newVC := connect(), connect()
+	ctx, cancel := context.WithCancel(logger.NewContextWithLogger(context.Background()))
+	l := &ListViewImpl{taskMap: NewTaskMap(), virtualCenter: oldVC, ctx: ctx}
+	require.NoError(t, l.createListView(ctx, nil))
+	oldView := l.listView.Reference()
+	t.Cleanup(func() {
+		cancel()
+		l.SetListViewNotReady(ctx)
+	})
+
+	// A task registered on that view before the reload. It has no listener yet.
+	vms, err := find.NewFinder(newVC.VimClient()).VirtualMachineList(ctx, "*")
+	require.NoError(t, err)
+	stranded := newReconfigureTask(ctx, t, oldVC, vms[0].Reference()).Reference()
+	strandedCh := make(chan TaskResult, 1)
+	l.taskMap.Upsert(stranded, TaskDetails{Reference: stranded, ResultCh: strandedCh})
+
+	require.False(t, l.IsListViewReady())
+	l.ResetVirtualCenter(ctx, newVC)
+	go l.listenToTaskUpdates()
+
+	requireEventually(t, func() bool {
+		return l.IsListViewReady() && l.listView.Reference() != oldView
+	}, "the listview was not rebuilt on the new instance")
+	require.NoError(t, oldVC.Disconnect(ctx))
+
+	// Its waiter is told the task is no longer monitored, rather than waiting on
+	// a view that has no listener.
+	select {
+	case result := <-strandedCh:
+		require.ErrorIs(t, result.Err, ErrTaskMonitoring)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the waiter on the replaced view was left hanging")
+	}
+
+	// And the view works after the old session is gone.
+	next := newReconfigureTask(ctx, t, newVC, vms[0].Reference()).Reference()
+	nextCh := make(chan TaskResult, 1)
+	require.NoError(t, l.AddTask(ctx, next, nextCh))
+	requireTaskSucceeded(t, nextCh)
+}
+
+// rewriteUnresolvedGUID makes ModifyListView answer with unresolved references
+// that carry a ServerGUID the request did not have.
+type rewriteUnresolvedGUID struct{ inner soap.RoundTripper }
+
+func (r *rewriteUnresolvedGUID) RoundTrip(ctx context.Context, req, res soap.HasFault) error {
+	err := r.inner.RoundTrip(ctx, req, res)
+	if _, ok := req.(*methods.ModifyListViewBody); ok && err == nil {
+		if out, ok := res.(*methods.ModifyListViewBody); ok && out.Res != nil {
+			for i := range out.Res.Returnval {
+				out.Res.Returnval[i].ServerGUID = "another-server-guid"
+			}
+		}
+	}
+	return err
+}
+
+// TestReloadTellsTheWaiterOfATaskTheNewSessionDoesNotKnow: a pending task whose
+// object vCenter no longer has is reported to its waiter even when the
+// reference vCenter hands back differs from the one sent in ServerGUID.
+func TestReloadTellsTheWaiterOfATaskTheNewSessionDoesNotKnow(t *testing.T) {
+	slowReconfigure(t, 2*time.Second)
+	f := newReloadFixture(t, func(_, newVC *cnsvsphere.VirtualCenter) {
+		newVC.VimClient().RoundTripper = &rewriteUnresolvedGUID{inner: newVC.VimClient().RoundTripper}
+	})
+	good := f.newTsk()
+	goodCh := make(chan TaskResult, 1)
+	require.NoError(t, f.l.AddTask(f.ctx, good, goodCh))
+
+	gone := types.ManagedObjectReference{Type: "Task", Value: "task-that-no-longer-exists"}
+	goneCh := make(chan TaskResult, 1)
+	f.l.taskMap.Upsert(gone, TaskDetails{Reference: gone, ResultCh: goneCh})
+
+	f.l.ResetVirtualCenter(f.ctx, f.newVC)
+
+	select {
+	case result := <-goneCh:
+		require.ErrorIs(t, result.Err, ErrTaskMonitoring)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiter of a task the new session does not know was left hanging")
+	}
+	requireTaskSucceeded(t, goodCh)
 }
