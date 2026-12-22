@@ -452,7 +452,10 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - --v=4
-            - --timeout=300s
+            # --timeout must not be set: if set explicitly it overrides both --resize-timeout and --modify-timeout.
+            - --resize-timeout=300s
+            # ControllerModifyVolume (VAC storage policy change) blocks until the Storage vMotion finishes or this expires.
+            - --modify-timeout=1800s
             - --handle-volume-inuse-error=false  # Set this to true if used in vSphere 7.0U1
             - --csi-address=$(ADDRESS)
             - --leader-election

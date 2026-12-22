@@ -3776,15 +3776,19 @@ func (c *controller) checkModifyTargetSuperseded(ctx context.Context, volumeID, 
 //     queue still keeps trying in case the failure
 //     was transient.
 //   - codes.DeadlineExceeded     - the gRPC context deadline expired while the
-//     migration is still in flight. csi-resizer's
-//     per-RPC --timeout is typically much shorter
-//     than a real Storage vMotion, so timeouts are
-//     expected during normal long-running
-//     migrations. DeadlineExceeded is non-final, so
-//     the resizer keeps the PVC InProgress and
-//     fast-retries via the uncertain cache; the
-//     next poll observes the eventual Complete and
-//     finishes cleanly.
+//     migration is still in flight. The deadline is
+//     csi-resizer's per-RPC --modify-timeout
+//     (resizer v2.3.0+), or the shared --timeout if
+//     that is set explicitly (it overrides
+//     --modify-timeout; older resizers only have
+//     --timeout). Either can be shorter than a real
+//     Storage vMotion of a large volume, so timeouts
+//     are expected during long-running migrations.
+//     DeadlineExceeded is non-final, so the
+//     resizer keeps the PVC InProgress and
+//     retries with backoff; the next call rejoins
+//     the in-flight migration, observes the eventual
+//     Complete and finishes cleanly.
 //   - codes.FailedPrecondition   - the requested policy was superseded by a
 //     newer VAC on the PVC. Final but not
 //     Infeasible; csi-resizer drops the old target
@@ -3845,10 +3849,12 @@ func (c *controller) ControllerModifyVolume(ctx context.Context, req *csi.Contro
 	for {
 		select {
 		case <-ctx.Done():
-			// gRPC context deadline (csi-resizer per-RPC --timeout) typically
-			// fires long before a real Storage vMotion completes. Returning
+			// gRPC context deadline (csi-resizer per-RPC --modify-timeout, or
+			// --timeout if set explicitly or on resizers older than v2.3.0) may
+			// fire before a long Storage vMotion completes. Returning
 			// DeadlineExceeded keeps the PVC in InProgress on the resizer side
-			// and triggers a fast retry that rejoins the in-flight migration.
+			// and triggers a retry (with backoff) that rejoins the in-flight
+			// migration.
 			return nil, logger.LogNewErrorCodef(log, codes.DeadlineExceeded,
 				"context cancelled or deadline exceeded while waiting for the storage policy migration of volume %s "+
 					"to complete. The request will be retried", volumeID)
