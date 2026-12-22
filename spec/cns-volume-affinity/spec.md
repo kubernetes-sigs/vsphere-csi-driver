@@ -225,7 +225,7 @@ The specs come from a snapshot taken at the start of the cycle, and in the Workl
 
 ```yaml
 - alert: CnsVolumeAffinityBackfillStuck
-  expr: max by (vc) (vsphere_cns_volume_affinity_pending) > 0
+  expr: max by (vc) (last_over_time(vsphere_cns_volume_affinity_pending[1h])) > 0
   for: 2h
   labels:
     severity: warning
@@ -234,7 +234,11 @@ The specs come from a snapshot taken at the start of the cycle, and in the Workl
     description: "{{ $value }} volume(s) still have no zones or host in CNS after several full sync cycles."
 ```
 
-Two hours is four cycles at the 30-minute full sync interval, which is both the default and the maximum. A first catch-up that itself runs longer than that can also fire the alert, which then clears by itself. If one Prometheus scrapes several Supervisors, also group by the label that identifies the Supervisor.
+Two hours is four cycles at the 30-minute full sync interval, which is both the default and the maximum. A first catch-up that itself runs longer than that can also fire the alert, which then clears by itself.
+
+The gauge exists only in the syncer process that ran the cycle, so its series ends when the syncer restarts or leadership moves. `last_over_time(...[1h])` carries the last value across that gap. Without it, such a gap restarts the two hours, and a stuck backfill never fires the alert if the syncer restarts more often than that. The `for` must stay longer than the 1h window plus one full sync interval, or a normal catch-up fires the alert. For the same reason, the alert can take up to an hour to clear if the syncer restarts just after the backfill has caught up.
+
+If one Prometheus scrapes several Supervisors, also group by the label that identifies the Supervisor.
 
 To find the cause, compare the counts in the syncer log line `affinity backfill updated ... volume(s)` over a few cycles:
 
@@ -243,6 +247,7 @@ To find the cause, compare the counts in the syncer log line `affinity backfill 
 | `updated` stays close to `needed` | CNS accepts the updates but does not return the affinity: vCenter does not persist it, or the client did not negotiate a CNS API version that has the field. |
 | `failed` stays above zero | CNS rejects the updates. The `failed to set affinity of volume` warnings give the error for each volume. |
 | `skipped` stays above zero | The PV could not be read from the API server, as the `skipping affinity of volume` warnings show, or it was deleted or replaced during the cycle. |
+| No such log line in recent cycles | The backfill did not run, so the gauge keeps its last value. Look for the `skipping the affinity backfill this cycle` error, or for `CSI full sync failed with error` when the cycle stopped before it reached the backfill. |
 
 ### 7.4 Tests
 

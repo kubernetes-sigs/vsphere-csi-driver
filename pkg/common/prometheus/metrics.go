@@ -225,9 +225,11 @@ var (
 
 	// CnsVolumeAffinityPendingGaugeVec is a gauge metric that tracks, per vCenter, the
 	// number of block volumes whose PV names zones, or a host, that CNS did not return in
-	// the most recent full sync. It falls to zero once the backfill has caught up.
+	// the most recent full sync. It is set before that cycle's updates are sent, so it falls to
+	// zero one cycle after the backfill has caught up.
 	CnsVolumeAffinityPendingGaugeVec = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "vsphere_cns_volume_affinity_pending",
-		Help: "Number of CNS volumes whose PV names zones or a host that CNS does not return, per vCenter.",
+		Help: "Number of CNS volumes whose PV names zones or a host that CNS did not return, per vCenter. " +
+			"Set before each full sync sends its updates, so it falls to zero one cycle after the backfill catches up.",
 	}, []string{"vc"})
 )
