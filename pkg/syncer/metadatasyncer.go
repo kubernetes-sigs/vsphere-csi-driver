@@ -135,7 +135,7 @@ var (
 	// IsCNSBatchRelocatePolicySyncEnabled is true when the CNS batch relocate policy sync is
 	// enabled: on the Supervisor the CNSBatchRelocatePolicySync WCP capability (the
 	// CnsVolumePolicySync controller); on a Guest additionally the paired
-	// CNSBatchRelocatePolicySyncFSS internal FSS (the hint watcher). It is read once at startup,
+	// CNSBatchRelocatePolicySyncFSS internal FSS for guest item handling. It is read once at startup,
 	// because each IsFSSEnabled check of a disabled late-enabled capability is a GET on the
 	// Capabilities CR; when WCP enables the capability later, HandleLateEnablementOfCapability
 	// restarts the syncer, which then reads it as true. On the Supervisor,
@@ -605,7 +605,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 				clusterFlavor, common.VMPVCStoragePolicyMutability,
 				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
 		}
-		// The policy sync hint watcher needs the pvCSI FSS and the Supervisor capability. As with
+		// The guest policy sync feature needs the pvCSI FSS and the Supervisor capability. As with
 		// VM/PVC storage-policy mutability, both are looked up by the pvCSI FSS name, which
 		// IsFSSEnabled maps to the capability on the Supervisor.
 		policySyncPVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(

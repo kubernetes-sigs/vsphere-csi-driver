@@ -49,7 +49,7 @@ spec:
 
           The item deliberately has no status subresource. The state label and status.state have to
           change together, and the scan creates the item with its first state; both are one write when
-          status is part of the main resource. Users only ever read items.
+          status is part of the main resource. pvCSI writes only status.guest.
         properties:
           apiVersion:
             description: |-
@@ -84,12 +84,17 @@ spec:
                   its VAC if it has one, else the one of its StorageClass.
                 type: string
               guestCluster:
-                description: |-
-                  GuestCluster is the VKS cluster name, for VKS-backed PVCs only. Set means the item is
-                  applied through the pvCSI hint instead of a direct patch.
+                description: GuestCluster is the name of the VKS cluster that owns
+                  the guest PVC.
                 type: string
               guestClusterID:
                 description: GuestClusterID is the VKS cluster UID.
+                type: string
+              guestPVCUID:
+                description: GuestPVCUID identifies the guest claim discovered by
+                  the Supervisor scan.
+                maxLength: 36
+                minLength: 1
                 type: string
               previousVAC:
                 description: |-
@@ -132,21 +137,94 @@ spec:
           status:
             description: CnsVolumePolicySyncItemStatus is the outcome of one item.
             properties:
+              guest:
+                description: Guest is the response written by the owning pvCSI.
+                properties:
+                  lastTransitionTime:
+                    description: LastTransitionTime is when pvCSI entered the current
+                      guest phase, in UTC at second precision.
+                    format: date-time
+                    pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
+                    type: string
+                  message:
+                    description: Message is a diagnostic from pvCSI, limited by TruncateMessage.
+                    maxLength: 1024
+                    type: string
+                  phase:
+                    description: GuestSyncPhase identifies which part of a request
+                      the owning pvCSI has completed.
+                    enum:
+                    - Prepared
+                    - Applied
+                    - Failed
+                    type: string
+                  previousVAC:
+                    description: PreviousVAC is the VAC requested before the guest
+                      patch. Empty means no VAC.
+                    maxLength: 253
+                    type: string
+                  pvUID:
+                    description: PVUID is the UID of the PV bound to the guest PVC.
+                    maxLength: 36
+                    minLength: 1
+                    type: string
+                  pvcResourceVersion:
+                    description: PVCResourceVersion is the guest PVC resource version
+                      before the patch.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  reason:
+                    description: Reason is a GuestFailureReasons value.
+                    enum:
+                    - Infeasible
+                    - StaleRequest
+                    - NoVACInGuest
+                    - AmbiguousVACInGuest
+                    - Attached
+                    - ModifyInProgress
+                    - GuestOptedOut
+                    - GuestWebhookDenied
+                    - QuotaExceeded
+                    maxLength: 64
+                    type: string
+                  targetVAC:
+                    description: TargetVAC is the mapped VAC in the guest cluster.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  targetVACUID:
+                    description: TargetVACUID identifies the guest VAC selected before
+                      the patch.
+                    maxLength: 36
+                    minLength: 1
+                    type: string
+                required:
+                - lastTransitionTime
+                - phase
+                type: object
+                x-kubernetes-validations:
+                - message: Prepared and Applied require the guest PV UID, PVC resource
+                    version, target VAC and target VAC UID
+                  rule: self.phase == 'Failed' || (has(self.pvUID) && has(self.pvcResourceVersion)
+                    && has(self.targetVAC) && has(self.targetVACUID))
+                - message: reason is required only for Failed
+                  rule: (self.phase == 'Failed') == has(self.reason)
+                - message: lastTransitionTime must be nonzero
+                  rule: self.lastTransitionTime > timestamp('0001-01-01T00:00:00Z')
               guestPVCName:
                 maxLength: 253
                 type: string
               guestPVCNamespace:
-                description: |-
-                  GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
-                  PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
-                  them in every result and the guest-reported value wins.
+                description: GuestPVCNamespace and GuestPVCName display the guest
+                  claim identified by the Supervisor scan.
                 maxLength: 63
                 type: string
-              hintWrittenTime:
-                description: |-
-                  HintWrittenTime is when the hint was written, for VKS-backed items. It drives
-                  guestTimeoutMinutes.
+              guestRequestedTime:
+                description: GuestRequestedTime is when a VKS item entered AwaitingGuest,
+                  in UTC at second precision.
                 format: date-time
+                pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
                 type: string
               lastTransitionTime:
                 description: |-
@@ -165,6 +243,48 @@ spec:
                   It drives modifyWaitMinutes.
                 format: date-time
                 type: string
+              nativePatch:
+                description: NativePatch records the Supervisor PVC patch precondition
+                  and retry state.
+                properties:
+                  conflicts:
+                    description: Conflicts counts consecutive definite conflicts awaiting
+                      a fresh recheck.
+                    format: int32
+                    maximum: 3
+                    minimum: 1
+                    type: integer
+                  notBefore:
+                    description: NotBefore is the earliest retry after throttling,
+                      rounded up to a UTC second.
+                    format: date-time
+                    pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
+                    type: string
+                  replayed:
+                    description: Replayed means an earlier PATCH may still have succeeded.
+                    type: boolean
+                  resourceVersion:
+                    description: ResourceVersion is the PVC version required for this
+                      attempt.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  throttleAttempts:
+                    description: ThrottleAttempts counts consecutive HTTP 429 responses.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - resourceVersion
+                type: object
+                x-kubernetes-validations:
+                - message: throttleAttempts and notBefore must be set together
+                  rule: has(self.throttleAttempts) == has(self.notBefore)
+                - message: notBefore must be nonzero
+                  rule: '!has(self.notBefore) || self.notBefore > timestamp(''0001-01-01T00:00:00Z'')'
+                - message: conflicts require a fresh, unthrottled attempt
+                  rule: '!has(self.conflicts) || (!has(self.throttleAttempts) && (!has(self.replayed)
+                    || !self.replayed))'
               reason:
                 description: Reason is a fixed CamelCase word from AllowedReasons
                   for the state.
@@ -177,7 +297,7 @@ spec:
                   \                AwaitingGuest -> Succeeded   (target reached before
                   pvCSI's result)\n\t                 AwaitingGuest -> Failed      (pvCSI
                   reported Failed, or guest timeout)\n\tPlanned -> Failed          (the
-                  patch or the hint write was rejected)\n\tPlanned -> Skipped         (re-check
+                  request could not be made)\n\tPlanned -> Skipped         (re-check
                   before the change, PVC deleted or replaced, or sweep aborted)\n\tInProgress
                   -> Unresolved   (modifyWaitMinutes passed, or another writer changed
                   the VAC)\n\tAwaitingGuest | InProgress -> Unresolved   (PVC deleted
@@ -198,10 +318,23 @@ spec:
             - lastTransitionTime
             - state
             type: object
+            x-kubernetes-validations:
+            - message: guestRequestedTime must be nonzero
+              rule: '!has(self.guestRequestedTime) || self.guestRequestedTime > timestamp(''0001-01-01T00:00:00Z'')'
         required:
         - spec
         - status
         type: object
+        x-kubernetes-validations:
+        - message: AwaitingGuest requires the guest cluster name and ID, guest PVC
+            UID and request time
+          rule: self.status.state != 'AwaitingGuest' || (has(self.spec.guestCluster)
+            && size(self.spec.guestCluster) > 0 && has(self.spec.guestClusterID) &&
+            size(self.spec.guestClusterID) > 0 && has(self.spec.guestPVCUID) && has(self.status.guestRequestedTime))
+        - message: AwaitingGuest requires the target VAC and storage policy ID
+          rule: self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC)
+            && size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) &&
+            size(self.spec.toStoragePolicyID) > 0)
     served: true
     storage: true
     subresources: {}

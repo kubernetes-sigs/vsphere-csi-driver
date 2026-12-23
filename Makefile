@@ -289,6 +289,14 @@ unit-cover:
 build-unit-tests:
 	$(foreach pkg,$(PKGS_WITH_TESTS),go test $(TEST_FLAGS) -c $(pkg); )
 
+# Run the policy sync tests that require a local API server and etcd.
+.PHONY: test-policy-sync-apiserver
+test-policy-sync-apiserver:
+	@test -n "$$KUBEBUILDER_ASSETS" && test -x "$$KUBEBUILDER_ASSETS/kube-apiserver" && \
+		test -x "$$KUBEBUILDER_ASSETS/etcd" || \
+		{ echo 'Set KUBEBUILDER_ASSETS to a directory containing envtest kube-apiserver and etcd binaries.' >&2; exit 1; }
+	go test $(TEST_FLAGS) -run '^TestPolicySyncAPIServer$$' ./pkg/syncer/cnsoperator/controller/cnsvolumepolicysync
+
 INTEGRATION_TEST_PKGS ?=
 .PHONY: integration-unit-test
 integration-unit-test:

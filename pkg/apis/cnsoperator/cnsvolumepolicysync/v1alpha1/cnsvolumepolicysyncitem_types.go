@@ -28,7 +28,7 @@ import (
 //	VKS-backed PVC:  Planned -> AwaitingGuest -> InProgress -> Succeeded | Failed
 //	                 AwaitingGuest -> Succeeded   (target reached before pvCSI's result)
 //	                 AwaitingGuest -> Failed      (pvCSI reported Failed, or guest timeout)
-//	Planned -> Failed          (the patch or the hint write was rejected)
+//	Planned -> Failed          (the request could not be made)
 //	Planned -> Skipped         (re-check before the change, PVC deleted or replaced, or sweep aborted)
 //	InProgress -> Unresolved   (modifyWaitMinutes passed, or another writer changed the VAC)
 //	AwaitingGuest | InProgress -> Unresolved   (PVC deleted or replaced, or sweep aborted)
@@ -44,10 +44,10 @@ const (
 	// VolumeSyncStatePlanned means the PVC is out of sync, a target VAC was found, and nothing
 	// has been changed yet. In a dry run every changeable PVC stays here, and Planned is final.
 	VolumeSyncStatePlanned VolumeSyncState = "Planned"
-	// VolumeSyncStateAwaitingGuest means the hint is on the Supervisor PVC of a VKS-backed PVC
-	// and the sweep is waiting for that cluster's pvCSI. It uses a concurrency slot.
+	// VolumeSyncStateAwaitingGuest means the item is ready for the owning pvCSI to
+	// process. It uses a concurrency slot.
 	VolumeSyncStateAwaitingGuest VolumeSyncState = "AwaitingGuest"
-	// VolumeSyncStateInProgress means the change was requested: the Supervisor PVC was patched,
+	// VolumeSyncStateInProgress means the controller recorded a native patch intent,
 	// or pvCSI reported Applied. It uses a concurrency slot.
 	VolumeSyncStateInProgress VolumeSyncState = "InProgress"
 	// VolumeSyncStateSucceeded means the PVC's currentVolumeAttributesClassName is the target.
@@ -119,15 +119,13 @@ const (
 	ReasonRecheckFailed                = "RecheckFailed"
 	ReasonInfeasible                   = "Infeasible"
 	ReasonGuestNotResponding           = "GuestNotResponding"
-	ReasonInvalidSupervisorHint        = "InvalidSupervisorHint"
-	ReasonStaleSupervisorHint          = "StaleSupervisorHint"
+	ReasonStaleRequest                 = "StaleRequest"
 	ReasonNoVACInGuest                 = "NoVACInGuest"
 	ReasonAmbiguousVACInGuest          = "AmbiguousVACInGuest"
 	ReasonGuestOptedOut                = "GuestOptedOut"
 	ReasonGuestWebhookDenied           = "GuestWebhookDenied"
 	ReasonStillWaiting                 = "StillWaiting"
 	ReasonOvertaken                    = "Overtaken"
-	ReasonInvalidGuestResult           = "InvalidGuestResult"
 )
 
 // AllowedReasons lists the reasons each state may carry. It has a key for every state: Planned,
@@ -136,7 +134,7 @@ const (
 //
 // Attached and ModifyInProgress appear under both Skipped and Failed: Skipped means the
 // Supervisor found the condition itself, Failed means pvCSI found it in the guest after the
-// hint was written. PVCDeleted, PVCReplaced and SweepAborted are Skipped before the change
+// request was issued. PVCDeleted, PVCReplaced and SweepAborted are Skipped before the change
 // was requested and Unresolved after.
 var AllowedReasons = map[VolumeSyncState][]string{
 	VolumeSyncStatePlanned:       nil,
@@ -155,13 +153,11 @@ var AllowedReasons = map[VolumeSyncState][]string{
 		ReasonPVCReplaced, ReasonPVCDeleted, ReasonSweepAborted,
 	},
 	VolumeSyncStateFailed: {
-		// QuotaExceeded, WebhookDenied and PatchFailed are rejections of the patch (or of the
-		// hint write) and come straight from Planned. Infeasible comes from InProgress.
 		ReasonQuotaExceeded, ReasonWebhookDenied, ReasonPatchFailed, ReasonRecheckFailed, ReasonInfeasible,
 		// VKS-backed only: the Supervisor's own.
-		ReasonGuestNotResponding, ReasonInvalidGuestResult,
+		ReasonGuestNotResponding,
 		// VKS-backed only: what pvCSI reports (GuestFailureReasons).
-		ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint, ReasonNoVACInGuest,
+		ReasonStaleRequest, ReasonNoVACInGuest,
 		ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
 		ReasonGuestWebhookDenied,
 	},
@@ -170,13 +166,12 @@ var AllowedReasons = map[VolumeSyncState][]string{
 	},
 }
 
-// GuestFailureReasons are the reasons pvCSI may put in a Failed PolicySyncResult. They are the
-// Failed reasons the guest can detect; the Supervisor's own (such as GuestNotResponding) are not
-// among them. Infeasible is reported when the guest PVC goes Infeasible after Applied.
+// GuestFailureReasons are the reasons pvCSI may put in status.guest when its phase
+// is Failed. Keep this list in sync with the schema enum on GuestSyncStatus.Reason.
 var GuestFailureReasons = []string{
-	ReasonInfeasible, ReasonInvalidSupervisorHint, ReasonStaleSupervisorHint, ReasonNoVACInGuest,
-	ReasonAmbiguousVACInGuest, ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut,
-	ReasonGuestWebhookDenied,
+	ReasonInfeasible, ReasonStaleRequest, ReasonNoVACInGuest, ReasonAmbiguousVACInGuest,
+	ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut, ReasonGuestWebhookDenied,
+	ReasonQuotaExceeded,
 }
 
 // IsAllowedReason reports whether reason is valid for state. An unknown state accepts nothing,
@@ -232,16 +227,22 @@ type CnsVolumePolicySyncItemSpec struct {
 	// changes the outcome of the item.
 	// +optional
 	ComplianceStatus string `json:"complianceStatus,omitempty"`
-	// GuestCluster is the VKS cluster name, for VKS-backed PVCs only. Set means the item is
-	// applied through the pvCSI hint instead of a direct patch.
+	// GuestCluster is the name of the VKS cluster that owns the guest PVC.
 	// +optional
 	GuestCluster string `json:"guestCluster,omitempty"`
 	// GuestClusterID is the VKS cluster UID.
 	// +optional
 	GuestClusterID string `json:"guestClusterID,omitempty"`
+	// GuestPVCUID identifies the guest claim discovered by the Supervisor scan.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	// +optional
+	GuestPVCUID string `json:"guestPVCUID,omitempty"`
 }
 
 // CnsVolumePolicySyncItemStatus is the outcome of one item.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.guestRequestedTime) || self.guestRequestedTime > timestamp('0001-01-01T00:00:00Z')",message="guestRequestedTime must be nonzero"
 type CnsVolumePolicySyncItemStatus struct {
 	State VolumeSyncState `json:"state"`
 	// Reason is a fixed CamelCase word from AllowedReasons for the state.
@@ -253,25 +254,125 @@ type CnsVolumePolicySyncItemStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
-	// HintWrittenTime is when the hint was written, for VKS-backed items. It drives
-	// guestTimeoutMinutes.
+	// NativePatch records the Supervisor PVC patch precondition and retry state.
 	// +optional
-	HintWrittenTime *metav1.Time `json:"hintWrittenTime,omitempty"`
+	NativePatch *NativePatchStatus `json:"nativePatch,omitempty"`
+	// GuestRequestedTime is when a VKS item entered AwaitingGuest, in UTC at second precision.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+	// +optional
+	GuestRequestedTime *metav1.Time `json:"guestRequestedTime,omitempty"`
 	// ModifyRequestedTime is when the change was requested. It drives modifyWaitMinutes.
 	// +optional
 	ModifyRequestedTime *metav1.Time `json:"modifyRequestedTime,omitempty"`
 	// LastTransitionTime is when the item entered its current state. Writers must set it
 	// when creating the item and whenever its state changes. The CRD rejects a zero timestamp.
 	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
-	// GuestPVCNamespace and GuestPVCName identify the guest PVC behind a VKS-backed Supervisor
-	// PVC. The scan copies them from the guest-cluster-pvc annotation when present; pvCSI reports
-	// them in every result and the guest-reported value wins.
+	// GuestPVCNamespace and GuestPVCName display the guest claim identified by the Supervisor scan.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	GuestPVCNamespace string `json:"guestPVCNamespace,omitempty"`
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	GuestPVCName string `json:"guestPVCName,omitempty"`
+	// Guest is the response written by the owning pvCSI.
+	// +optional
+	Guest *GuestSyncStatus `json:"guest,omitempty"`
+}
+
+// NativePatchStatus is written by the Supervisor before patching a native PVC.
+// A replay keeps the original PVC version even if the replay itself is rejected.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.throttleAttempts) == has(self.notBefore)",message="throttleAttempts and notBefore must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.notBefore) || self.notBefore > timestamp('0001-01-01T00:00:00Z')",message="notBefore must be nonzero"
+// +kubebuilder:validation:XValidation:rule="!has(self.conflicts) || (!has(self.throttleAttempts) && (!has(self.replayed) || !self.replayed))",message="conflicts require a fresh, unthrottled attempt"
+type NativePatchStatus struct {
+	// ResourceVersion is the PVC version required for this attempt.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	ResourceVersion string `json:"resourceVersion"`
+	// Conflicts counts consecutive definite conflicts awaiting a fresh recheck.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3
+	// +optional
+	Conflicts int32 `json:"conflicts,omitempty"`
+	// Replayed means an earlier PATCH may still have succeeded.
+	// +optional
+	Replayed bool `json:"replayed,omitempty"`
+	// ThrottleAttempts counts consecutive HTTP 429 responses.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ThrottleAttempts int32 `json:"throttleAttempts,omitempty"`
+	// NotBefore is the earliest retry after throttling, rounded up to a UTC second.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+	// +optional
+	NotBefore *metav1.Time `json:"notBefore,omitempty"`
+}
+
+// GuestSyncPhase identifies which part of a request the owning pvCSI has completed.
+//
+// +kubebuilder:validation:Enum=Prepared;Applied;Failed
+type GuestSyncPhase string
+
+const (
+	// GuestSyncPhasePrepared records the guest patch preconditions before the write.
+	GuestSyncPhasePrepared GuestSyncPhase = "Prepared"
+	// GuestSyncPhaseApplied means the guest claim requests the target VAC.
+	GuestSyncPhaseApplied GuestSyncPhase = "Applied"
+	// GuestSyncPhaseFailed means the guest could not apply the request or observed its failure.
+	GuestSyncPhaseFailed GuestSyncPhase = "Failed"
+)
+
+// GuestFailureReason is a failure that pvCSI can report.
+//
+// +kubebuilder:validation:MaxLength=64
+// +kubebuilder:validation:Enum=Infeasible;StaleRequest;NoVACInGuest;AmbiguousVACInGuest;Attached;ModifyInProgress;GuestOptedOut;GuestWebhookDenied;QuotaExceeded
+type GuestFailureReason string
+
+// GuestSyncStatus records the guest-side outcome and the identities and preconditions
+// frozen before the guest patch. A failure before preparation may omit those fields.
+//
+// +kubebuilder:validation:XValidation:rule="self.phase == 'Failed' || (has(self.pvUID) && has(self.pvcResourceVersion) && has(self.targetVAC) && has(self.targetVACUID))",message="Prepared and Applied require the guest PV UID, PVC resource version, target VAC and target VAC UID"
+// +kubebuilder:validation:XValidation:rule="(self.phase == 'Failed') == has(self.reason)",message="reason is required only for Failed"
+// +kubebuilder:validation:XValidation:rule="self.lastTransitionTime > timestamp('0001-01-01T00:00:00Z')",message="lastTransitionTime must be nonzero"
+type GuestSyncStatus struct {
+	Phase GuestSyncPhase `json:"phase"`
+	// PVUID is the UID of the PV bound to the guest PVC.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	// +optional
+	PVUID string `json:"pvUID,omitempty"`
+	// PVCResourceVersion is the guest PVC resource version before the patch.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	PVCResourceVersion string `json:"pvcResourceVersion,omitempty"`
+	// PreviousVAC is the VAC requested before the guest patch. Empty means no VAC.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	PreviousVAC string `json:"previousVAC,omitempty"`
+	// TargetVAC is the mapped VAC in the guest cluster.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	TargetVAC string `json:"targetVAC,omitempty"`
+	// TargetVACUID identifies the guest VAC selected before the patch.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	// +optional
+	TargetVACUID string `json:"targetVACUID,omitempty"`
+	// Reason is a GuestFailureReasons value.
+	// +optional
+	Reason GuestFailureReason `json:"reason,omitempty"`
+	// Message is a diagnostic from pvCSI, limited by TruncateMessage.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+	// LastTransitionTime is when pvCSI entered the current guest phase, in UTC at second precision.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
 }
 
 // CnsVolumePolicySyncItem is the plan and the result for one PVC that is not in sync. It is a
@@ -279,13 +380,15 @@ type CnsVolumePolicySyncItemStatus struct {
 //
 // The item deliberately has no status subresource. The state label and status.state have to
 // change together, and the scan creates the item with its first state; both are one write when
-// status is part of the main resource. Users only ever read items.
+// status is part of the main resource. pvCSI writes only status.guest.
 //
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +k8s:openapi-gen=true
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:path=cnsvolumepolicysyncitems,scope=Namespaced,shortName=cnsvpsitem
+// +kubebuilder:validation:XValidation:rule="self.status.state != 'AwaitingGuest' || (has(self.spec.guestCluster) && size(self.spec.guestCluster) > 0 && has(self.spec.guestClusterID) && size(self.spec.guestClusterID) > 0 && has(self.spec.guestPVCUID) && has(self.status.guestRequestedTime))",message="AwaitingGuest requires the guest cluster name and ID, guest PVC UID and request time"
+// +kubebuilder:validation:XValidation:rule="self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC) && size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) && size(self.spec.toStoragePolicyID) > 0)",message="AwaitingGuest requires the target VAC and storage policy ID"
 // +kubebuilder:printcolumn:name="PVC",type=string,JSONPath=`.spec.pvcName`
 // +kubebuilder:printcolumn:name="Guest Cluster",type=string,JSONPath=`.spec.guestCluster`,priority=1
 // +kubebuilder:printcolumn:name="Guest NS",type=string,JSONPath=`.status.guestPVCNamespace`,priority=1

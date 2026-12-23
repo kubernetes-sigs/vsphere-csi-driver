@@ -19,6 +19,7 @@ package cnsvolumepolicysync
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -29,34 +30,94 @@ import (
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policysyncv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 )
 
 const (
-	maxGuestClusterRefs           = 256
-	defaultStatusUpdateThrottle   = 5 * time.Second
-	cacheLagCompletionRequeue     = 1 * time.Second
-	eventReasonPolicySyncSuccess  = "PolicySyncSucceeded"
-	eventReasonPolicySyncFailed   = "PolicySyncFailed"
-	eventReasonPolicySyncSkipped  = "PolicySyncSkipped"
-	eventReasonPolicySyncUnres    = "PolicySyncUnresolved"
-	eventReasonQuotaExceeded      = "PolicySyncQuotaExceeded"
-	eventReasonUnmatchedVolumeIDs = "UnmatchedVolumeIDs"
+	maxGuestClusterRefs            = 256
+	itemListPageSize               = 500
+	defaultStatusUpdateThrottle    = 5 * time.Second
+	cacheLagCompletionRequeue      = 1 * time.Second
+	eventReasonPolicySyncRequested = "PolicySyncRequested"
+	eventReasonPolicySyncSuccess   = "PolicySyncSucceeded"
+	eventReasonPolicySyncFailed    = "PolicySyncFailed"
+	eventReasonPolicySyncSkipped   = "PolicySyncSkipped"
+	eventReasonPolicySyncUnres     = "PolicySyncUnresolved"
+	eventReasonQuotaExceeded       = "PolicySyncQuotaExceeded"
+	eventReasonUnmatchedVolumeIDs  = "UnmatchedVolumeIDs"
 )
 
 // listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
 // recreated sweep with the same name never adopts items from a deleting predecessor).
+// Use limit zero with the manager cache. Only a live reader supports pagination.
 func listItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	limit client.Limit,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	itemList := &policysyncv1alpha1.CnsVolumePolicySyncItemList{}
-	if err := reader.List(ctx, itemList,
-		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}); err != nil {
+	selector := client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}
+	var items []policysyncv1alpha1.CnsVolumePolicySyncItem
+	var token client.Continue
+	for {
+		page := &policysyncv1alpha1.CnsVolumePolicySyncItemList{}
+		if err := reader.List(ctx, page, selector, limit, token); err != nil {
+			// Never infer loss or allocate slots from a partial snapshot.
+			return nil, err
+		}
+		if token == "" {
+			items = page.Items[:0]
+		}
+		for i := range page.Items {
+			item := &page.Items[i]
+			if itemBelongsToSweep(item, syncCR) || orphanForRetirement(item, syncCR) {
+				items = append(items, *item)
+			}
+		}
+		// The cache sets a synthetic continue token even for a complete list.
+		if limit == 0 || page.Continue == "" {
+			return items, nil
+		}
+		token = client.Continue(page.Continue)
+	}
+}
+
+// listNonDeletingItemsForSync treats items pending deletion as missing after the scan.
+// Keep them visible to the sweep finalizer so it can retire outstanding requests.
+func listNonDeletingItemsForSync(
+	ctx context.Context,
+	reader client.Reader,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	limit client.Limit,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	items, err := listItemsForSync(ctx, reader, syncCR, limit)
+	if err != nil {
 		return nil, err
 	}
-	return itemList.Items, nil
+	return slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+		return !item.DeletionTimestamp.IsZero()
+	}), nil
+}
+
+// Orphan propagation can strip the owner before the sweep finalizer runs.
+// Only retirement may use the immutable sweep identity and deterministic name
+// in place of a controller reference. Never use this check to authorize a patch.
+func orphanForRetirement(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) bool {
+	return !syncCR.DeletionTimestamp.IsZero() && len(item.OwnerReferences) == 0 &&
+		item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
+		item.Name == policysyncv1alpha1.ItemName(item.Spec.SyncUID, item.Spec.PVCUID)
+}
+
+func itemBelongsToSweep(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) bool {
+	owner := metav1.GetControllerOfNoCopy(item)
+	return item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name &&
+		owner != nil && owner.UID == syncCR.UID && owner.Name == syncCR.Name &&
+		owner.Kind == "CnsVolumePolicySync" && owner.APIVersion == apis.SchemeGroupVersion.String()
 }
 
 func expectedItemCount(syncCR *policysyncv1alpha1.CnsVolumePolicySync) int {
@@ -93,9 +154,6 @@ func (r *Reconciler) transitionItem(
 			item.Namespace, item.Name, state, err)
 	}
 	*item = *updated
-	if state.IsTerminal() {
-		r.unmarkInFlightStart(syncCR.UID, item)
-	}
 	r.emitPVCTransitionEvent(syncCR, item, pvc)
 	return nil
 }
@@ -273,7 +331,6 @@ func (r *Reconciler) syncParentStatus(
 	updated.Status.Summary = summary
 	updated.Status.GuestClusters = guestClusters
 	updated.Status.GuestClustersTruncated = truncated
-
 	scanComplete := meta.IsStatusConditionTrue(updated.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
 
 	// A3 cache-lag completion guard: do not declare the sweep Completed until the item cache

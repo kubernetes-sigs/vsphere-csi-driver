@@ -289,7 +289,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 
 	// List any items already created by an earlier interrupted scan pass of this same sweep so we
 	// neither recreate them nor count a PVC that already has an item as inSync.
-	existingItems, err := listItemsForSync(ctx, r.apiReader, syncCR)
+	existingItems, err := listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 	if err != nil {
 		return fmt.Errorf("failed to list existing items for sweep %q: %w", syncCR.Name, err)
 	}

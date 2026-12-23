@@ -139,9 +139,8 @@ type CnsVolumePolicySyncSpec struct {
 	// +optional
 	MaxConcurrentModifications int32 `json:"maxConcurrentModifications,omitempty"`
 
-	// GuestTimeoutMinutes is how long a VKS-backed PVC may stay AwaitingGuest (hint written, no
-	// response from that cluster's pvCSI) before the item is Failed / GuestNotResponding and the
-	// hint is withdrawn. At most one week, so the value always fits a time.Duration.
+	// GuestTimeoutMinutes is how long an item can wait for pvCSI in AwaitingGuest.
+	// On timeout the item fails and withdraws the request. At most one week.
 	// +kubebuilder:default=30
 	// +kubebuilder:validation:Minimum=5
 	// +kubebuilder:validation:Maximum=10080

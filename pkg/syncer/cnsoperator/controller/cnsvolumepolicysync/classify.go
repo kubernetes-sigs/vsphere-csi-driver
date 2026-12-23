@@ -45,8 +45,7 @@ type classifyInput struct {
 	coveringSPC      string
 	hasMigrationPair bool
 	policies         *policySnapshot
-	// allowVKSPath controls whether VKS-backed PVCs are Planned (true, PR 4) or Skipped with
-	// ReasonGuestClusterUnavailable (false, PR 2).
+	// VKS-backed PVCs stay Skipped with ReasonGuestClusterUnavailable until guest sync is enabled.
 	allowVKSPath bool
 }
 
@@ -205,11 +204,11 @@ func classifyPVC(in classifyInput) classifyResult {
 		return res
 	}
 
-	// 12. VKS-backed PVC before the pvCSI hint path is enabled.
+	// 12. VKS-backed PVC before the pvCSI item handling is enabled.
 	if vks.isVKS && !in.allowVKSPath {
 		res.state = policysyncv1alpha1.VolumeSyncStateSkipped
 		res.reason = policysyncv1alpha1.ReasonGuestClusterUnavailable
-		res.message = "VKS guest cluster hint-based policy sync is not yet enabled"
+		res.message = "VKS policy sync is not yet enabled"
 		return res
 	}
 

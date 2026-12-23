@@ -18,7 +18,6 @@ package cnsvolumepolicysync
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -32,7 +31,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
@@ -45,7 +43,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/flowcontrol"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -171,13 +168,15 @@ func Add(
 		recorder:             recorder,
 		csiNamespace:         commonconfig.GetCSINamespace(),
 		eventCh:              eventCh,
-		allowVKSPath:         false, // Enabled in PR 4 once the pvCSI hint watcher lands.
+		allowVKSPath:         false, // Enable when Supervisor and guest item handling are both implemented.
 		statusUpdateThrottle: defaultStatusUpdateThrottle,
 		nowFunc:              time.Now,
-		inFlightStarts:       make(map[apitypes.UID]map[string]struct{}),
-		lastStatusWrite:      make(map[apitypes.UID]time.Time),
-		scanAttempts:         make(map[apitypes.UID]int),
-		quotaEventsEmitted:   make(map[string]struct{}),
+		patchPVC: func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, patch []byte) error {
+			return patchPVCOnce(ctx, k8sClient.CoreV1().RESTClient(), pvc, patch)
+		},
+		lastStatusWrite:    make(map[apitypes.UID]time.Time),
+		scanAttempts:       make(map[apitypes.UID]int),
+		quotaEventsEmitted: make(map[string]struct{}),
 	}
 
 	if err := mgr.Add(manager.RunnableFunc(func(mgrCtx context.Context) error {
@@ -204,7 +203,7 @@ func Add(
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(controllerName).
 		For(&policysyncv1alpha1.CnsVolumePolicySync{},
-			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+			builder.WithPredicates(sweepWatchPredicate())).
 		Owns(&policysyncv1alpha1.CnsVolumePolicySyncItem{}).
 		WatchesRawSource(source.Channel(eventCh, &handler.EnqueueRequestForObject{})).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
@@ -242,6 +241,7 @@ type Reconciler struct {
 	configInfo       *commonconfig.ConfigurationInfo
 	volumeManager    volumes.Manager
 	k8sClient        clientset.Interface
+	patchPVC         func(context.Context, *corev1.PersistentVolumeClaim, []byte) error
 	pvLister         corelisters.PersistentVolumeLister
 	pvcLister        corelisters.PersistentVolumeClaimLister
 	vaLister         storagelistersv1.VolumeAttachmentLister
@@ -251,8 +251,8 @@ type Reconciler struct {
 	csiNamespace     string
 	eventCh          chan event.GenericEvent
 
-	// allowVKSPath controls whether VKS-backed PVCs are planned (PR 4) or skipped with
-	// ReasonGuestClusterUnavailable (PR 2).
+	// allowVKSPath controls whether VKS-backed PVCs are planned or skipped with
+	// ReasonGuestClusterUnavailable.
 	allowVKSPath bool
 
 	// Injectable knobs for unit tests.
@@ -264,7 +264,9 @@ type Reconciler struct {
 	itemRecheckRetries map[apitypes.UID]map[string]itemRecheckRetry
 
 	mu                 sync.Mutex
-	inFlightStarts     map[apitypes.UID]map[string]struct{}
+	watchedSweepUID    apitypes.UID
+	watchedSweepName   string
+	activePVCs         map[client.ObjectKey]struct{} // namespace and PVC UID
 	lastStatusWrite    map[apitypes.UID]time.Time
 	scanAttempts       map[apitypes.UID]int
 	quotaEventsEmitted map[string]struct{}
@@ -279,48 +281,40 @@ func (r *Reconciler) now() time.Time {
 	return time.Now()
 }
 
-func (r *Reconciler) markInFlightStart(syncUID apitypes.UID, item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.inFlightStarts == nil {
-		r.inFlightStarts = make(map[apitypes.UID]map[string]struct{})
-	}
-	if r.inFlightStarts[syncUID] == nil {
-		r.inFlightStarts[syncUID] = make(map[string]struct{})
-	}
-	r.inFlightStarts[syncUID][item.Namespace+"/"+item.Name] = struct{}{}
-}
-
-func (r *Reconciler) unmarkInFlightStart(syncUID apitypes.UID, item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if m := r.inFlightStarts[syncUID]; m != nil {
-		delete(m, item.Namespace+"/"+item.Name)
+// Allow deletion to trigger reconciliation even when the object's generation
+// did not change. In particular, background deletion can leave the items intact.
+func sweepWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil &&
+				(e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+					(e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()))
+		},
 	}
 }
 
-func (r *Reconciler) clearObservedInFlightStarts(
-	syncUID apitypes.UID,
-	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
+func (r *Reconciler) watchActivePVCs(
+	syncCR *policysyncv1alpha1.CnsVolumePolicySync, items []policysyncv1alpha1.CnsVolumePolicySyncItem,
 ) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	m := r.inFlightStarts[syncUID]
-	if len(m) == 0 {
-		return
-	}
+	active := make(map[client.ObjectKey]struct{})
 	for i := range items {
-		if items[i].Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
-			delete(m, items[i].Namespace+"/"+items[i].Name)
+		item := &items[i]
+		if item.Status.State.HoldsSlot() {
+			active[client.ObjectKey{Namespace: item.Namespace, Name: item.Spec.PVCUID}] = struct{}{}
 		}
 	}
+	r.mu.Lock()
+	r.watchedSweepUID, r.watchedSweepName, r.activePVCs = syncCR.UID, syncCR.Name, active
+	r.mu.Unlock()
 }
 
 func (r *Reconciler) cleanupSyncMemory(syncUID apitypes.UID) {
 	delete(r.itemRecheckRetries, syncUID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.inFlightStarts, syncUID)
+	if r.watchedSweepUID == syncUID {
+		r.watchedSweepUID, r.watchedSweepName, r.activePVCs = "", "", nil
+	}
 	delete(r.lastStatusWrite, syncUID)
 	delete(r.scanAttempts, syncUID)
 	prefix := string(syncUID) + ":"
@@ -348,8 +342,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// 1. Handle deletion via finalizer.
 	if !syncCR.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(syncCR, cnsoperatortypes.CNSVolumePolicySyncFinalizer) {
-			if err := r.cleanupHintsForSweep(ctx, syncCR); err != nil {
-				log.Errorf("Failed to clean up hints for deleting sweep %q: %v", syncCR.Name, err)
+			if err := r.retireDeletingSweepItems(ctx, syncCR); err != nil {
+				log.Errorf("Failed to retire items for deleting sweep %q: %v", syncCR.Name, err)
 				return reconcile.Result{}, err
 			}
 			updated := syncCR.DeepCopy()
@@ -416,46 +410,75 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.mu.Unlock()
 	}
 
-	items, err := listItemsForSync(ctx, r.client, syncCR)
+	// Track from the cache. A full count can still hide a recent start, so
+	// always count slots from a live snapshot before starting more work.
+	items, err := listNonDeletingItemsForSync(ctx, r.client, syncCR, 0)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if expected := expectedItemCount(syncCR); len(items) < expected {
-		// ScanComplete is written after all Creates returned. A consistent API list can
-		// distinguish informer lag from permanent loss, such as namespace deletion.
-		liveItems, err := listItemsForSync(ctx, r.apiReader, syncCR)
+	expected := expectedItemCount(syncCR)
+	live := len(items) < expected || (!syncCR.Spec.DryRun && canStartItems(syncCR, items))
+	if live {
+		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if len(liveItems) < expected {
-			return r.failSweepForMissingItems(ctx, syncCR, liveItems, expected)
+		if len(items) < expected {
+			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
 		}
-		return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
+		if syncCR.Spec.DryRun {
+			return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
+		}
 	}
 
 	var trackRequeue time.Duration
 	if !syncCR.Spec.DryRun {
-		r.clearObservedInFlightStarts(syncCR.UID, items)
+		r.watchActivePVCs(syncCR, items)
 		trackRequeue, err = r.trackInProgressItems(ctx, syncCR, items)
-		if errors.Is(err, errSweepStopped) {
+		if errors.Is(err, errSweepStopped) || errors.Is(err, errItemChanged) {
 			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		if ctx.Err() != nil {
 			return reconcile.Result{}, ctx.Err()
 		}
-		startRequeue, startErr := r.startPlannedItems(ctx, syncCR, items)
-		if errors.Is(startErr, errSweepStopped) {
+		// A PVC may have finished during cached tracking and freed a slot.
+		if !live && canStartItems(syncCR, items) {
+			current, listErr := listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+			if listErr != nil {
+				return reconcile.Result{}, listErr
+			}
+			if len(current) < expected {
+				return r.failSweepForMissingItems(ctx, syncCR, current, expected)
+			}
+			items = current
+			live = true
+		}
+		var startRequeue time.Duration
+		var startErr error
+		if live {
+			startRequeue, startErr = r.startPlannedItems(ctx, syncCR, items)
+		}
+		r.watchActivePVCs(syncCR, items)
+		if errors.Is(startErr, errSweepStopped) || errors.Is(startErr, errItemChanged) {
 			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		if itemErrors := errors.Join(err, startErr); itemErrors != nil {
 			return reconcile.Result{}, itemErrors
 		}
 		trackRequeue = minPositiveDuration(trackRequeue, startRequeue)
-
-		// Refresh items so status reflects transitions made during this reconcile pass.
-		items, err = listItemsForSync(ctx, r.client, syncCR)
+	}
+	// Item deletions during tracking do not change the parent's resource version.
+	// Confirm the final inventory before committing a terminal summary.
+	if !syncCR.Spec.DryRun && len(items) > 0 && allItemsTerminal(items) {
+		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 		if err != nil {
 			return reconcile.Result{}, err
+		}
+		if len(items) < expected {
+			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
+		}
+		if !allItemsTerminal(items) {
+			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
 		}
 	}
 	completedNow, statusRequeue, err := r.syncParentStatus(ctx, syncCR, items)
@@ -469,17 +492,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	// Ensure newly started InProgress items also schedule a modifyWaitMinutes deadline requeue.
-	waitDur := effectiveModifyWaitDuration(syncCR)
 	now := r.now()
 	for i := range items {
 		if items[i].Status.State != policysyncv1alpha1.VolumeSyncStateInProgress {
 			continue
 		}
-		startTime := items[i].Status.LastTransitionTime.Time
-		if items[i].Status.ModifyRequestedTime != nil && !items[i].Status.ModifyRequestedTime.IsZero() {
-			startTime = items[i].Status.ModifyRequestedTime.Time
-		}
-		rem := startTime.Add(waitDur).Sub(now)
+		rem := nativeModifyDeadline(syncCR, &items[i]).Sub(now)
 		if rem < time.Second {
 			rem = time.Second
 		}
@@ -491,6 +509,33 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return reconcile.Result{}, nil
+}
+
+func canStartItems(syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
+) bool {
+	free := effectiveMaxConcurrentModifications(syncCR)
+	planned := false
+	for i := range items {
+		state := items[i].Status.State
+		if state.HoldsSlot() {
+			free--
+			if free == 0 {
+				return false
+			}
+		}
+		planned = planned || state == policysyncv1alpha1.VolumeSyncStatePlanned
+	}
+	return planned
+}
+
+func allItemsTerminal(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	for i := range items {
+		if !items[i].Status.State.IsTerminal() {
+			return false
+		}
+	}
+	return true
 }
 
 func minPositiveDuration(a, b time.Duration) time.Duration {
@@ -520,14 +565,16 @@ func (r *Reconciler) findBlockingSweep(
 	var earlierPending *policysyncv1alpha1.CnsVolumePolicySync
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.UID == syncCR.UID || !other.DeletionTimestamp.IsZero() {
+		if other.UID == syncCR.UID {
 			continue
 		}
-		if other.Status.Phase == policysyncv1alpha1.SyncPhaseScanning ||
-			other.Status.Phase == policysyncv1alpha1.SyncPhaseModifying {
+		active := other.Status.Phase == policysyncv1alpha1.SyncPhaseScanning ||
+			other.Status.Phase == policysyncv1alpha1.SyncPhaseModifying
+		if active && (other.DeletionTimestamp.IsZero() ||
+			controllerutil.ContainsFinalizer(other, cnsoperatortypes.CNSVolumePolicySyncFinalizer)) {
 			return other.Name, nil
 		}
-		if other.Status.Phase.IsTerminal() {
+		if other.Status.Phase.IsTerminal() || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if isEarlierSweep(other, syncCR) {
@@ -637,20 +684,9 @@ func (r *Reconciler) failSweepForMissingItems(
 	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
 	expected int,
 ) (reconcile.Result, error) {
-	for i := range items {
-		item := &items[i]
-		if item.Status.State.IsFinal(syncCR.Spec.DryRun) {
-			continue
-		}
-		state := policysyncv1alpha1.VolumeSyncStateSkipped
-		if item.Status.State.HoldsSlot() {
-			state = policysyncv1alpha1.VolumeSyncStateUnresolved
-		}
-		if err := r.transitionItem(ctx, syncCR, item, nil, state, policysyncv1alpha1.ReasonSweepAborted,
-			"sweep stopped because items from the completed scan are missing", nil); err != nil {
-			// Retry from a fresh API list. Already finalized items will be skipped.
-			return reconcile.Result{}, err
-		}
+	if err := r.retireItems(ctx, syncCR, items,
+		"sweep stopped because items from the completed scan are missing"); err != nil {
+		return reconcile.Result{}, err
 	}
 
 	status := &syncCR.Status
@@ -756,129 +792,85 @@ func (r *Reconciler) enqueueSyncName(name string) {
 }
 
 func (r *Reconciler) onPVCUpdate(oldObj, newObj interface{}) {
-	newPVC := extractPVC(newObj)
-	if newPVC == nil {
-		return
-	}
-	oldPVC := extractPVC(oldObj)
-	for _, syncName := range syncNamesFromPVC(newPVC) {
-		r.enqueueSyncName(syncName)
-	}
-	if oldPVC != nil {
-		for _, syncName := range syncNamesFromPVC(oldPVC) {
-			r.enqueueSyncName(syncName)
-		}
+	oldName := r.activeSweepForPVC(extractPVC(oldObj))
+	newName := r.activeSweepForPVC(extractPVC(newObj))
+	r.enqueueSyncName(newName)
+	if oldName != newName {
+		r.enqueueSyncName(oldName)
 	}
 }
 
 func (r *Reconciler) onPVCDelete(obj interface{}) {
-	pvc := extractPVC(obj)
+	r.enqueueSyncName(r.activeSweepForPVC(extractPVC(obj)))
+}
+
+func (r *Reconciler) activeSweepForPVC(pvc *corev1.PersistentVolumeClaim) string {
 	if pvc == nil {
-		return
+		return ""
 	}
-	for _, syncName := range syncNamesFromPVC(pvc) {
-		r.enqueueSyncName(syncName)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.activePVCs[client.ObjectKey{Namespace: pvc.Namespace, Name: string(pvc.UID)}]; ok {
+		return r.watchedSweepName
 	}
+	return ""
 }
 
 func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
-	if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
-		return pvc
-	}
 	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		if pvc, ok := tombstone.Obj.(*corev1.PersistentVolumeClaim); ok {
-			return pvc
+		obj = tombstone.Obj
+	}
+	pvc, _ := obj.(*corev1.PersistentVolumeClaim)
+	return pvc
+}
+
+func (r *Reconciler) retireDeletingSweepItems(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) error {
+	items, err := listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+	if err != nil {
+		return err
+	}
+	if err := r.retireItems(ctx, syncCR, items, "sweep was deleted"); err != nil {
+		// TODO(next PR): define how to recover from a permanently unwritable
+		// item without releasing the finalizer while a guest can still act.
+		return err
+	}
+	items, err = listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if !items[i].Status.State.IsFinal(syncCR.Spec.DryRun) {
+			return fmt.Errorf("deleting sweep %q still has nonfinal item %s/%s", syncCR.Name,
+				items[i].Namespace, items[i].Name)
 		}
 	}
 	return nil
 }
 
-// syncNamesFromPVC returns the CnsVolumePolicySync name(s) associated with pvc via either
-// AnnVolumePolicySync (direct Supervisor PVC patch) or AnnPolicySyncTarget (VKS hint).
-func syncNamesFromPVC(pvc *corev1.PersistentVolumeClaim) []string {
-	if pvc == nil || len(pvc.Annotations) == 0 {
-		return nil
-	}
-	var names []string
-	seen := make(map[string]struct{}, 2)
-	add := func(name string) {
-		if name == "" {
-			return
+// retireItems withdraws authorization while preserving outcomes and dry-run plans.
+func (r *Reconciler) retireItems(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	items []policysyncv1alpha1.CnsVolumePolicySyncItem, message string,
+) error {
+	var failures []error
+	for i := range items {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if _, dup := seen[name]; dup {
-			return
-		}
-		seen[name] = struct{}{}
-		names = append(names, name)
-	}
-	add(pvc.Annotations[common.AnnVolumePolicySync])
-	if rawHint := pvc.Annotations[common.AnnPolicySyncTarget]; rawHint != "" {
-		hint, _ := policysyncv1alpha1.ParsePolicySyncHint(rawHint)
-		if hint != nil {
-			add(hint.Sweep)
-		}
-	}
-	return names
-}
-
-// cleanupHintsForSweep removes any policy-sync hint, pending label, and matching result on
-// Supervisor PVCs written by syncCR (matching sweepUID) when the sweep is deleted.
-func (r *Reconciler) cleanupHintsForSweep(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
-	if r.k8sClient == nil {
-		return nil
-	}
-	selector := labels.SelectorFromSet(labels.Set{common.LabelPolicySyncPending: "true"})
-	pvcs, err := r.k8sClient.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx,
-		metav1.ListOptions{LabelSelector: selector.String()})
-	if err != nil {
-		return fmt.Errorf("failed to list policy-sync-pending PVCs for cleanup: %w", err)
-	}
-	sweepUID := string(syncCR.UID)
-	for i := range pvcs.Items {
-		pvc := &pvcs.Items[i]
-		if !hasPolicySyncHint(pvc, sweepUID) {
+		item := &items[i]
+		if item.Status.State.IsFinal(syncCR.Spec.DryRun) {
 			continue
 		}
-		claims := r.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace)
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			livePVC, err := claims.Get(ctx, pvc.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
-			}
-			if !hasPolicySyncHint(livePVC, sweepUID) {
-				return nil
-			}
-			annotations := map[string]interface{}{common.AnnPolicySyncTarget: nil}
-			if rawRes := livePVC.Annotations[common.AnnPolicySyncResult]; rawRes != "" {
-				var res policysyncv1alpha1.PolicySyncResult
-				if json.Unmarshal([]byte(rawRes), &res) == nil && res.SweepUID == sweepUID {
-					annotations[common.AnnPolicySyncResult] = nil
-				}
-			}
-			patch, err := json.Marshal(map[string]interface{}{
-				"metadata": map[string]interface{}{
-					"resourceVersion": livePVC.ResourceVersion,
-					"labels":          map[string]interface{}{common.LabelPolicySyncPending: nil},
-					"annotations":     annotations,
-				},
-			})
-			if err != nil {
-				return err
-			}
-			// ResourceVersion protects both the hint and the result from concurrent writes.
-			_, err = claims.Patch(ctx, pvc.Name, apitypes.MergePatchType, patch, metav1.PatchOptions{})
-			return err
-		})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to remove policy-sync hint from PVC %s/%s: %w",
-				pvc.Namespace, pvc.Name, err)
+		state := policysyncv1alpha1.VolumeSyncStateSkipped
+		if item.Status.State.HoldsSlot() {
+			state = policysyncv1alpha1.VolumeSyncStateUnresolved
+		}
+		if err := r.transitionItem(ctx, syncCR, item, nil, state, policysyncv1alpha1.ReasonSweepAborted,
+			message, nil); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	return nil
-}
 
-func hasPolicySyncHint(pvc *corev1.PersistentVolumeClaim, sweepUID string) bool {
-	// The UID can still identify the owner of a hint whose payload is invalid.
-	hint, _ := policysyncv1alpha1.ParsePolicySyncHint(pvc.Annotations[common.AnnPolicySyncTarget])
-	return hint != nil && sweepUID != "" && hint.SweepUID == sweepUID
+	return errors.Join(failures...)
 }

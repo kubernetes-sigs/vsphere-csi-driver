@@ -196,7 +196,7 @@ func loadNamespaceAttachments(
 }
 
 // isPVCAttachedFresh performs a fresh attachment check for a single PVC across all attachment
-// sources before patching or writing a hint.
+// sources before requesting a VAC change.
 func isPVCAttachedFresh(
 	ctx context.Context,
 	pvc *corev1.PersistentVolumeClaim,

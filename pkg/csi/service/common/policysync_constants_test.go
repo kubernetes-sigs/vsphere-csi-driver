@@ -50,8 +50,7 @@ func TestPolicySyncKeysAreDistinctAndNamespaced(t *testing.T) {
 	// that a PVC annotation never shares a key with an item label (a selector on one would
 	// silently match nothing on the other).
 	keys := []string{
-		AnnVolumePolicySync, AnnVolumePolicySyncUID, AnnVolumePolicySyncPreviousVAC, LabelPolicySyncPending,
-		AnnPolicySyncTarget, AnnPolicySyncResult, AnnPolicySyncOptOut,
+		AnnVolumePolicySync, AnnVolumePolicySyncPreviousVAC, AnnPolicySyncOptOut,
 		policysyncv1alpha1.LabelSync, policysyncv1alpha1.LabelSyncUID, policysyncv1alpha1.LabelState,
 		policysyncv1alpha1.LabelGuestCluster, cnsoperatortypes.CNSVolumePolicySyncFinalizer,
 	}

@@ -537,11 +537,6 @@ func CreateCustomResourceDefinitionFromManifest(ctx context.Context, embedFiles 
 func CreateOrUpdateCustomResourceDefinitionFromManifest(ctx context.Context, embedFiles embed.FS,
 	fileName string) error {
 	log := logger.GetLogger(ctx)
-	manifestcrd, err := getCRDFromManifest(ctx, embedFiles, fileName)
-	if err != nil {
-		log.Errorf("Failed to read the CRD spec from manifest file: %s with err: %+v", fileName, err)
-		return err
-	}
 	cfg, err := GetKubeConfig(ctx)
 	if err != nil {
 		log.Errorf("failed to get Kubernetes config. Err: %+v", err)
@@ -552,7 +547,17 @@ func CreateOrUpdateCustomResourceDefinitionFromManifest(ctx context.Context, emb
 		log.Errorf("failed to create Kubernetes client using config. Err: %+v", err)
 		return err
 	}
-	return createOrUpdateCustomResourceDefinition(ctx, apiextensionsClientSet, manifestcrd, pollTime, timeout)
+	return CreateOrUpdateCRDWithClient(ctx, apiextensionsClientSet, embedFiles, fileName)
+}
+
+// CreateOrUpdateCRDWithClient installs an embedded CRD on the supplied cluster.
+func CreateOrUpdateCRDWithClient(ctx context.Context, clientSet apiextensionsclientset.Interface,
+	embedFiles embed.FS, fileName string) error {
+	manifestcrd, err := getCRDFromManifest(ctx, embedFiles, fileName)
+	if err != nil {
+		return fmt.Errorf("failed to read the CRD spec from manifest file %s: %w", fileName, err)
+	}
+	return createOrUpdateCustomResourceDefinition(ctx, clientSet, manifestcrd, pollTime, timeout)
 }
 
 // createOrUpdateCustomResourceDefinition creates newCrd, or replaces the spec of the existing CRD
