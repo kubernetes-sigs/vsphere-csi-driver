@@ -69,4 +69,7 @@ limitations under the License.
 //   - cache.go TimedCache evicts expired entries instead of only refreshing them on read.
 //   - nodeserver.go NodePublishVolume keeps its volume lock until a timed-out mount actually
 //     finishes, and unmounts it if it succeeds late.
+//   - tar.go TarUnpack restores each file, directory, and symlink's archived mode and owner.
+//     The controller unpacks as root, so a 0600 file left owned by root is unreadable to the
+//     pod user that created it. Directory mode and owner are applied after the tree is written.
 package nfsdriver
