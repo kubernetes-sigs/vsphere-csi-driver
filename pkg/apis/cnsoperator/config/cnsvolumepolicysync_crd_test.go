@@ -188,6 +188,8 @@ func TestCnsVolumePolicySyncCRDDeclaresEveryGoField(t *testing.T) {
 		{"item spec", itemRoot.Properties["spec"], reflect.TypeOf(policysyncv1alpha1.CnsVolumePolicySyncItemSpec{})},
 		{"item status", itemRoot.Properties["status"],
 			reflect.TypeOf(policysyncv1alpha1.CnsVolumePolicySyncItemStatus{})},
+		{"native patch status", itemRoot.Properties["status"].Properties["nativePatch"],
+			reflect.TypeOf(policysyncv1alpha1.NativePatchStatus{})},
 		{"item guest status", itemRoot.Properties["status"].Properties["guest"],
 			reflect.TypeOf(policysyncv1alpha1.GuestSyncStatus{})},
 	}
@@ -302,10 +304,6 @@ func TestCnsVolumePolicySyncNameRule(t *testing.T) {
 
 func TestCnsVolumePolicySyncStatusSchema(t *testing.T) {
 	status := rootSchema(loadSyncCRD(t)).Properties["status"]
-	require.NotNil(t, status.Properties["startingItem"].MaxLength)
-	assert.EqualValues(t, 253, *status.Properties["startingItem"].MaxLength)
-	assert.NotContains(t, status.Required, "startingItem")
-
 	// Status is bounded: per-volume data lives in the items, never here.
 	clusters := status.Properties["guestClusters"]
 	require.NotNil(t, clusters.MaxItems)
@@ -343,6 +341,11 @@ func TestCnsVolumePolicySyncItemSchema(t *testing.T) {
 
 	status := root.Properties["status"]
 	assert.ElementsMatch(t, []string{"state", "lastTransitionTime"}, status.Required)
+	patch := status.Properties["nativePatch"]
+	assert.Equal(t, []string{"resourceVersion"}, patch.Required)
+	assert.Equal(t, ptr(3), patch.Properties["conflicts"].Maximum)
+	assert.Equal(t, "date-time", patch.Properties["notBefore"].Format)
+	assert.Contains(t, celRules(patch), "has(self.throttleAttempts) == has(self.notBefore)")
 	require.NotNil(t, status.Properties["reason"].MaxLength)
 	assert.EqualValues(t, 64, *status.Properties["reason"].MaxLength)
 	require.NotNil(t, status.Properties["message"].MaxLength)

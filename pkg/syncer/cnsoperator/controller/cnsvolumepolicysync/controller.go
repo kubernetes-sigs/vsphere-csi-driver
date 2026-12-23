@@ -410,42 +410,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		r.mu.Unlock()
 	}
 
-	if startTimedOut(syncCR) {
-		return r.finishTimedOutStart(ctx, syncCR)
-	}
-
-	// Cached lists suffice for a dry run. For a real sweep, both tracking and
-	// slot allocation need the current items, even if a cached list is full.
-	reader := r.apiReader
-	if syncCR.Spec.DryRun {
-		reader = r.client
-	}
-	items, err := listNonDeletingItemsForSync(ctx, reader, syncCR)
+	// Track from the cache. A full count can still hide a recent start, so
+	// always count slots from a live snapshot before starting more work.
+	items, err := listNonDeletingItemsForSync(ctx, r.client, syncCR, 0)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	if deadline := startDeadline(syncCR); !deadline.IsZero() && !r.now().Before(deadline) {
-		if err := r.resolveStartTimeout(ctx, syncCR, items); err != nil {
+	expected := expectedItemCount(syncCR)
+	live := len(items) < expected || (!syncCR.Spec.DryRun && canStartItems(syncCR, items))
+	if live {
+		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if startTimedOut(syncCR) {
-			// Re-list after the stop is durable. An earlier intent may have won
-			// the race and authorized a PVC patch before this status write.
-			return r.finishTimedOutStart(ctx, syncCR)
+		if len(items) < expected {
+			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
 		}
-	}
-	if expected := expectedItemCount(syncCR); len(items) < expected {
 		if syncCR.Spec.DryRun {
-			liveItems, err := listNonDeletingItemsForSync(ctx, r.apiReader, syncCR)
-			if err != nil {
-				return reconcile.Result{}, err
-			}
-			if len(liveItems) >= expected {
-				return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
-			}
-			items = liveItems
+			return reconcile.Result{RequeueAfter: cacheLagCompletionRequeue}, nil
 		}
-		return r.failSweepForMissingItems(ctx, syncCR, items, expected)
 	}
 
 	var trackRequeue time.Duration
@@ -458,7 +441,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		if ctx.Err() != nil {
 			return reconcile.Result{}, ctx.Err()
 		}
-		startRequeue, startErr := r.startPlannedItems(ctx, syncCR, items)
+		// A PVC may have finished during cached tracking and freed a slot.
+		if !live && canStartItems(syncCR, items) {
+			current, listErr := listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+			if listErr != nil {
+				return reconcile.Result{}, listErr
+			}
+			if len(current) < expected {
+				return r.failSweepForMissingItems(ctx, syncCR, current, expected)
+			}
+			items = current
+			live = true
+		}
+		var startRequeue time.Duration
+		var startErr error
+		if live {
+			startRequeue, startErr = r.startPlannedItems(ctx, syncCR, items)
+		}
 		r.watchActivePVCs(syncCR, items)
 		if errors.Is(startErr, errSweepStopped) || errors.Is(startErr, errItemChanged) {
 			return reconcile.Result{RequeueAfter: time.Millisecond}, nil
@@ -471,11 +470,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Item deletions during tracking do not change the parent's resource version.
 	// Confirm the final inventory before committing a terminal summary.
 	if !syncCR.Spec.DryRun && len(items) > 0 && allItemsTerminal(items) {
-		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR)
+		items, err = listNonDeletingItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if expected := expectedItemCount(syncCR); len(items) < expected {
+		if len(items) < expected {
 			return r.failSweepForMissingItems(ctx, syncCR, items, expected)
 		}
 		if !allItemsTerminal(items) {
@@ -510,6 +509,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return reconcile.Result{}, nil
+}
+
+func canStartItems(syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	items []policysyncv1alpha1.CnsVolumePolicySyncItem,
+) bool {
+	free := effectiveMaxConcurrentModifications(syncCR)
+	planned := false
+	for i := range items {
+		state := items[i].Status.State
+		if state.HoldsSlot() {
+			free--
+			if free == 0 {
+				return false
+			}
+		}
+		planned = planned || state == policysyncv1alpha1.VolumeSyncStatePlanned
+	}
+	return planned
 }
 
 func allItemsTerminal(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
@@ -689,8 +706,6 @@ func (r *Reconciler) failSweep(
 	updated := syncCR.DeepCopy()
 	now := metav1.NewTime(r.now())
 	updated.Status.Phase = policysyncv1alpha1.SyncPhaseFailed
-	updated.Status.StartingItem = ""
-	meta.RemoveStatusCondition(&updated.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked)
 	if updated.Status.StartTime == nil {
 		updated.Status.StartTime = &now
 	}
@@ -812,7 +827,7 @@ func extractPVC(obj interface{}) *corev1.PersistentVolumeClaim {
 func (r *Reconciler) retireDeletingSweepItems(
 	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) error {
-	items, err := listItemsForSync(ctx, r.apiReader, syncCR)
+	items, err := listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 	if err != nil {
 		return err
 	}
@@ -821,7 +836,7 @@ func (r *Reconciler) retireDeletingSweepItems(
 		// item without releasing the finalizer while a guest can still act.
 		return err
 	}
-	items, err = listItemsForSync(ctx, r.apiReader, syncCR)
+	items, err = listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
 	if err != nil {
 		return err
 	}

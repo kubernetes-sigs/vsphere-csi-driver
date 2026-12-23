@@ -287,13 +287,6 @@ spec:
               startTime:
                 format: date-time
                 type: string
-              startingItem:
-                description: |-
-                  StartingItem is the UID-derived item name reserved by the serialized worker
-                  before changing Planned to InProgress. While that item is still Planned,
-                  a previous worker's update may still commit. Otherwise its state is authoritative.
-                maxLength: 253
-                type: string
               summary:
                 description: |-
                   Summary counts items by status.state. If the sweep fails with ItemsMissing, each

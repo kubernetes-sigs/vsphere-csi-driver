@@ -69,8 +69,6 @@ const (
 	// ConditionReady summarizes the sweep. It is False while the sweep is running or queued and
 	// True when the sweep is Completed (for a dry run: once the scan is done).
 	ConditionReady = "Ready"
-	// ConditionStartBlocked records when the reserved native item's start first failed.
-	ConditionStartBlocked = "StartBlocked"
 
 	// ReasonScanned is the reason of ScanComplete=True.
 	ReasonScanned = "Scanned"
@@ -89,10 +87,6 @@ const (
 	ReasonScanFailed = "ScanFailed"
 	// ReasonItemsMissing is the reason of Ready=False when items from a completed scan are missing.
 	ReasonItemsMissing = "ItemsMissing"
-	// ReasonIntentWriteFailed marks an unconfirmed write of native patch intent.
-	ReasonIntentWriteFailed = "IntentWriteFailed"
-	// ReasonStartTimedOut stops new modifications while outstanding requests settle.
-	ReasonStartTimedOut = "StartTimedOut"
 )
 
 // CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:
@@ -223,12 +217,6 @@ type GuestClusterRef struct {
 type CnsVolumePolicySyncStatus struct {
 	// +optional
 	Phase SyncPhase `json:"phase,omitempty"`
-	// StartingItem is the UID-derived item name reserved by the serialized worker
-	// before changing Planned to InProgress. While that item is still Planned,
-	// a previous worker's update may still commit. Otherwise its state is authoritative.
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	StartingItem string `json:"startingItem,omitempty"`
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 	// +optional

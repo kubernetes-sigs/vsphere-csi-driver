@@ -50,17 +50,14 @@ const (
 
 // listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
 // recreated sweep with the same name never adopts items from a deleting predecessor).
+// Use limit zero with the manager cache. Only a live reader supports pagination.
 func listItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	limit client.Limit,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
 	selector := client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}
-	// Dry runs can use the controller-runtime cache, which cannot follow continue tokens.
-	limit := client.Limit(itemListPageSize)
-	if syncCR.Spec.DryRun {
-		limit = 0
-	}
 	var items []policysyncv1alpha1.CnsVolumePolicySyncItem
 	var token client.Continue
 	for {
@@ -92,8 +89,9 @@ func listNonDeletingItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+	limit client.Limit,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := listItemsForSync(ctx, reader, syncCR)
+	items, err := listItemsForSync(ctx, reader, syncCR, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -333,18 +331,6 @@ func (r *Reconciler) syncParentStatus(
 	updated.Status.Summary = summary
 	updated.Status.GuestClusters = guestClusters
 	updated.Status.GuestClustersTruncated = truncated
-	// The reservation matters only until the item update is visible. Clear it
-	// together with the next summary write, preserving it during a recheck retry.
-	if name := updated.Status.StartingItem; name != "" {
-		for i := range items {
-			if items[i].Name == name && items[i].Status.State != policysyncv1alpha1.VolumeSyncStatePlanned {
-				updated.Status.StartingItem = ""
-				meta.RemoveStatusCondition(&updated.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked)
-				break
-			}
-		}
-	}
-
 	scanComplete := meta.IsStatusConditionTrue(updated.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
 
 	// A3 cache-lag completion guard: do not declare the sweep Completed until the item cache

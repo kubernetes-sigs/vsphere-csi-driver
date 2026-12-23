@@ -92,18 +92,18 @@ func TestListItemsForSyncPagesAndOrphans(t *testing.T) {
 			return nil
 		},
 	})
-	items, err := listItemsForSync(t.Context(), reader, sweep)
+	items, err := listItemsForSync(t.Context(), reader, sweep, itemListPageSize)
 	require.ErrorIs(t, err, expired)
 	assert.Nil(t, items)
 
 	failLastPage = false
-	items, err = listItemsForSync(t.Context(), reader, sweep)
+	items, err = listItemsForSync(t.Context(), reader, sweep, itemListPageSize)
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, owned.Name, items[0].Name)
 	now := metav1.Now()
 	sweep.DeletionTimestamp = &now
-	items, err = listItemsForSync(t.Context(), reader, sweep)
+	items, err = listItemsForSync(t.Context(), reader, sweep, itemListPageSize)
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	assert.Equal(t, orphan.Name, items[1].Name)

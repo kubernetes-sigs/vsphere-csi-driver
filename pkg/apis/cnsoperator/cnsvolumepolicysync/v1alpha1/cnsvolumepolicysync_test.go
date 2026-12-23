@@ -116,7 +116,7 @@ func TestAllowedReasons(t *testing.T) {
 	}
 	assert.NotContains(t, GuestFailureReasons, ReasonGuestNotResponding)
 	assert.Contains(t, GuestFailureReasons, ReasonQuotaExceeded)
-	assert.Contains(t, GuestFailureReasons, ReasonPatchFailed)
+	assert.NotContains(t, GuestFailureReasons, ReasonPatchFailed)
 
 	// Attached and ModifyInProgress appear under both Skipped and Failed: Skipped means the
 	// Supervisor found the condition, Failed means pvCSI found it in the guest.
@@ -197,10 +197,13 @@ func TestDeepCopy(t *testing.T) {
 
 	now := metav1.Now()
 	item := &CnsVolumePolicySyncItem{Status: CnsVolumePolicySyncItemStatus{
+		NativePatch:         &NativePatchStatus{ResourceVersion: "1", ThrottleAttempts: 1, NotBefore: now.DeepCopy()},
 		ModifyRequestedTime: &now, GuestRequestedTime: now.DeepCopy(),
 		Guest: &GuestSyncStatus{Phase: GuestSyncPhasePrepared, LastTransitionTime: now},
 	}}
 	cp := item.DeepCopy()
+	cp.Status.NativePatch.NotBefore.Time = cp.Status.NativePatch.NotBefore.Add(time.Hour)
+	assert.Equal(t, now, *item.Status.NativePatch.NotBefore)
 	cp.Status.ModifyRequestedTime.Time = cp.Status.ModifyRequestedTime.Add(time.Hour)
 	assert.True(t, now.Time.Before(cp.Status.ModifyRequestedTime.Time))
 	cp.Status.GuestRequestedTime.Time = cp.Status.GuestRequestedTime.Add(time.Hour)

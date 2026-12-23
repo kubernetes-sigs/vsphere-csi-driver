@@ -171,7 +171,7 @@ var AllowedReasons = map[VolumeSyncState][]string{
 var GuestFailureReasons = []string{
 	ReasonInfeasible, ReasonStaleRequest, ReasonNoVACInGuest, ReasonAmbiguousVACInGuest,
 	ReasonAttached, ReasonModifyInProgress, ReasonGuestOptedOut, ReasonGuestWebhookDenied,
-	ReasonQuotaExceeded, ReasonPatchFailed,
+	ReasonQuotaExceeded,
 }
 
 // IsAllowedReason reports whether reason is valid for state. An unknown state accepts nothing,
@@ -254,6 +254,9 @@ type CnsVolumePolicySyncItemStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Message string `json:"message,omitempty"`
+	// NativePatch records the Supervisor PVC patch precondition and retry state.
+	// +optional
+	NativePatch *NativePatchStatus `json:"nativePatch,omitempty"`
 	// GuestRequestedTime is when a VKS item entered AwaitingGuest, in UTC at second precision.
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
@@ -277,6 +280,36 @@ type CnsVolumePolicySyncItemStatus struct {
 	Guest *GuestSyncStatus `json:"guest,omitempty"`
 }
 
+// NativePatchStatus is written by the Supervisor before patching a native PVC.
+// A replay keeps the original PVC version even if the replay itself is rejected.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.throttleAttempts) == has(self.notBefore)",message="throttleAttempts and notBefore must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.notBefore) || self.notBefore > timestamp('0001-01-01T00:00:00Z')",message="notBefore must be nonzero"
+// +kubebuilder:validation:XValidation:rule="!has(self.conflicts) || (!has(self.throttleAttempts) && (!has(self.replayed) || !self.replayed))",message="conflicts require a fresh, unthrottled attempt"
+type NativePatchStatus struct {
+	// ResourceVersion is the PVC version required for this attempt.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	ResourceVersion string `json:"resourceVersion"`
+	// Conflicts counts consecutive definite conflicts awaiting a fresh recheck.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3
+	// +optional
+	Conflicts int32 `json:"conflicts,omitempty"`
+	// Replayed means an earlier PATCH may still have succeeded.
+	// +optional
+	Replayed bool `json:"replayed,omitempty"`
+	// ThrottleAttempts counts consecutive HTTP 429 responses.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ThrottleAttempts int32 `json:"throttleAttempts,omitempty"`
+	// NotBefore is the earliest retry after throttling, rounded up to a UTC second.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+	// +optional
+	NotBefore *metav1.Time `json:"notBefore,omitempty"`
+}
+
 // GuestSyncPhase identifies which part of a request the owning pvCSI has completed.
 //
 // +kubebuilder:validation:Enum=Prepared;Applied;Failed
@@ -294,7 +327,7 @@ const (
 // GuestFailureReason is a failure that pvCSI can report.
 //
 // +kubebuilder:validation:MaxLength=64
-// +kubebuilder:validation:Enum=Infeasible;StaleRequest;NoVACInGuest;AmbiguousVACInGuest;Attached;ModifyInProgress;GuestOptedOut;GuestWebhookDenied;QuotaExceeded;PatchFailed
+// +kubebuilder:validation:Enum=Infeasible;StaleRequest;NoVACInGuest;AmbiguousVACInGuest;Attached;ModifyInProgress;GuestOptedOut;GuestWebhookDenied;QuotaExceeded
 type GuestFailureReason string
 
 // GuestSyncStatus records the guest-side outcome and the identities and preconditions

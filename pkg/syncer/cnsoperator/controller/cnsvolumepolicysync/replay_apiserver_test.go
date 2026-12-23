@@ -86,8 +86,8 @@ func testNativeReplay(t *testing.T, api client.WithWatch, k8sClient clientset.In
 		}
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(first), first))
 		require.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, first.Status.State)
-		require.Equal(t, delayed.Annotations[patchResourceVersionAnnotation],
-			first.Annotations[patchResourceVersionAnnotation])
+		require.Equal(t, delayed.Status.NativePatch.ResourceVersion,
+			first.Status.NativePatch.ResourceVersion)
 		require.Equal(t, delayed.Status.ModifyRequestedTime, first.Status.ModifyRequestedTime)
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(second), second))
 		require.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, second.Status.State)
@@ -230,136 +230,6 @@ func replacementReplayWorker(r *Reconciler, api client.Client) *Reconciler {
 	}
 }
 
-func testNativeStartTimeout(t *testing.T, api client.WithWatch, cs clientset.Interface) {
-	t.Helper()
-	for _, winner := range []string{"intent", "failure", "neither"} {
-		t.Run(winner, func(t *testing.T) {
-			ctx := t.Context()
-			r, req, items := newNativeReplayFixture(t, api, cs, "start-"+winner, 2)
-			first, second := items[0], items[1]
-			var delayed *policysyncv1alpha1.CnsVolumePolicySyncItem
-			r.client = interceptor.NewClient(api, interceptor.Funcs{
-				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
-					if !ok || item.Name != first.Name {
-						return c.Update(ctx, obj, opts...)
-					}
-					if item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
-						delayed = item.DeepCopy()
-						return apierrors.NewTimeoutError("intent still in flight", 0)
-					}
-					switch winner {
-					case "intent":
-						require.NoError(t, c.Update(ctx, delayed))
-					case "neither":
-						return apierrors.NewInternalError(fmt.Errorf("item is unwritable"))
-					}
-					return c.Update(ctx, obj, opts...)
-				},
-			})
-			_, err := r.Reconcile(ctx, req)
-			require.ErrorIs(t, err, errPatchIntentUpdate)
-			require.NotNil(t, delayed)
-			stale := &policysyncv1alpha1.CnsVolumePolicySync{}
-			require.NoError(t, api.Get(ctx, req.NamespacedName, stale))
-			require.Equal(t, first.Name, stale.Status.StartingItem)
-			require.True(t, meta.IsStatusConditionTrue(stale.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked))
-
-			r = replacementReplayWorker(r, r.client)
-			now := r.now().Add(startRetryWindow)
-			r.nowFunc = func() time.Time { return now }
-			_, err = r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			sweep := &policysyncv1alpha1.CnsVolumePolicySync{}
-			require.NoError(t, api.Get(ctx, req.NamespacedName, sweep))
-			require.Nil(t, meta.FindStatusCondition(sweep.Status.Conditions, policysyncv1alpha1.ConditionStartBlocked))
-			require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(first), first))
-			require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(second), second))
-			switch winner {
-			case "intent":
-				require.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, first.Status.State)
-				require.Equal(t, policysyncv1alpha1.VolumeSyncStatePlanned, second.Status.State)
-			case "failure":
-				require.True(t, apierrors.IsConflict(api.Update(ctx, delayed)))
-				require.Equal(t, policysyncv1alpha1.ReasonPatchFailed, first.Status.Reason)
-				require.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, second.Status.State)
-			case "neither":
-				require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, sweep.Status.Phase)
-				require.Equal(t, policysyncv1alpha1.VolumeSyncStateSkipped, second.Status.State)
-				// Even if the old intent finally lands, a stale worker cannot use it.
-				require.NoError(t, api.Update(ctx, delayed))
-				require.ErrorIs(t, r.checkPatchAuthorized(ctx, stale, delayed,
-					delayed.Annotations[patchResourceVersionAnnotation]), errSweepStopped)
-			}
-			for i, item := range items {
-				pvc, err := cs.CoreV1().PersistentVolumeClaims(item.Namespace).Get(ctx, item.Spec.PVCName, metav1.GetOptions{})
-				require.NoError(t, err)
-				want := "vac-a"
-				if (winner == "intent" && i == 0) || (winner == "failure" && i == 1) {
-					want = "vac-b"
-				}
-				require.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName))
-			}
-		})
-	}
-
-	t.Run("stop survives restart while an earlier PVC patch is unsettled", func(t *testing.T) {
-		ctx := t.Context()
-		r, req, items := newNativeSweepFixture(t, api, cs, "start-drain", 3, 2)
-		active, blocked, untouched := items[0], items[1], items[2]
-		r.client = interceptor.NewClient(api, interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if obj.GetName() == blocked.Name {
-					return apierrors.NewInternalError(fmt.Errorf("item is unwritable"))
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		})
-		var patches []string
-		r.patchPVC = func(_ context.Context, pvc *corev1.PersistentVolumeClaim, _ []byte) error {
-			patches = append(patches, pvc.Name)
-			return apierrors.NewTimeoutError("unknown PVC patch outcome", 0)
-		}
-		_, err := r.Reconcile(ctx, req)
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		require.Equal(t, []string{active.Spec.PVCName}, patches)
-		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(active), active))
-		stale := &policysyncv1alpha1.CnsVolumePolicySync{}
-		require.NoError(t, api.Get(ctx, req.NamespacedName, stale))
-		now := r.now().Add(startRetryWindow)
-		r.nowFunc = func() time.Time { return now }
-		deadline := nativeModifyDeadline(stale, active)
-		result, err := r.Reconcile(ctx, req)
-		require.NoError(t, err)
-		require.Equal(t, deadline.Sub(now), result.RequeueAfter)
-		sweep := &policysyncv1alpha1.CnsVolumePolicySync{}
-		require.NoError(t, api.Get(ctx, req.NamespacedName, sweep))
-		require.Equal(t, policysyncv1alpha1.SyncPhaseModifying, sweep.Status.Phase)
-		require.ErrorIs(t, r.checkPatchAuthorized(ctx, stale, active,
-			active.Annotations[patchResourceVersionAnnotation]), errSweepStopped)
-
-		// Recover item writes and replace the worker. Neither change can
-		// authorize a replay or a new start once the stop is durable.
-		r = replacementReplayWorker(r, api)
-		now = deadline.Add(-time.Second)
-		result, err = r.Reconcile(ctx, req)
-		require.NoError(t, err)
-		require.Equal(t, time.Second, result.RequeueAfter)
-		now = deadline
-		_, err = r.Reconcile(ctx, req)
-		require.NoError(t, err)
-		require.Equal(t, []string{active.Spec.PVCName}, patches)
-		require.NoError(t, api.Get(ctx, req.NamespacedName, sweep))
-		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, sweep.Status.Phase)
-		require.EqualValues(t, 1, sweep.Status.Summary.Unresolved)
-		require.EqualValues(t, 2, sweep.Status.Summary.Skipped)
-		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(active), active))
-		require.Equal(t, policysyncv1alpha1.ReasonStillWaiting, active.Status.Reason)
-		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(untouched), untouched))
-		require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, untouched.Status.Reason)
-	})
-}
-
 func testForegroundItemDeletion(t *testing.T, api client.WithWatch, k8sClient clientset.Interface) {
 	t.Helper()
 	ctx := t.Context()
@@ -381,7 +251,6 @@ func testForegroundItemDeletion(t *testing.T, api client.WithWatch, k8sClient cl
 	ready := meta.FindStatusCondition(sweep.Status.Conditions, policysyncv1alpha1.ConditionReady)
 	require.NotNil(t, ready)
 	require.Equal(t, policysyncv1alpha1.ReasonItemsMissing, ready.Reason)
-	require.Empty(t, sweep.Status.StartingItem)
 	require.EqualValues(t, 1, sweep.Status.Summary.Unresolved)
 	require.EqualValues(t, 1, sweep.Status.Summary.Skipped)
 	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(first), first))
@@ -403,17 +272,10 @@ func newNativeReplayFixture(t *testing.T, api client.WithWatch, k8sClient client
 	count int,
 ) (*Reconciler, reconcile.Request, []*policysyncv1alpha1.CnsVolumePolicySyncItem) {
 	t.Helper()
-	return newNativeSweepFixture(t, api, k8sClient, name, count, 1)
-}
-
-func newNativeSweepFixture(t *testing.T, api client.WithWatch, k8sClient clientset.Interface, name string,
-	count int, slots int32,
-) (*Reconciler, reconcile.Request, []*policysyncv1alpha1.CnsVolumePolicySyncItem) {
-	t.Helper()
 	ctx := t.Context()
 	sweep := &policysyncv1alpha1.CnsVolumePolicySync{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
-		Spec:       policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true, MaxConcurrentModifications: slots},
+		Spec:       policysyncv1alpha1.CnsVolumePolicySyncSpec{AllVolumes: true, MaxConcurrentModifications: 1},
 	}
 	require.NoError(t, api.Create(ctx, sweep))
 	sweep.Status.Phase = policysyncv1alpha1.SyncPhaseModifying
@@ -580,7 +442,12 @@ func testNativePatchThrottling(t *testing.T, api client.WithWatch, cs clientset.
 			require.Equal(t, 1, attempts)
 			require.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, first.Status.State)
 			firstRequestTime := first.Status.ModifyRequestedTime.DeepCopy()
-			originalVersion := first.Annotations[patchResourceVersionAnnotation]
+			require.NotNil(t, first.Status.NativePatch)
+			require.EqualValues(t, 1, first.Status.NativePatch.ThrottleAttempts)
+			require.NotNil(t, first.Status.NativePatch.NotBefore)
+			require.Equal(t, tc.timeoutFirst, first.Status.NativePatch.Replayed)
+			require.Empty(t, first.Annotations)
+			originalVersion := first.Status.NativePatch.ResourceVersion
 			r = replacementReplayWorker(r, api)
 			var editedVersion string
 			if tc.metadataEdit {
@@ -597,7 +464,7 @@ func testNativePatchThrottling(t *testing.T, api client.WithWatch, cs clientset.
 			require.Equal(t, 1, attempts, "an event before Retry-After must not send a PATCH")
 			if tc.timeoutFirst && tc.metadataEdit {
 				require.Equal(t, tc.wantReason, first.Status.Reason)
-				require.Equal(t, originalVersion, first.Annotations[patchResourceVersionAnnotation])
+				require.Equal(t, originalVersion, first.Status.NativePatch.ResourceVersion)
 				return
 			}
 			if tc.retryAfter == "7" {

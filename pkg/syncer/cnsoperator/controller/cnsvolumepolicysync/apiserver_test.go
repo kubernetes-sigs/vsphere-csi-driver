@@ -137,19 +137,6 @@ func TestPolicySyncAPIServer(t *testing.T) {
 
 	t.Run("upgrade preserves stored items", func(t *testing.T) {
 		extensions := crds.ApiextensionsV1().CustomResourceDefinitions()
-		parent, err := extensions.Get(ctx, apis.CnsVolumePolicySyncPlural+"."+apis.GroupName, metav1.GetOptions{})
-		require.NoError(t, err)
-		delete(parent.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["status"].Properties, "startingItem")
-		_, err = extensions.Update(ctx, parent, metav1.UpdateOptions{})
-		require.NoError(t, err)
-		// An older CRD can accept the status patch while silently pruning the reservation.
-		r := &Reconciler{client: client.NewDryRunClient(api)}
-		planned := retirementItem(sweep, "planned", policysyncv1alpha1.VolumeSyncStatePlanned)
-		require.Eventually(t, func() bool {
-			err := r.reserveStart(ctx, sweep.DeepCopy(), planned)
-			return err != nil && strings.Contains(err.Error(), "did not persist the reservation")
-		}, 5*time.Second, 50*time.Millisecond)
-
 		before, err := extensions.Get(ctx, apis.CnsVolumePolicySyncItemPlural+"."+apis.GroupName,
 			metav1.GetOptions{})
 		require.NoError(t, err)
@@ -158,6 +145,7 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		specFields, statusFields := root.Properties["spec"].Properties, root.Properties["status"].Properties
 		delete(specFields, "guestPVCUID")
 		delete(statusFields, "guest")
+		delete(statusFields, "nativePatch")
 		legacyTime := statusFields["guestRequestedTime"]
 		legacyTime.Pattern = ""
 		statusFields["hintWrittenTime"] = legacyTime
@@ -169,19 +157,31 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		_, err = extensions.Update(ctx, before, metav1.UpdateOptions{})
 		require.NoError(t, err)
 
-		legacy := retirementItem(sweep, "legacy", policysyncv1alpha1.VolumeSyncStateSkipped)
-		legacy.Status.Reason = policysyncv1alpha1.ReasonGuestClusterUnavailable
+		legacy := retirementItem(sweep, "legacy", policysyncv1alpha1.VolumeSyncStateInProgress)
+		legacy.Annotations = map[string]string{legacyPatchVersion: "123"}
 		require.NoError(t, controllerutil.SetControllerReference(sweep, legacy, scheme))
 		require.NoError(t, api.Create(ctx, legacy))
+		probe := func() bool {
+			test := legacy.DeepCopy()
+			test.Status.NativePatch = &policysyncv1alpha1.NativePatchStatus{ResourceVersion: "123"}
+			return api.Update(ctx, test, client.DryRunAll) == nil && test.Status.NativePatch != nil
+		}
+		require.Eventually(t, func() bool { return !probe() }, 5*time.Second, 50*time.Millisecond)
 		install(t)
-		require.Eventually(t, func() bool {
-			return r.reserveStart(ctx, sweep.DeepCopy(), planned) == nil
-		}, 5*time.Second, 50*time.Millisecond)
+		require.Eventually(t, probe, 5*time.Second, 50*time.Millisecond)
 		var got policysyncv1alpha1.CnsVolumePolicySyncItem
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(legacy), &got))
 		assert.Equal(t, legacy.UID, got.UID)
 		assert.Equal(t, legacy.Spec, got.Spec)
 		assert.Equal(t, legacy.Status, got.Status)
+		patch := nativePatchFor(&got)
+		require.Equal(t, "123", patch.ResourceVersion)
+		patch.Replayed = true
+		r := &Reconciler{client: api}
+		require.NoError(t, r.recordNativePatch(ctx, &got, patch, ""))
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(legacy), &got))
+		require.Equal(t, &patch, got.Status.NativePatch)
+		require.NotContains(t, got.Annotations, legacyPatchVersion)
 		require.NoError(t, api.Delete(ctx, legacy))
 	})
 
@@ -250,6 +250,10 @@ func TestPolicySyncAPIServer(t *testing.T) {
 				item.Status.Guest.PVCResourceVersion = strings.Repeat("x", 65)
 			}},
 			{"reason-on-prepared", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
+				item.Status.Guest.Reason = policysyncv1alpha1.ReasonGuestWebhookDenied
+			}},
+			{"native-patch-failure", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
+				item.Status.Guest.Phase = policysyncv1alpha1.GuestSyncPhaseFailed
 				item.Status.Guest.Reason = policysyncv1alpha1.ReasonPatchFailed
 			}},
 			{"missing-failure-reason", func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) {
@@ -280,8 +284,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		asUnstructured.SetName(awaiting.Name)
 		assert.True(t, apierrors.IsNotFound(api.SubResource("status").Get(ctx, awaiting, asUnstructured)))
 
-		// An early failure can omit patch preconditions. Guest quota and API failures are valid reasons.
-		for _, reason := range []string{policysyncv1alpha1.ReasonQuotaExceeded, policysyncv1alpha1.ReasonPatchFailed} {
+		// An early failure can omit patch preconditions. Guest quota and webhook denials are valid reasons.
+		for _, reason := range []string{policysyncv1alpha1.ReasonQuotaExceeded, policysyncv1alpha1.ReasonGuestWebhookDenied} {
 			early := retirementItem(sweep, "early-"+strings.ToLower(reason), policysyncv1alpha1.VolumeSyncStateFailed)
 			early.Status.Reason = reason
 			early.Status.Guest = &policysyncv1alpha1.GuestSyncStatus{
@@ -328,26 +332,23 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.Equal(t, pvc.Labels, updated.Labels)
 	})
 
-	t.Run("a late reservation cannot overwrite the next start", func(t *testing.T) {
-		r := &Reconciler{client: api, apiReader: api}
-		stale := sweep.DeepCopy()
-		first := retirementItem(sweep, "first", policysyncv1alpha1.VolumeSyncStatePlanned)
-		second := retirementItem(sweep, "second", policysyncv1alpha1.VolumeSyncStatePlanned)
-		require.NoError(t, r.reserveStart(ctx, sweep, first))
-		require.ErrorIs(t, r.reserveStart(ctx, stale, second), errSweepStopped)
-		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(sweep), sweep))
-		assert.Equal(t, first.Name, sweep.Status.StartingItem)
-		assert.Equal(t, policysyncv1alpha1.SyncPhaseModifying, sweep.Status.Phase)
-		assert.EqualValues(t, 1, sweep.Status.Summary.Scanned)
-		sweep.Status.StartingItem = ""
-		require.NoError(t, api.Status().Update(ctx, sweep))
+	t.Run("native retry status validation", func(t *testing.T) {
+		for _, patch := range []policysyncv1alpha1.NativePatchStatus{
+			{}, {ResourceVersion: "1", Conflicts: 4}, {ResourceVersion: "1", Conflicts: 1, Replayed: true},
+			{ResourceVersion: "1", ThrottleAttempts: 1}, {ResourceVersion: "1", NotBefore: &now},
+			{ResourceVersion: "1", Conflicts: 1, ThrottleAttempts: 2, NotBefore: &now},
+		} {
+			it := retirementItem(sweep, "invalid-native", policysyncv1alpha1.VolumeSyncStateInProgress)
+			it.Status.NativePatch = &patch
+			err := api.Create(ctx, it, client.DryRunAll)
+			require.Truef(t, apierrors.IsInvalid(err), "expected invalid patch %+v, got %v", patch, err)
+		}
 	})
 
 	t.Run("native replay", func(t *testing.T) {
 		clients, err := clientset.NewForConfig(cfg)
 		require.NoError(t, err)
 		testNativeReplay(t, api, clients)
-		t.Run("start timeout", func(t *testing.T) { testNativeStartTimeout(t, api, clients) })
 		t.Run("conflict recovery", func(t *testing.T) { testNativeConflictRecovery(t, api, clients) })
 		t.Run("throttle handling", func(t *testing.T) { testNativePatchThrottling(t, api, clients, cfg) })
 		t.Run("item loss at completion", func(t *testing.T) { testItemLossAtCompletion(t, api, clients) })

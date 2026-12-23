@@ -1049,7 +1049,7 @@ func TestPatchErrorsAndConflictHandling(t *testing.T) {
 		items := h.listItems("sync-uid-err")
 		require.Len(t, items, 1)
 		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, items[0].Status.State)
-		assert.Equal(t, "2", items[0].Annotations[patchResourceVersionAnnotation])
+		assert.Equal(t, "2", items[0].Status.NativePatch.ResourceVersion)
 		require.NotNil(t, items[0].Status.ModifyRequestedTime)
 		assert.True(t, initialTime.Equal(items[0].Status.ModifyRequestedTime.Time))
 	})
@@ -1203,7 +1203,7 @@ func TestTrackingCrashResumeOvertakenInfeasibleAndStillWaiting(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        policysyncv1alpha1.ItemName("sync-uid-res", "uid-1"),
 				Namespace:   "ns-a",
-				Annotations: map[string]string{patchResourceVersionAnnotation: pvc.ResourceVersion},
+				Annotations: map[string]string{legacyPatchVersion: pvc.ResourceVersion},
 				Labels: map[string]string{
 					policysyncv1alpha1.LabelSync:    "resume-sweep",
 					policysyncv1alpha1.LabelSyncUID: "sync-uid-res",
@@ -1275,7 +1275,7 @@ func TestTrackingCrashResumeOvertakenInfeasibleAndStillWaiting(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        policysyncv1alpha1.ItemName("sync-uid-ov", "uid-1"),
 				Namespace:   "ns-a",
-				Annotations: map[string]string{patchResourceVersionAnnotation: "1"},
+				Annotations: map[string]string{legacyPatchVersion: "1"},
 				Labels: map[string]string{
 					policysyncv1alpha1.LabelSync:    "overtake-sweep",
 					policysyncv1alpha1.LabelSyncUID: "sync-uid-ov",
@@ -2116,6 +2116,104 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 	}
 	ctx := context.Background()
 
+	t.Run("full window tracks from cache and verifies a newly free slot live", func(t *testing.T) {
+		h := newSweep(t, 1)
+		_, err := h.reconcile("modify")
+		require.NoError(t, err)
+		lists := 0
+		h.reconciler.apiReader = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItemList); ok {
+					lists++
+					require.EqualValues(t, itemListPageSize, (&client.ListOptions{}).ApplyOptions(opts).Limit)
+				}
+				return c.List(ctx, obj, opts...)
+			},
+		})
+		for range 3 {
+			_, err = h.reconcile("modify")
+			require.NoError(t, err)
+		}
+		assert.Zero(t, lists)
+		pvcs := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a")
+		pvc, err := pvcs.Get(ctx, "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		pvc.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
+		_, err = pvcs.UpdateStatus(ctx, pvc, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		assert.Equal(t, 1, lists)
+		second, err := pvcs.Get(ctx, "pvc-2", metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, "vac-b", derefString(second.Spec.VolumeAttributesClassName))
+	})
+
+	t.Run("blocked replay backs off and explains the wait at the original deadline", func(t *testing.T) {
+		h := newSweep(t, 1)
+		h.reconciler.patchPVC = func(context.Context, *corev1.PersistentVolumeClaim, []byte) error {
+			return apierrors.NewTimeoutError("unknown outcome", 0)
+		}
+		_, err := h.reconcile("modify")
+		require.NoError(t, err)
+		h.volMgr.volumesByID["vol-1"] = makeBlockCNSVol("vol-1", "policy-c")
+		h.volMgr.queriedVolumeIDs = nil
+		start := h.currentTime
+		for i, delay := range []time.Duration{5, 10, 20, 40, 60, 60} {
+			result, err := h.reconcile("modify")
+			require.NoError(t, err)
+			assert.Equal(t, delay*time.Second, result.RequeueAfter)
+			h.currentTime = h.currentTime.Add(result.RequeueAfter - time.Second)
+			_, err = h.reconcile("modify") // An unrelated event must respect the backoff.
+			require.NoError(t, err)
+			assert.Len(t, h.volMgr.queriedVolumeIDs, i+1)
+			h.currentTime = h.currentTime.Add(time.Second)
+		}
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
+		h.currentTime = start.Add(30 * time.Minute)
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		for _, it := range h.listItems("modify-uid") {
+			if it.Spec.PVCName == "pvc-1" {
+				assert.Equal(t, policysyncv1alpha1.ReasonStillWaiting, it.Status.Reason)
+				assert.Contains(t, it.Status.Message, policysyncv1alpha1.ReasonCNSPolicyChanged)
+				assert.Contains(t, it.Status.Message, "policy-c")
+			} else {
+				assert.Equal(t, policysyncv1alpha1.VolumeSyncStateInProgress, it.Status.State)
+			}
+		}
+	})
+
+	t.Run("replay resumes after a transient CNS failure without changing the deadline", func(t *testing.T) {
+		h := newSweep(t, 1)
+		patch := h.reconciler.patchPVC
+		h.reconciler.patchPVC = func(context.Context, *corev1.PersistentVolumeClaim, []byte) error {
+			return apierrors.NewTimeoutError("lost reply", 0)
+		}
+		start := h.currentTime
+		_, err := h.reconcile("modify")
+		require.NoError(t, err)
+		h.reconciler.patchPVC = patch
+		h.volMgr.queryAsyncErr = errors.New("CNS unavailable")
+		result, err := h.reconcile("modify")
+		require.NoError(t, err)
+		require.Equal(t, itemRecheckBackoff, result.RequeueAfter)
+		h.volMgr.queryAsyncErr = nil
+		h.currentTime = h.currentTime.Add(result.RequeueAfter)
+		_, err = h.reconcile("modify")
+		require.NoError(t, err)
+		pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(ctx, "pvc-1", metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, "vac-b", derefString(pvc.Spec.VolumeAttributesClassName))
+		for _, it := range h.listItems("modify-uid") {
+			if it.Spec.PVCName == "pvc-1" {
+				require.True(t, it.Status.NativePatch.Replayed)
+				assert.Empty(t, it.Status.Message)
+				assert.Equal(t, start, it.Status.ModifyRequestedTime.Time.UTC())
+			}
+		}
+	})
+
 	t.Run("persistent recheck error is bounded and other work starts", func(t *testing.T) {
 		h := newSweep(t, 1)
 		h.volMgr.queryAsyncErrFor = "vol-1"
@@ -2216,7 +2314,7 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 			if item.Spec.PVCName == "pvc-1" {
 				assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
 				assert.Equal(t, policysyncv1alpha1.ReasonOvertaken, item.Status.Reason)
-				assert.Equal(t, "1", item.Annotations[patchResourceVersionAnnotation])
+				assert.Equal(t, "1", item.Status.NativePatch.ResourceVersion)
 			}
 		}
 	})
@@ -2250,64 +2348,18 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 				},
 			})
 			_, err := h.reconcile("modify")
-			require.ErrorIs(t, err, errPatchIntentUpdate)
-			assert.Empty(t, patches, "do not patch or start another item before resolving the intent")
-			assert.NotEmpty(t, h.getSync("modify").Status.StartingItem)
+			require.NoError(t, err)
+			require.Positive(t, h.getSync("modify").Status.Summary.Planned)
+			assert.Len(t, patches, int(slots)-1, "only spare slots can start after an uncertain intent")
 			_, err = h.reconcile("modify")
 			require.NoError(t, err)
-			assert.Equal(t, []string{"pvc-1", "pvc-2"}[:slots], patches)
+			assert.ElementsMatch(t, []string{"pvc-1", "pvc-2"}[:slots], patches)
 			assert.EqualValues(t, slots, h.getSync("modify").Status.Summary.InProgress)
 		})
 	}
 
-	t.Run("a delayed intent still reserves the only slot across restart", func(t *testing.T) {
-		h := newSweep(t, 1)
-		// The first recheck fails, so the old worker starts the second item.
-		h.volMgr.queryAsyncErrFor = "vol-1"
-		h.volMgr.queryAsyncErr = errors.New("CNS is unavailable for one volume")
-		var pending *policysyncv1alpha1.CnsVolumePolicySyncItem
-		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
-				if ok && item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
-					pending = item.DeepCopy()
-					return apierrors.NewTimeoutError("intent is still in flight", 0)
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		})
-		_, err := h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		require.NotNil(t, pending)
-		require.Equal(t, "pvc-2", pending.Spec.PVCName)
-		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
-
-		// A new worker has no retry state. Now the first item is eligible and
-		// the reserved item fails recheck, but its original Update can still win.
-		h.reconciler = &Reconciler{
-			client: h.ctrlClient, apiReader: h.ctrlClient, volumeManager: h.volMgr,
-			k8sClient: h.k8sClient, patchPVC: h.reconciler.patchPVC, spcTracker: h.reconciler.spcTracker,
-			vmOperatorClient: h.vmClient, nowFunc: h.reconciler.nowFunc, statusUpdateThrottle: -1,
-		}
-		h.volMgr.queryAsyncErrFor = "vol-2"
-		_, err = h.reconcile("modify")
-		require.NoError(t, err)
-		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
-		require.NoError(t, h.ctrlClient.Update(ctx, pending))
-		h.volMgr.queryAsyncErr = nil
-		_, err = h.reconcile("modify")
-		require.NoError(t, err)
-		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
-		assert.Empty(t, h.getSync("modify").Status.StartingItem)
-		for name, want := range map[string]string{"pvc-1": "vac-a", "pvc-2": "vac-b"} {
-			pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(ctx, name, metav1.GetOptions{})
-			require.NoError(t, err)
-			assert.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName), name)
-		}
-	})
-
 	for _, code := range []int{http.StatusForbidden, http.StatusInternalServerError} {
-		t.Run(fmt.Sprintf("persistent %d on every write to the reserved item", code), func(t *testing.T) {
+		t.Run(fmt.Sprintf("persistent %d on one item allows independent work", code), func(t *testing.T) {
 			h := newSweep(t, 10)
 			var blocked string
 			h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
@@ -2324,120 +2376,45 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 					return apierrors.NewInternalError(err)
 				},
 			})
-			_, err := h.reconcile("modify")
-			require.ErrorIs(t, err, errPatchIntentUpdate)
-			require.NotEmpty(t, blocked)
-			next := &policysyncv1alpha1.CnsVolumePolicySync{
-				ObjectMeta: metav1.ObjectMeta{Name: "next", UID: "next-uid",
-					Finalizers: []string{cnsoperatortypes.CNSVolumePolicySyncFinalizer}},
-				Spec: policysyncv1alpha1.CnsVolumePolicySyncSpec{DryRun: true, AllVolumes: true},
-			}
-			require.NoError(t, h.ctrlClient.Create(ctx, next))
-			_, err = h.reconcile("next")
-			require.NoError(t, err)
-			require.Equal(t, policysyncv1alpha1.SyncPhasePending, h.getSync("next").Status.Phase)
-
-			h.currentTime = h.currentTime.Add(startRetryWindow - time.Second)
 			result, err := h.reconcile("modify")
 			require.NoError(t, err)
-			require.Equal(t, time.Second, result.RequeueAfter)
-			require.Equal(t, blocked, h.getSync("modify").Status.StartingItem)
-			h.currentTime = h.currentTime.Add(time.Second)
+			require.Positive(t, result.RequeueAfter)
+			require.NotEmpty(t, blocked)
+			pvcs := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a")
+			for name, want := range map[string]string{"pvc-1": "vac-a", "pvc-2": "vac-b"} {
+				pvc, err := pvcs.Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName))
+			}
+			h.reconciler.client = h.ctrlClient
+			h.currentTime = h.currentTime.Add(result.RequeueAfter)
 			_, err = h.reconcile("modify")
 			require.NoError(t, err)
-			status := h.getSync("modify").Status
-			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
-			require.NotNil(t, status.CompletionTime)
-			require.Empty(t, status.StartingItem)
-			ready := meta.FindStatusCondition(status.Conditions, policysyncv1alpha1.ConditionReady)
-			require.NotNil(t, ready)
-			require.Equal(t, policysyncv1alpha1.ReasonStartTimedOut, ready.Reason)
-			require.Contains(t, ready.Message, "ns-a/"+blocked)
-			require.Contains(t, ready.Message, "item writes disabled")
-			require.EqualValues(t, 1, status.Summary.Skipped)
-			require.EqualValues(t, 1, status.Summary.Planned)
-			for _, action := range h.k8sClient.Actions() {
-				require.False(t, action.Matches("patch", "persistentvolumeclaims"))
-			}
-			require.Len(t, h.eventCh, 1)
-			require.Equal(t, "next", (<-h.eventCh).Object.GetName())
-			_, err = h.reconcile("next")
-			require.NoError(t, err)
-			require.Equal(t, policysyncv1alpha1.SyncPhaseCompleted, h.getSync("next").Status.Phase)
+			assert.EqualValues(t, 2, h.getSync("modify").Status.Summary.InProgress)
 		})
 	}
 
-	t.Run("a new reservation gets its own retry window", func(t *testing.T) {
-		h := newSweep(t, 1)
+	t.Run("repeated intent errors exhaust the individual start budget", func(t *testing.T) {
+		h := newSweep(t, 2)
+		attempts := 0
 		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok &&
-					item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
+				item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+				if ok && item.Spec.PVCName == "pvc-1" && item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
+					attempts++
 					return apierrors.NewInternalError(errors.New("intent unavailable"))
 				}
 				return c.Update(ctx, obj, opts...)
 			},
 		})
-		_, err := h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		first := h.getSync("modify")
-		h.currentTime = h.currentTime.Add(startRetryWindow)
-		_, err = h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		second := h.getSync("modify")
-		require.NotEqual(t, first.Status.StartingItem, second.Status.StartingItem)
-		require.Equal(t, startRetryWindow, startDeadline(second).Sub(h.currentTime))
-
-		h.reconciler.client = h.ctrlClient
-		_, err = h.reconcile("modify")
-		require.NoError(t, err)
-		parent := h.getSync("modify")
-		require.Empty(t, parent.Status.StartingItem)
-		require.True(t, startDeadline(parent).IsZero())
-		require.EqualValues(t, 1, parent.Status.Summary.Failed)
-		require.EqualValues(t, 1, parent.Status.Summary.InProgress)
-	})
-
-	t.Run("a settled PVC finishes the stopping sweep before its deadline and starts TTL", func(t *testing.T) {
-		h := newSweep(t, 2)
-		sweep := h.getSync("modify")
-		ttl := int32(60)
-		sweep.Spec.TTLSecondsAfterFinished = &ttl
-		require.NoError(t, h.ctrlClient.Update(ctx, sweep))
-		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok && item.Spec.PVCName == "pvc-2" {
-					return apierrors.NewInternalError(errors.New("item unavailable"))
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		})
-		_, err := h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		h.currentTime = h.currentTime.Add(startRetryWindow)
-		result, err := h.reconcile("modify")
-		require.NoError(t, err)
-		require.Equal(t, effectiveModifyWaitDuration(sweep)-startRetryWindow, result.RequeueAfter)
-		require.Nil(t, h.getSync("modify").Status.CompletionTime)
-
-		pvcs := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a")
-		pvc, err := pvcs.Get(ctx, "pvc-1", metav1.GetOptions{})
-		require.NoError(t, err)
-		require.Equal(t, "modify", h.reconciler.activeSweepForPVC(pvc))
-		pvc.Status.CurrentVolumeAttributesClassName = strPtr("vac-b")
-		_, err = pvcs.UpdateStatus(ctx, pvc, metav1.UpdateOptions{})
-		require.NoError(t, err)
-		result, err = h.reconcile("modify")
-		require.NoError(t, err)
-		require.Equal(t, time.Minute, result.RequeueAfter)
-		require.Empty(t, h.reconciler.activeSweepForPVC(pvc))
-		status := h.getSync("modify").Status
-		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, status.Phase)
-		require.EqualValues(t, 1, status.Summary.Succeeded)
-		h.currentTime = h.currentTime.Add(time.Minute)
-		_, err = h.reconcile("modify")
-		require.NoError(t, err)
-		require.False(t, h.getSync("modify").DeletionTimestamp.IsZero())
+		for range maxItemRecheckAttempts + 1 {
+			_, err := h.reconcile("modify")
+			require.NoError(t, err)
+			h.currentTime = h.currentTime.Add(time.Minute)
+		}
+		assert.Equal(t, maxItemRecheckAttempts, attempts)
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.Failed)
+		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
 	})
 
 	t.Run("definitive intent rejection fails the item and releases the slot", func(t *testing.T) {
@@ -2449,7 +2426,7 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 				if ok && item.Spec.PVCName == "pvc-1" && item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress {
 					denials++
 					return apierrors.NewForbidden(schema.GroupResource{Resource: "cnsvolumepolicysyncitems"},
-						item.Name, errors.New("policy denies adding the annotation"))
+						item.Name, errors.New("policy denies recording patch intent"))
 				}
 				return c.Update(ctx, obj, opts...)
 			},
@@ -2495,10 +2472,10 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 			},
 		})
 		_, err := h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
+		require.NoError(t, err)
+		h.currentTime = h.currentTime.Add(itemRecheckBackoff)
 		_, err = h.reconcile("modify")
-		require.True(t, apierrors.IsConflict(err), "expected a stale Planned version, got %v", err)
-		require.Equal(t, pending.Name, h.getSync("modify").Status.StartingItem)
+		require.NoError(t, err)
 		_, err = h.reconcile("modify")
 		require.NoError(t, err)
 		assert.EqualValues(t, 1, h.getSync("modify").Status.Summary.InProgress)
@@ -2507,40 +2484,6 @@ func TestSweepContinuesAfterVolumeErrors(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, want, derefString(pvc.Spec.VolumeAttributesClassName), name)
 		}
-	})
-
-	t.Run("an unconfirmed intent reserves its place while it can still commit", func(t *testing.T) {
-		h := newSweep(t, 2)
-		timedOut := false
-		h.reconciler.client = interceptor.NewClient(h.ctrlClient, interceptor.Funcs{
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if item, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem); ok &&
-					item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress && !timedOut {
-					timedOut = true
-					return apierrors.NewTimeoutError("request still pending", 0)
-				}
-				return c.Update(ctx, obj, opts...)
-			},
-		})
-		_, err := h.reconcile("modify")
-		require.ErrorIs(t, err, errPatchIntentUpdate)
-		require.NotEmpty(t, h.getSync("modify").Status.StartingItem)
-		h.volMgr.queryAsyncErrFor = "vol-1"
-		h.volMgr.queryAsyncErr = errors.New("temporarily unable to recheck the reserved volume")
-		result, err := h.reconcile("modify")
-		require.NoError(t, err)
-		assert.Positive(t, result.RequeueAfter)
-		assert.EqualValues(t, 2, h.getSync("modify").Status.Summary.Planned)
-		pvc, err := h.k8sClient.CoreV1().PersistentVolumeClaims("ns-a").Get(ctx, "pvc-2", metav1.GetOptions{})
-		require.NoError(t, err)
-		assert.Equal(t, "vac-a", derefString(pvc.Spec.VolumeAttributesClassName))
-
-		h.volMgr.queryAsyncErr = nil
-		h.currentTime = h.currentTime.Add(itemRecheckBackoff)
-		_, err = h.reconcile("modify")
-		require.NoError(t, err)
-		assert.EqualValues(t, 2, h.getSync("modify").Status.Summary.InProgress)
-		assert.Empty(t, h.getSync("modify").Status.StartingItem)
 	})
 
 	t.Run("live terminal item prevents recovery from a stale active item", func(t *testing.T) {
@@ -2668,7 +2611,7 @@ func TestTrackingOvertakenBeforeTerminalStatus(t *testing.T) {
 			sweep := &policysyncv1alpha1.CnsVolumePolicySync{ObjectMeta: metav1.ObjectMeta{UID: "sweep-uid"}}
 			item := &policysyncv1alpha1.CnsVolumePolicySyncItem{
 				ObjectMeta: metav1.ObjectMeta{Name: "item", Namespace: pvc.Namespace,
-					Annotations: map[string]string{patchResourceVersionAnnotation: "1"}},
+					Annotations: map[string]string{legacyPatchVersion: "1"}},
 				Spec: policysyncv1alpha1.CnsVolumePolicySyncItemSpec{
 					PVCName: pvc.Name, PVCUID: string(pvc.UID), PreviousVAC: "vac-a", TargetVAC: "vac-b",
 				},

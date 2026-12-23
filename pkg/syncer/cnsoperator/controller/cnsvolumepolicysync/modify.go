@@ -23,15 +23,14 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,12 +53,8 @@ const (
 	maxItemRecheckAttempts            = 5
 	itemRecheckBackoff                = 5 * time.Second
 	patchRecoveryPeriod               = 5 * time.Second
-	// The item records the PVC PATCH precondition so recovery can determine whether
-	// an earlier request might still commit.
-	patchResourceVersionAnnotation = "cns.vmware.com/policy-sync-patch-resource-version"
-	patchConflictsAnnotation       = "cns.vmware.com/policy-sync-patch-conflicts"
-	patchThrottleAnnotation        = "cns.vmware.com/policy-sync-patch-throttle"
-	patchReplayAnnotation          = "cns.vmware.com/policy-sync-patch-replay"
+	// Older Supervisors stored the PVC precondition on the item before status.nativePatch existed.
+	legacyPatchVersion = "cns.vmware.com/policy-sync-patch-resource-version"
 )
 
 var (
@@ -69,50 +64,34 @@ var (
 )
 
 type itemRecheckRetry struct {
+	state    policysyncv1alpha1.VolumeSyncState
 	attempts int
 	next     time.Time
 }
 
-// patchThrottle tracks explicit rejections. A prior replay still has an unknown outcome.
-type patchThrottle struct {
-	Attempts  int       `json:"attempts"`
-	NotBefore time.Time `json:"notBefore"`
-}
-
-func throttleFor(item *policysyncv1alpha1.CnsVolumePolicySyncItem) patchThrottle {
-	var t patchThrottle
-	if raw := item.Annotations[patchThrottleAnnotation]; raw != "" {
-		if json.Unmarshal([]byte(raw), &t) != nil || t.Attempts <= 0 || t.NotBefore.IsZero() {
-			return patchThrottle{}
-		}
+// Read the precondition on items started before the CRD upgrade. All new
+// writes use typed status, including the first replay of an old intent.
+func nativePatchFor(item *policysyncv1alpha1.CnsVolumePolicySyncItem) policysyncv1alpha1.NativePatchStatus {
+	if patch := item.Status.NativePatch; patch != nil {
+		return *patch
 	}
-	return t
-}
-
-func patchRetryDelay(item *policysyncv1alpha1.CnsVolumePolicySyncItem, now time.Time) time.Duration {
-	if delay := throttleFor(item).NotBefore.Sub(now); delay > 0 {
-		return delay
-	}
-	return patchRecoveryPeriod
-}
-
-func patchConflicts(item *policysyncv1alpha1.CnsVolumePolicySyncItem) int {
-	count, err := strconv.Atoi(item.Annotations[patchConflictsAnnotation])
-	if err != nil || count < 1 || count > maxPatchConflictRetries {
-		return 0
-	}
-	return count
+	return policysyncv1alpha1.NativePatchStatus{ResourceVersion: item.Annotations[legacyPatchVersion]}
 }
 
 // A rejection allows a fresh attempt only when no earlier PATCH could have
 // landed. A throttle recorded during a replay only sets the wait time.
-func canRefreshNativePatch(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
-	return item.Annotations[patchResourceVersionAnnotation] != "" &&
-		item.Annotations[patchReplayAnnotation] != "true" &&
-		(patchConflicts(item) > 0 || throttleFor(item).Attempts > 0)
+func canRefreshNativePatch(patch policysyncv1alpha1.NativePatchStatus) bool {
+	return patch.ResourceVersion != "" && !patch.Replayed && (patch.Conflicts > 0 || patch.ThrottleAttempts > 0)
 }
 
-func patchThrottleDelay(attempts int, err error) time.Duration {
+func patchRetryDelay(item *policysyncv1alpha1.CnsVolumePolicySyncItem, now time.Time) time.Duration {
+	if next := nativePatchFor(item).NotBefore; next != nil && next.After(now) {
+		return next.Sub(now)
+	}
+	return patchRecoveryPeriod
+}
+
+func patchThrottleDelay(attempts int32, err error) time.Duration {
 	backoff := min(maxPatchThrottleBackoff, patchRecoveryPeriod<<min(attempts-1, 4))
 	delay := backoff
 	if seconds, ok := apierrors.SuggestsClientDelay(err); ok && seconds > 0 {
@@ -121,19 +100,22 @@ func patchThrottleDelay(attempts int, err error) time.Duration {
 	return delay + rand.N(backoff/5)
 }
 
-// The item version ties the rejection to the attempt that received it. A
-// successor that starts replay first invalidates a late rejection write.
-func (r *Reconciler) recordPatchRetry(ctx context.Context, item *policysyncv1alpha1.CnsVolumePolicySyncItem,
-	key, value string,
+// Changing the item version before replay invalidates any late rejection or
+// failure from the original worker. Check the response for fields pruned by
+// an older CRD before relying on the new precondition.
+func (r *Reconciler) recordNativePatch(ctx context.Context, item *policysyncv1alpha1.CnsVolumePolicySyncItem,
+	next policysyncv1alpha1.NativePatchStatus, message string,
 ) error {
 	updated := item.DeepCopy()
-	updated.Annotations[key] = value
+	updated.Status.NativePatch = next.DeepCopy()
+	updated.Status.Message = message
+	delete(updated.Annotations, legacyPatchVersion)
 	patch := client.MergeFromWithOptions(item, client.MergeFromWithOptimisticLock{})
 	if err := r.client.Patch(ctx, updated, patch); err != nil {
 		return err
 	}
-	if updated.ResourceVersion == item.ResourceVersion || updated.Annotations[key] != value {
-		return fmt.Errorf("could not persist PVC patch retry for item %s/%s", item.Namespace, item.Name)
+	if updated.ResourceVersion == item.ResourceVersion || !equality.Semantic.DeepEqual(updated.Status.NativePatch, &next) {
+		return fmt.Errorf("could not persist native patch status for item %s/%s", item.Namespace, item.Name)
 	}
 	*item = *updated
 	return nil
@@ -168,7 +150,6 @@ func (r *Reconciler) startPlannedItems(
 ) (time.Duration, error) {
 	available := effectiveMaxConcurrentModifications(syncCR)
 	var planned []*policysyncv1alpha1.CnsVolumePolicySyncItem
-	var reserved *policysyncv1alpha1.CnsVolumePolicySyncItem
 	for i := range items {
 		item := &items[i]
 		if item.Status.State.HoldsSlot() {
@@ -176,9 +157,6 @@ func (r *Reconciler) startPlannedItems(
 		}
 		if item.Status.State == policysyncv1alpha1.VolumeSyncStatePlanned {
 			planned = append(planned, item)
-			if item.Name == syncCR.Status.StartingItem {
-				reserved = item
-			}
 		}
 	}
 	if available <= 0 || len(planned) == 0 {
@@ -186,9 +164,6 @@ func (r *Reconciler) startPlannedItems(
 	}
 
 	sort.Slice(planned, func(i, j int) bool {
-		if planned[i] == reserved || planned[j] == reserved {
-			return planned[i] == reserved && planned[j] != reserved
-		}
 		if planned[i].Namespace != planned[j].Namespace {
 			return planned[i].Namespace < planned[j].Namespace
 		}
@@ -196,10 +171,6 @@ func (r *Reconciler) startPlannedItems(
 	})
 
 	var requeueAfter time.Duration
-	// A recheck backoff must not postpone the reservation deadline.
-	if deadline := startDeadline(syncCR); reserved != nil && !deadline.IsZero() {
-		requeueAfter = max(time.Millisecond, deadline.Sub(r.now()))
-	}
 	var itemErrors error
 	for _, item := range planned {
 		if available <= 0 {
@@ -208,9 +179,6 @@ func (r *Reconciler) startPlannedItems(
 		retry := r.itemRecheckRetries[syncCR.UID][item.Name]
 		if delay := retry.next.Sub(r.now()); delay > 0 {
 			requeueAfter = minPositiveDuration(requeueAfter, delay)
-			if item == reserved {
-				break
-			}
 			continue
 		}
 		err := r.executeItemModify(ctx, syncCR, item, false)
@@ -219,9 +187,6 @@ func (r *Reconciler) startPlannedItems(
 		}
 		if errors.Is(err, errSweepStopped) || errors.Is(err, errItemChanged) {
 			return 0, err
-		}
-		if errors.Is(err, errPatchIntentUpdate) {
-			return r.handleIntentError(ctx, syncCR, item, err)
 		}
 		if item.Status.State.HoldsSlot() {
 			available--
@@ -233,38 +198,52 @@ func (r *Reconciler) startPlannedItems(
 			continue
 		}
 
-		retry.attempts++
-		if retry.attempts >= maxItemRecheckAttempts {
-			message := fmt.Sprintf("recheck failed after %d attempts: %v", retry.attempts, err)
-			if updateErr := r.transitionItem(ctx, syncCR, item, nil, policysyncv1alpha1.VolumeSyncStateFailed,
-				policysyncv1alpha1.ReasonRecheckFailed, message, nil); updateErr != nil {
-				itemErrors = errors.Join(itemErrors, updateErr)
-				if item == reserved {
-					break
-				}
-			} else {
+		reason := policysyncv1alpha1.ReasonRecheckFailed
+		if errors.Is(err, errPatchIntentUpdate) {
+			reason = policysyncv1alpha1.ReasonPatchFailed
+		}
+		delay := r.backoffRecheck(syncCR.UID, item)
+		if retry.attempts+1 >= maxItemRecheckAttempts {
+			message := fmt.Sprintf("could not start after %d attempts: %v", retry.attempts+1, err)
+			updateErr := r.transitionItem(ctx, syncCR, item, nil, policysyncv1alpha1.VolumeSyncStateFailed,
+				reason, message, nil)
+			if updateErr == nil {
 				delete(r.itemRecheckRetries[syncCR.UID], item.Name)
+				continue
 			}
-			continue
+			itemErrors = errors.Join(itemErrors, updateErr)
 		}
-
-		delay := itemRecheckBackoff * time.Duration(1<<(retry.attempts-1))
-		retry.next = r.now().Add(delay)
-		if r.itemRecheckRetries == nil {
-			r.itemRecheckRetries = make(map[apitypes.UID]map[string]itemRecheckRetry)
+		// An unconfirmed intent can have taken a slot. Count it for this
+		// pass, then use a fresh inventory before allocating again.
+		if errors.Is(err, errPatchIntentUpdate) {
+			available--
 		}
-		if r.itemRecheckRetries[syncCR.UID] == nil {
-			r.itemRecheckRetries[syncCR.UID] = make(map[string]itemRecheckRetry)
-		}
-		r.itemRecheckRetries[syncCR.UID][item.Name] = retry
-		logger.GetLogger(ctx).Warnf("Recheck for item %s/%s failed, retrying in %s: %v",
+		logger.GetLogger(ctx).Warnf("Start for item %s/%s failed, retrying in %s: %v",
 			item.Namespace, item.Name, delay, err)
 		requeueAfter = minPositiveDuration(requeueAfter, delay)
-		if item == reserved {
-			break
-		}
 	}
 	return requeueAfter, itemErrors
+}
+
+// Back off expensive eligibility checks independently for each volume. Losing
+// this timer on restart only causes an earlier recheck. A server's Retry-After
+// is persisted separately on the item.
+func (r *Reconciler) backoffRecheck(uid apitypes.UID, item *policysyncv1alpha1.CnsVolumePolicySyncItem) time.Duration {
+	if r.itemRecheckRetries == nil {
+		r.itemRecheckRetries = make(map[apitypes.UID]map[string]itemRecheckRetry)
+	}
+	if r.itemRecheckRetries[uid] == nil {
+		r.itemRecheckRetries[uid] = make(map[string]itemRecheckRetry)
+	}
+	retry := r.itemRecheckRetries[uid][item.Name]
+	if retry.state != item.Status.State {
+		retry = itemRecheckRetry{state: item.Status.State}
+	}
+	delay := min(time.Minute, itemRecheckBackoff<<min(retry.attempts, 4))
+	retry.attempts++
+	retry.next = r.now().Add(delay)
+	r.itemRecheckRetries[uid][item.Name] = retry
+	return delay
 }
 
 // executeItemModify persists the PVC precondition before a native patch. A
@@ -286,9 +265,9 @@ func (r *Reconciler) executeItemModify(
 		goneState = policysyncv1alpha1.VolumeSyncStateUnresolved
 	}
 	pvcs := r.k8sClient.CoreV1().PersistentVolumeClaims(item.Namespace)
-	retry := throttleFor(item)
-	conflicts := patchConflicts(item)
-	resuming = resuming && !canRefreshNativePatch(item)
+	patch := nativePatchFor(item)
+	conflicts, throttles := patch.Conflicts, patch.ThrottleAttempts
+	resuming = resuming && !canRefreshNativePatch(patch)
 	for {
 		pvc, err := pvcs.Get(ctx, item.Spec.PVCName, metav1.GetOptions{})
 		switch {
@@ -319,12 +298,21 @@ func (r *Reconciler) executeItemModify(
 
 		skipReason, skipMsg, err := r.recheckBeforePatch(ctx, item, pvc)
 		if err != nil {
-			return err
+			if !resuming || ctx.Err() != nil {
+				return err
+			}
+			skipReason, skipMsg = policysyncv1alpha1.ReasonRecheckFailed, err.Error()
 		}
 		if skipReason != "" {
 			if resuming {
-				// A previous request can still commit at this PVC version.
-				return nil
+				// The original intent time says nothing about the most recent
+				// replay. Keep the slot while the PVC version can still match.
+				r.backoffRecheck(syncCR.UID, item)
+				message := policysyncv1alpha1.TruncateMessage(fmt.Sprintf("Replay blocked by %s: %s", skipReason, skipMsg))
+				if item.Status.Message == message {
+					return nil
+				}
+				return r.recordNativePatch(ctx, item, patch, message)
 			}
 			return r.transitionItem(ctx, syncCR, item, pvc,
 				policysyncv1alpha1.VolumeSyncStateSkipped, skipReason, skipMsg, nil)
@@ -342,8 +330,11 @@ func (r *Reconciler) executeItemModify(
 		if err := r.checkPatchAuthorized(ctx, syncCR, item, pvc.ResourceVersion); err != nil {
 			return err
 		}
-		if resuming && (item.Annotations[patchReplayAnnotation] != "true" || !retry.NotBefore.IsZero()) {
-			if err := r.recordPatchReplay(ctx, item); err != nil {
+		delete(r.itemRecheckRetries[syncCR.UID], item.Name)
+		if resuming && (!patch.Replayed || patch.NotBefore != nil || item.Status.Message != "") {
+			patch.Replayed = true
+			patch.ThrottleAttempts, patch.NotBefore = 0, nil
+			if err := r.recordNativePatch(ctx, item, patch, ""); err != nil {
 				return err
 			}
 			if err := r.checkPatchAuthorized(ctx, syncCR, item, pvc.ResourceVersion); err != nil {
@@ -365,13 +356,13 @@ func (r *Reconciler) executeItemModify(
 		}
 
 		if apierrors.IsTooManyRequests(err) {
-			retry.Attempts++
-			retry.NotBefore = r.now().Add(patchThrottleDelay(retry.Attempts, err))
-			data, err := json.Marshal(retry)
-			if err != nil {
-				return err
-			}
-			return r.recordPatchRetry(ctx, item, patchThrottleAnnotation, string(data))
+			throttles++
+			// metav1.Time serializes whole seconds. Never round Retry-After down.
+			next := r.now().Add(patchThrottleDelay(throttles, err))
+			when := metav1.NewTime(next.Add(time.Second - time.Nanosecond).Truncate(time.Second))
+			return r.recordNativePatch(ctx, item, policysyncv1alpha1.NativePatchStatus{
+				ResourceVersion: pvc.ResourceVersion, Replayed: resuming, ThrottleAttempts: throttles, NotBefore: &when,
+			}, "")
 		}
 		if resuming || (!apierrors.IsConflict(err) && !isNonRetryableClientError(err)) {
 			// A response to a replay says nothing about the earlier attempt.
@@ -380,9 +371,11 @@ func (r *Reconciler) executeItemModify(
 		}
 		if apierrors.IsConflict(err) {
 			conflicts++
-			retry = patchThrottle{}
+			throttles = 0
 			log.Infof("PVC %s/%s patch conflict (%d/%d)", pvc.Namespace, pvc.Name, conflicts, maxPatchConflictRetries)
-			if err := r.recordPatchRetry(ctx, item, patchConflictsAnnotation, strconv.Itoa(conflicts)); err != nil {
+			if err := r.recordNativePatch(ctx, item, policysyncv1alpha1.NativePatchStatus{
+				ResourceVersion: pvc.ResourceVersion, Conflicts: conflicts,
+			}, ""); err != nil {
 				return err
 			}
 			continue
@@ -413,55 +406,6 @@ func (r *Reconciler) executeItemModify(
 	}
 }
 
-// reserveStart serializes starts across restarts. A late item Update can commit
-// after a successor's live list. Keep its slot until the item leaves Planned.
-// The parent version also prevents a late reservation from displacing a newer one.
-func (r *Reconciler) reserveStart(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
-) error {
-	if syncCR.UID == "" || syncCR.ResourceVersion == "" {
-		return fmt.Errorf("cannot reserve an item without sweep UID and resourceVersion")
-	}
-	if startTimedOut(syncCR) {
-		return errSweepStopped
-	}
-	if syncCR.Status.StartingItem == item.Name {
-		return r.checkSweepActive(ctx, syncCR)
-	}
-	status := map[string]any{"startingItem": item.Name}
-	// Move the reservation and drop the previous item's retry clock atomically.
-	if !startDeadline(syncCR).IsZero() {
-		conditions := slices.Clone(syncCR.Status.Conditions)
-		meta.RemoveStatusCondition(&conditions, policysyncv1alpha1.ConditionStartBlocked)
-		status["conditions"] = conditions
-	}
-	body, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"uid": syncCR.UID, "resourceVersion": syncCR.ResourceVersion},
-		"status":   status,
-	})
-	if err != nil {
-		return err
-	}
-	// Decode into an empty status so a server still using the old schema cannot
-	// silently prune the reservation and let us start the item.
-	updated := &policysyncv1alpha1.CnsVolumePolicySync{ObjectMeta: metav1.ObjectMeta{Name: syncCR.Name}}
-	if err := r.client.Status().Patch(ctx, updated, client.RawPatch(apitypes.MergePatchType, body)); err != nil {
-		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-			// A concurrent deletion or other parent change requires a fresh reconcile.
-			return errSweepStopped
-		}
-		return fmt.Errorf("failed to reserve item %s/%s: %w", item.Namespace, item.Name, err)
-	}
-	if updated.UID != syncCR.UID || !sweepAllowsModification(updated) {
-		return errSweepStopped
-	}
-	if updated.Status.StartingItem != item.Name {
-		return fmt.Errorf("sweep %q did not persist the reservation for %s/%s", syncCR.Name, item.Namespace, item.Name)
-	}
-	*syncCR = *updated
-	return nil
-}
-
 // recordPatchIntent persists the precondition before the PVC write. Refreshing it after a
 // conflict preserves the original modification deadline.
 func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
@@ -470,21 +414,16 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 	if pvc.ResourceVersion == "" {
 		return fmt.Errorf("PVC %s/%s has no resourceVersion for policy sync", pvc.Namespace, pvc.Name)
 	}
-	setPatchVersion := func(it *policysyncv1alpha1.CnsVolumePolicySyncItem) {
-		if it.Annotations == nil {
-			it.Annotations = make(map[string]string)
-		}
-		it.Annotations[patchResourceVersionAnnotation] = pvc.ResourceVersion
+	if err := r.checkSweepActive(ctx, syncCR); err != nil {
+		return err
 	}
+	patch := policysyncv1alpha1.NativePatchStatus{ResourceVersion: pvc.ResourceVersion}
 	if item.Status.State != policysyncv1alpha1.VolumeSyncStateInProgress {
-		if err := r.reserveStart(ctx, syncCR, item); err != nil {
-			return fmt.Errorf("%w: %w", errPatchIntentUpdate, err)
-		}
 		now := metav1.NewTime(r.now())
 		err := r.transitionItem(ctx, syncCR, item, pvc, policysyncv1alpha1.VolumeSyncStateInProgress, "", "",
 			func(it *policysyncv1alpha1.CnsVolumePolicySyncItem) {
 				it.Status.ModifyRequestedTime = &now
-				setPatchVersion(it)
+				it.Status.NativePatch = &patch
 			})
 		if isNonRetryableClientError(err) {
 			// This update must win at the original Planned version before we
@@ -498,55 +437,13 @@ func (r *Reconciler) recordPatchIntent(ctx context.Context, syncCR *policysyncv1
 		}
 		return nil
 	}
-	if err := r.checkSweepActive(ctx, syncCR); err != nil {
-		return err
-	}
-	if item.Annotations[patchResourceVersionAnnotation] == pvc.ResourceVersion && !canRefreshNativePatch(item) {
-		return nil
-	}
-	updated := item.DeepCopy()
-	// Consume the rejection with the version update. A crash after this write
-	// leaves ordinary patch intent, so a successor must assume an unknown outcome.
-	delete(updated.Annotations, patchConflictsAnnotation)
-	delete(updated.Annotations, patchThrottleAnnotation)
-	setPatchVersion(updated)
-	if err := r.client.Update(ctx, updated); err != nil {
-		return fmt.Errorf("%w for %s/%s: %w", errPatchIntentUpdate, item.Namespace, item.Name, err)
-	}
-	if updated.ResourceVersion == item.ResourceVersion ||
-		updated.Annotations[patchResourceVersionAnnotation] != pvc.ResourceVersion ||
-		updated.Annotations[patchConflictsAnnotation] != "" || updated.Annotations[patchThrottleAnnotation] != "" {
-		return fmt.Errorf("%w for %s/%s: retry intent was not persisted", errPatchIntentUpdate, item.Namespace, item.Name)
-	}
-	*item = *updated
-	return nil
-}
-
-// recordPatchReplay advances the item version before the first replay. This
-// makes any pending terminal update or precondition refresh from the original
-// attempt conflict. Also consume any throttle delay before the PATCH. The
-// replay keeps the recorded PVC version and deadline.
-func (r *Reconciler) recordPatchReplay(
-	ctx context.Context, item *policysyncv1alpha1.CnsVolumePolicySyncItem,
-) error {
-	updated := item.DeepCopy()
-	// A replay is only possible with an existing patch version annotation.
-	updated.Annotations[patchReplayAnnotation] = "true"
-	delete(updated.Annotations, patchThrottleAnnotation)
-	patch := client.MergeFromWithOptions(item, client.MergeFromWithOptimisticLock{})
-	if err := r.client.Patch(ctx, updated, patch); err != nil {
-		return fmt.Errorf("failed to record policy sync patch replay for %s/%s: %w", item.Namespace, item.Name, err)
-	}
-	if updated.ResourceVersion == item.ResourceVersion || updated.Annotations[patchReplayAnnotation] != "true" ||
-		updated.Annotations[patchThrottleAnnotation] != "" {
-		return fmt.Errorf("patch replay was not recorded for item %s/%s", item.Namespace, item.Name)
-	}
-	*item = *updated
-	return nil
+	// Consume the rejection together with the new version. A crash after
+	// this write leaves ordinary intent and preserves the original deadline.
+	return r.recordNativePatch(ctx, item, patch, "")
 }
 
 func sweepAllowsModification(sweep *policysyncv1alpha1.CnsVolumePolicySync) bool {
-	return sweep.DeletionTimestamp.IsZero() && !sweep.Spec.DryRun && !startTimedOut(sweep) &&
+	return sweep.DeletionTimestamp.IsZero() && !sweep.Spec.DryRun &&
 		sweep.Status.Phase == policysyncv1alpha1.SyncPhaseModifying &&
 		meta.IsStatusConditionTrue(sweep.Status.Conditions, policysyncv1alpha1.ConditionScanComplete)
 }
@@ -582,7 +479,7 @@ func (r *Reconciler) checkPatchAuthorized(
 	}
 	if live.UID != item.UID || live.ResourceVersion != item.ResourceVersion || !itemBelongsToSweep(live, syncCR) ||
 		!live.DeletionTimestamp.IsZero() || live.Status.State != policysyncv1alpha1.VolumeSyncStateInProgress ||
-		live.Annotations[patchResourceVersionAnnotation] != pvcVersion || pvcVersion == "" {
+		nativePatchFor(live).ResourceVersion != pvcVersion || pvcVersion == "" {
 		return errItemChanged
 	}
 	return r.checkSweepActive(ctx, syncCR)

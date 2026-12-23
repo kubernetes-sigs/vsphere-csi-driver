@@ -186,7 +186,6 @@ spec:
                     - GuestOptedOut
                     - GuestWebhookDenied
                     - QuotaExceeded
-                    - PatchFailed
                     maxLength: 64
                     type: string
                   targetVAC:
@@ -244,6 +243,48 @@ spec:
                   It drives modifyWaitMinutes.
                 format: date-time
                 type: string
+              nativePatch:
+                description: NativePatch records the Supervisor PVC patch precondition
+                  and retry state.
+                properties:
+                  conflicts:
+                    description: Conflicts counts consecutive definite conflicts awaiting
+                      a fresh recheck.
+                    format: int32
+                    maximum: 3
+                    minimum: 1
+                    type: integer
+                  notBefore:
+                    description: NotBefore is the earliest retry after throttling,
+                      rounded up to a UTC second.
+                    format: date-time
+                    pattern: ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$
+                    type: string
+                  replayed:
+                    description: Replayed means an earlier PATCH may still have succeeded.
+                    type: boolean
+                  resourceVersion:
+                    description: ResourceVersion is the PVC version required for this
+                      attempt.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  throttleAttempts:
+                    description: ThrottleAttempts counts consecutive HTTP 429 responses.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - resourceVersion
+                type: object
+                x-kubernetes-validations:
+                - message: throttleAttempts and notBefore must be set together
+                  rule: has(self.throttleAttempts) == has(self.notBefore)
+                - message: notBefore must be nonzero
+                  rule: '!has(self.notBefore) || self.notBefore > timestamp(''0001-01-01T00:00:00Z'')'
+                - message: conflicts require a fresh, unthrottled attempt
+                  rule: '!has(self.conflicts) || (!has(self.throttleAttempts) && (!has(self.replayed)
+                    || !self.replayed))'
               reason:
                 description: Reason is a fixed CamelCase word from AllowedReasons
                   for the state.
