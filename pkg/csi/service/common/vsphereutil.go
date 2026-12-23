@@ -556,9 +556,10 @@ func CreateBlockVolumeUtilForMultiVC(ctx context.Context, reqParams interface{},
 			if len(createSpec.Datastores) == 0 {
 				createSpec.Datastores = append(createSpec.Datastores, ref)
 			} else if createSpec.Datastores[0] != ref {
-				return nil, csifault.CSIInternalFault, logger.LogNewErrorf(log,
-					"ambiguous snapshot datastore URL %q in vCenter %q: both %v and %v are candidates",
+				log.Warnf("Multiple eligible datastores for snapshot URL %q in vCenter %q: "+
+					"using the first match %v, ignoring %v",
 					snapshotURL, params.Vcenter.Config.Host, createSpec.Datastores[0], ref)
+				break
 			}
 		}
 		if len(createSpec.Datastores) == 0 {

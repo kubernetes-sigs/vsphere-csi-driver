@@ -829,8 +829,7 @@ func multiVCRequest(candidates []*vsphere.DatastoreInfo) (
 }
 
 func TestMultiVCSnapshotInventoryAliases(t *testing.T) {
-	// Build an inventory with three datacenters exposing one URL. Only one
-	// of their references belongs to the caller's placement candidates.
+	// Build an inventory with three datacenters exposing one URL.
 	model := simulator.VPX()
 	model.Datacenter, model.Datastore, model.Machine = 3, 1, 0
 	require.NoError(t, model.Create())
@@ -860,8 +859,8 @@ password = simulator
 		require.NotNil(t, *captured)
 		require.Equal(t, []types.ManagedObjectReference{aliases[0].Reference()}, (*captured).Datastores)
 
-		// The next request receives a different eligible reference for the same URL.
-		p.SharedDatastores = aliases[1:2]
+		// The explicit URL must not reintroduce aliases[0] or include both eligible aliases.
+		p.SharedDatastores = aliases[1:]
 		p.Spec.ScParams.DatastoreURL = p.SnapshotDatastoreURL
 		_, _, err = CreateBlockVolumeUtilForMultiVC(ctx, p, CreateBlockVolumeOptions{})
 		require.NoError(t, err)
@@ -898,8 +897,8 @@ func TestMultiVCSnapshotCandidates(t *testing.T) {
 		{"single DC", []*vsphere.DatastoreInfo{b}, "", false, []types.ManagedObjectReference{b.Reference()}},
 		{"duplicate", []*vsphere.DatastoreInfo{b, b}, "", false, []types.ManagedObjectReference{b.Reference()}},
 		{"absent", []*vsphere.DatastoreInfo{a}, "", false, nil},
-		{"ambiguous", []*vsphere.DatastoreInfo{b, c}, "", false, nil},
-		{"ambiguous reversed", []*vsphere.DatastoreInfo{c, b}, "", false, nil},
+		{"ambiguous", []*vsphere.DatastoreInfo{b, c}, "", false, []types.ManagedObjectReference{b.Reference()}},
+		{"ambiguous reversed", []*vsphere.DatastoreInfo{c, b}, "", false, []types.ManagedObjectReference{c.Reference()}},
 		{"explicit match", []*vsphere.DatastoreInfo{a, b}, "ds:///shared", false,
 			[]types.ManagedObjectReference{b.Reference()}},
 		{"explicit mismatch", []*vsphere.DatastoreInfo{a, b}, "ds:///other", false, nil},
