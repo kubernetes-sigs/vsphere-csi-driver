@@ -41,17 +41,25 @@ const restartDelay = time.Minute
 // watches HostSystem, Datastore, and ClusterComputeResource objects across the
 // entire vCenter inventory. It returns immediately; the watcher runs in the
 // background.
-func StartInventoryWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
-	go manageWatcher(ctx, vc)
+//
+// getVC returns the VirtualCenter instance that is current at the time of the call. A configuration reload
+// replaces the instance and logs the previous one out, so the watcher calls getVC each time it starts or
+// resumes a session and does not keep the result: connecting the instance it got at start would log in again on
+// an instance nothing tracks, and nothing would ever log that session out.
+func StartInventoryWatcher(ctx context.Context, getVC GetVirtualCenterFunc) {
+	go manageWatcher(ctx, getVC)
 }
+
+// GetVirtualCenterFunc returns the VirtualCenter instance that is current at the time of the call.
+type GetVirtualCenterFunc func(ctx context.Context) (*cnsvsphere.VirtualCenter, error)
 
 // manageWatcher is the single long-lived goroutine that owns the watcher
 // lifecycle.  It loops: run a session to completion, then either stop
 // (ctx cancelled) or wait restartDelay and try again.
-func manageWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+func manageWatcher(ctx context.Context, getVC GetVirtualCenterFunc) {
 	log := logger.GetLogger(ctx)
 	for {
-		runWatcherSession(ctx, vc)
+		runWatcherSession(ctx, getVC)
 
 		select {
 		case <-ctx.Done():
@@ -67,7 +75,7 @@ func manageWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 // WaitForUpdatesEx error it immediately attempts to reconnect; only when the
 // reconnect itself fails (or ctx is cancelled) does it return so manageWatcher
 // can decide whether to restart.
-func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 	log := logger.GetLogger(ctx)
 	// This runs in its own goroutine (see StartInventoryWatcher), so an
 	// unrecovered panic here — e.g. from unexpected vCenter data — would crash
@@ -79,6 +87,11 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		}
 	}()
 
+	vc, err := getVC(ctx)
+	if err != nil {
+		log.Errorf("vsphereinfra: cannot get the vCenter instance: %v", err)
+		return
+	}
 	if err := vc.Connect(ctx); err != nil {
 		log.Errorf("vsphereinfra: cannot connect to vCenter: %v", err)
 		return
@@ -105,9 +118,15 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 			log.Infof("vsphereinfra: PropertyCollector session ended cleanly; reconnecting to vCenter")
 		}
 
+		// A reload may have replaced the instance and logged the previous one out, which is the usual reason a
+		// session ends. Take the current instance rather than reconnecting the one this loop started with.
 		// Connect() no-ops if the existing session is still valid (checks
 		// sessionMgr.UserSession first), so this is cheap even if the
 		// session didn't actually need re-establishing.
+		if vc, err = getVC(ctx); err != nil {
+			log.Errorf("vsphereinfra: cannot get the vCenter instance (%v); stopping watcher", err)
+			return
+		}
 		if connErr := vc.Connect(ctx); connErr != nil {
 			log.Errorf("vsphereinfra: cannot reconnect to vCenter (%v); stopping watcher", connErr)
 			return

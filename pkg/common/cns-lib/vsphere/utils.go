@@ -174,6 +174,22 @@ func parseDatacenterEntries(datacenters string) []string {
 	return entries
 }
 
+// GetCurrentVirtualCenterInstance returns the VirtualCenter instance that is registered, at the time of the
+// call, for the vCenter that configInfo names.
+//
+// A reconnecting configuration reload replaces that instance and logs the previous one out. A component that
+// outlives a reload must therefore call this on each use, and must not keep the instance it got at start:
+// connecting the kept instance would log in again on an instance that nothing tracks, and nothing would ever
+// log that session out. Do not hold on to the result across calls.
+func GetCurrentVirtualCenterInstance(ctx context.Context,
+	configInfo *config.ConfigurationInfo) (*VirtualCenter, error) {
+	vcconfig, err := GetVirtualCenterConfig(ctx, configInfo.GetCfg())
+	if err != nil {
+		return nil, err
+	}
+	return GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+}
+
 // GetVirtualCenterConfig returns VirtualCenterConfig Object created using
 // vSphere Configuration specified in the argument.
 func GetVirtualCenterConfig(ctx context.Context, cfg *config.Config) (*VirtualCenterConfig, error) {
