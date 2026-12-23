@@ -25,10 +25,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 )
+
+// lchown restores the archived owner of a file, directory, or symlink. Tests replace it
+// to record the uid and gid without requiring root. Windows has no numeric ownership.
+var lchown = os.Lchown
 
 func TarPack(srcDirPath string, dstPath string, enableCompression bool) error {
 	// normalize all paths to be absolute and clean
@@ -180,14 +185,18 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool) (err error) {
 
 	tarReader := tar.NewReader(tarDst)
 
-	// Collect directory timestamps to restore after all files are written,
-	// because creating files inside a directory updates the directory's mtime.
-	type dirTimestamp struct {
+	// Collect directory metadata to restore after all files are written.
+	// Creating files inside a directory updates its mtime, and a directory
+	// restored to its archived mode too early can refuse those writes.
+	type dirRestore struct {
 		path    string
+		mode    fs.FileMode
+		uid     int
+		gid     int
 		modTime time.Time
 		accTime time.Time
 	}
-	var dirTimestamps []dirTimestamp
+	var dirRestores []dirRestore
 
 	for {
 		var tarHeader *tar.Header
@@ -256,8 +265,11 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool) (err error) {
 					return fmt.Errorf("making directory %s: %w", filePath, err)
 				}
 			}
-			dirTimestamps = append(dirTimestamps, dirTimestamp{
+			dirRestores = append(dirRestores, dirRestore{
 				path:    filePath,
+				mode:    fileInfo.Mode(),
+				uid:     tarHeader.Uid,
+				gid:     tarHeader.Gid,
 				modTime: tarHeader.ModTime,
 				accTime: tarHeader.AccessTime,
 			})
@@ -274,6 +286,9 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool) (err error) {
 			}
 			if err := os.Symlink(tarHeader.Linkname, filePath); err != nil {
 				return fmt.Errorf("creating symlink %s: %w", filePath, err)
+			}
+			if err = restoreTarOwnership(filePath, tarHeader); err != nil {
+				return err
 			}
 			continue
 		}
@@ -292,22 +307,28 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool) (err error) {
 		}
 	}
 
-	// Restore directory timestamps deepest-first so that restoring a parent's
-	// mtime is not undone by a subsequent Chtimes on a child directory.
-	sort.Slice(dirTimestamps, func(i, j int) bool {
-		return strings.Count(dirTimestamps[i].path, string(os.PathSeparator)) >
-			strings.Count(dirTimestamps[j].path, string(os.PathSeparator))
+	// Restore directory mode, ownership, and timestamps deepest-first so that
+	// restoring a parent's mtime is not undone by a later Chtimes on a child.
+	sort.Slice(dirRestores, func(i, j int) bool {
+		return strings.Count(dirRestores[i].path, string(os.PathSeparator)) >
+			strings.Count(dirRestores[j].path, string(os.PathSeparator))
 	})
-	for _, dt := range dirTimestamps {
-		if dt.modTime.IsZero() {
+	for _, dir := range dirRestores {
+		if err := os.Chmod(dir.path, dir.mode); err != nil {
+			return fmt.Errorf("restoring mode for directory %s: %w", dir.path, err)
+		}
+		if err := restoreTarOwner(dir.path, dir.uid, dir.gid); err != nil {
+			return err
+		}
+		if dir.modTime.IsZero() {
 			continue
 		}
-		accTime := dt.accTime
+		accTime := dir.accTime
 		if accTime.IsZero() {
-			accTime = dt.modTime
+			accTime = dir.modTime
 		}
-		if err := os.Chtimes(dt.path, accTime, dt.modTime); err != nil {
-			return fmt.Errorf("restoring timestamps for directory %s: %w", dt.path, err)
+		if err := os.Chtimes(dir.path, accTime, dir.modTime); err != nil {
+			return fmt.Errorf("restoring timestamps for directory %s: %w", dir.path, err)
 		}
 	}
 
@@ -318,6 +339,16 @@ func tarUnpackFile(dstFileName string, src io.Reader, header *tar.Header) (err e
 	srcFileInfo := header.FileInfo()
 
 	if err = tarWriteFile(dstFileName, src, srcFileInfo); err != nil {
+		return err
+	}
+
+	// OpenFile applies the process umask, so set the archived mode explicitly.
+	// Restore ownership before timestamps: the controller unpacks as root, and a
+	// 0600 file left owned by root is unreadable to the pod user that wrote it.
+	if err = restoreTarMode(dstFileName, header); err != nil {
+		return err
+	}
+	if err = restoreTarOwnership(dstFileName, header); err != nil {
 		return err
 	}
 
@@ -356,6 +387,27 @@ func tarWriteFile(dstFileName string, src io.Reader, srcFileInfo fs.FileInfo) (e
 		return fmt.Errorf("written size check failed for %s: wrote %d, want %d", dstFileName, n, srcFileInfo.Size())
 	}
 
+	return nil
+}
+
+func restoreTarMode(path string, header *tar.Header) error {
+	if err := os.Chmod(path, header.FileInfo().Mode()); err != nil {
+		return fmt.Errorf("restoring mode for %s: %w", path, err)
+	}
+	return nil
+}
+
+func restoreTarOwnership(path string, header *tar.Header) error {
+	return restoreTarOwner(path, header.Uid, header.Gid)
+}
+
+func restoreTarOwner(path string, uid, gid int) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if err := lchown(path, uid, gid); err != nil {
+		return fmt.Errorf("restoring ownership for %s: %w", path, err)
+	}
 	return nil
 }
 
