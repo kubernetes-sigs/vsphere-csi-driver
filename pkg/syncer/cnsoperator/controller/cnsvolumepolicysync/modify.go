@@ -373,9 +373,18 @@ func (r *Reconciler) executeItemModify(
 			conflicts++
 			throttles = 0
 			log.Infof("PVC %s/%s patch conflict (%d/%d)", pvc.Namespace, pvc.Name, conflicts, maxPatchConflictRetries)
-			if err := r.recordNativePatch(ctx, item, policysyncv1alpha1.NativePatchStatus{
+			rejection := policysyncv1alpha1.NativePatchStatus{
 				ResourceVersion: pvc.ResourceVersion, Conflicts: conflicts,
-			}, ""); err != nil {
+			}
+			err = r.recordNativePatch(ctx, item, rejection, "")
+			_, delayed := apierrors.SuggestsClientDelay(err)
+			if apierrors.IsInternalError(err) && !delayed && ctx.Err() == nil {
+				// Retry once at the original item version while this worker still knows the PVC patch was rejected.
+				retryCtx, cancel := context.WithTimeout(ctx, time.Second)
+				err = r.recordNativePatch(retryCtx, item, rejection, "")
+				cancel()
+			}
+			if err != nil {
 				return err
 			}
 			continue

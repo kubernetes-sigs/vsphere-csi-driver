@@ -142,13 +142,36 @@ func testNativeReplay(t *testing.T, api client.WithWatch, k8sClient clientset.In
 }
 
 func testNativeConflictRecovery(t *testing.T, api client.WithWatch, cs clientset.Interface) {
-	for _, scenario := range []string{"resume", "conflict-limit", "lost-retry-reply", "target-already-requested"} {
+	for _, scenario := range []string{
+		"resume", "conflict-limit", "lost-retry-reply", "target-already-requested", "record-error",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			r, req, items := newNativeReplayFixture(t, api, cs, "conflict-"+scenario, 1)
 			item := items[0]
 			pvcs := cs.CoreV1().PersistentVolumeClaims(item.Namespace)
 			manager := r.volumeManager.(*fakeCNSVolumeManager)
+			if scenario == "record-error" {
+				var firstVersion string
+				recordAttempts := 0
+				r.client = interceptor.NewClient(api, interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+						opts ...client.PatchOption) error {
+						it, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem)
+						if ok && it.Status.NativePatch != nil && it.Status.NativePatch.Conflicts > 0 {
+							recordAttempts++
+							if recordAttempts == 1 {
+								firstVersion = it.ResourceVersion
+								return apierrors.NewInternalError(fmt.Errorf("failed to record PVC conflict"))
+							}
+							require.Equal(t, firstVersion, it.ResourceVersion)
+							require.EqualValues(t, 1, it.Status.NativePatch.Conflicts)
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+				t.Cleanup(func() { require.Equal(t, 2, recordAttempts) })
+			}
 			patch := r.patchPVC
 			attempts := 0
 			r.patchPVC = func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, body []byte) error {
