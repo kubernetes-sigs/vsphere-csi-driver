@@ -152,12 +152,12 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 				return false
 			}
 			// Return true if finalizer or spec has changed.
-			// Return true if deletion timestamp is non-nil and the finalizer is still set.
+			// Return true if deletion timestamp was newly set and the finalizer is still set.
 			// Return true if a force resync was newly requested through the annotation.
 			// Return false for updates to any other fields.
 			// Finalizer is added and removed by CNS Operator.
 			return !(reflect.DeepEqual(oldObj.Finalizers, newObj.Finalizers) && reflect.DeepEqual(oldObj.Spec, newObj.Spec)) ||
-				(newObj.DeletionTimestamp != nil && newObj.Finalizers != nil) ||
+				(oldObj.DeletionTimestamp == nil && newObj.DeletionTimestamp != nil && newObj.Finalizers != nil) ||
 				isForceResyncNewlyRequested(oldObj, newObj)
 		},
 		DeleteFunc: func(e event.TypedDeleteEvent[*cnsv1alpha1.CnsVolumeMetadata]) bool {
@@ -327,6 +327,11 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 			// when the syncer restarts.
 			log.Debugf("ReconcileCnsVolumeMetadata: Metadata of instance %q is already applied on CNS. "+
 				"Skipping update.", instance.Name)
+			// Nothing is pending for this instance, so the next failure must
+			// start from the initial backoff.
+			backOffDurationMapMutex.Lock()
+			backOffDuration[request.NamespacedName] = time.Second
+			backOffDurationMapMutex.Unlock()
 			return reconcile.Result{}, nil
 		}
 		if forceResync {
@@ -374,7 +379,12 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		log.Errorf("ReconcileCnsVolumeMetadata: vcenter config is empty")
 		return false
 	}
-	host := vCenter.Config.Host
+	username, err := vCenter.ConfiguredOrActiveUser(ctx)
+	if err != nil {
+		log.Errorf("ReconcileCnsVolumeMetadata: Failed to resolve vCenter username for instance %q. Err: %v",
+			instance.Name, err)
+		return false
+	}
 
 	var entityReferences []cnstypes.CnsKubernetesEntityReference
 	for _, reference := range instance.Spec.EntityReferences {
@@ -430,6 +440,12 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csitypes.Name {
 			continue
 		}
+		if deleteFlag && r.liveCRForSameEntityExists(ctx, instance) {
+			log.Infof("ReconcileCnsVolumeMetadata: Skipping CNS delete for instance %q because a live CR "+
+				"for the same entity exists.", instance.Name)
+			status.Updated = true
+			continue
+		}
 
 		var metadataList []cnstypes.BaseCnsEntityMetadata
 		metadata := cnsvsphere.GetCnsKubernetesEntityMetaData(instance.Spec.EntityName, instance.Spec.Labels,
@@ -442,9 +458,8 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		})
 		metadataList = append(metadataList, cnstypes.BaseCnsEntityMetadata(metadata))
 
-		vcConfig := r.configInfo.GetCfg().VirtualCenter[host]
 		cluster := cnsvsphere.GetContainerCluster(instance.Spec.GuestClusterID,
-			vcConfig.User, cnstypes.CnsClusterFlavorGuest,
+			username, cnstypes.CnsClusterFlavorGuest,
 			instance.Spec.ClusterDistribution)
 		updateSpec := &cnstypes.CnsVolumeMetadataUpdateSpec{
 			VolumeId: cnstypes.CnsVolumeId{
@@ -485,6 +500,9 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 			status.Updated = false
 			success = false
 			continue
+		}
+		if !deleteFlag {
+			r.invalidateAppliedMetadataHashesForVolume(ctx, instance, volume)
 		}
 		// Record what was applied on CNS, so that the same metadata is not
 		// pushed again.
@@ -531,6 +549,84 @@ func getAppliedMetadataHashes(instance *cnsv1alpha1.CnsVolumeMetadata) map[strin
 		}
 	}
 	return appliedHashes
+}
+
+// liveCRForSameEntityExists prevents an old deleting CR from removing metadata
+// that belongs to a newly recreated entity with the same name and identity.
+func (r *ReconcileCnsVolumeMetadata) liveCRForSameEntityExists(ctx context.Context,
+	instance *cnsv1alpha1.CnsVolumeMetadata) bool {
+	list := &cnsv1alpha1.CnsVolumeMetadataList{}
+	if err := r.client.List(ctx, list, client.InNamespace(instance.Namespace)); err != nil {
+		return false
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Name == instance.Name || other.DeletionTimestamp != nil {
+			continue
+		}
+		if other.Spec.EntityName == instance.Spec.EntityName &&
+			other.Spec.EntityType == instance.Spec.EntityType &&
+			other.Spec.GuestClusterID == instance.Spec.GuestClusterID &&
+			other.Spec.Namespace == instance.Spec.Namespace {
+			return true
+		}
+	}
+	return false
+}
+
+// invalidateAppliedMetadataHashesForVolume invalidates peer CRs that reference
+// a volume whose CNS metadata was just updated. This ensures guest metadata is
+// restored if CNS re-registers or recreates the volume.
+func (r *ReconcileCnsVolumeMetadata) invalidateAppliedMetadataHashesForVolume(ctx context.Context,
+	instance *cnsv1alpha1.CnsVolumeMetadata, volumeName string) {
+	list := &cnsv1alpha1.CnsVolumeMetadataList{}
+	if err := r.client.List(ctx, list, client.InNamespace(instance.Namespace)); err != nil {
+		return
+	}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Name == instance.Name || other.DeletionTimestamp != nil {
+			continue
+		}
+
+		referencesVolume := false
+		for _, name := range other.Spec.VolumeNames {
+			if name == volumeName {
+				referencesVolume = true
+				break
+			}
+		}
+		if !referencesVolume {
+			continue
+		}
+
+		changed := false
+		original := other.DeepCopy()
+		for j := range other.Status.VolumeStatus {
+			status := &other.Status.VolumeStatus[j]
+			if status.VolumeName == volumeName && status.AppliedMetadataHash != "" {
+				status.AppliedMetadataHash = ""
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if err := r.client.Status().Update(ctx, other); err != nil {
+			logger.GetLogger(ctx).Warnf("ReconcileCnsVolumeMetadata: Failed to clear applied metadata "+
+				"fingerprint for instance %q and volume %q. Err: %v", other.Name, volumeName, err)
+			continue
+		}
+		original = other.DeepCopy()
+		if other.Annotations == nil {
+			other.Annotations = make(map[string]string)
+		}
+		other.Annotations[ForceResyncAnnotation] = "true"
+		if err := k8s.PatchObject(ctx, r.client, original, other); err != nil {
+			logger.GetLogger(ctx).Warnf("ReconcileCnsVolumeMetadata: Failed to invalidate applied metadata "+
+				"fingerprint for instance %q and volume %q. Err: %v", other.Name, volumeName, err)
+		}
+	}
 }
 
 // computeAppliedMetadataHash returns the fingerprint of the given update spec.

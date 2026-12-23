@@ -438,3 +438,76 @@ func TestCnsVolumeMetadata_PatchAppliedMetadataHash(t *testing.T) {
 	assert.False(t, isForceResyncRequested(updated))
 	assert.Equal(t, []string{cnsoperatortypes.CNSFinalizer}, updated.Finalizers)
 }
+
+func TestLiveCRForSameEntityExists(t *testing.T) {
+	ctx := context.Background()
+	testScheme := runtime.NewScheme()
+	assert.NoError(t, cnsoperatorapis.AddToScheme(testScheme))
+
+	oldInstance := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "old-pod", Namespace: "test-namespace"},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			EntityName: "pod-1", EntityType: cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePOD,
+			GuestClusterID: "test-cluster", Namespace: "test-guest-namespace",
+		},
+	}
+	liveInstance := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "new-pod", Namespace: "test-namespace"},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			EntityName: "pod-1", EntityType: cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePOD,
+			GuestClusterID: "test-cluster", Namespace: "test-guest-namespace",
+		},
+	}
+	liveInstance.Spec.EntityName = "pod-1"
+
+	fakeClient := ctrlruntimefake.NewClientBuilder().WithScheme(testScheme).
+		WithObjects(oldInstance, liveInstance).Build()
+	r := &ReconcileCnsVolumeMetadata{client: fakeClient}
+
+	assert.True(t, r.liveCRForSameEntityExists(ctx, oldInstance))
+
+	deletingLiveInstance := liveInstance.DeepCopy()
+	now := metav1.Now()
+	deletingLiveInstance.Name = "deleting-pod"
+	deletingLiveInstance.DeletionTimestamp = &now
+	deletingLiveInstance.Finalizers = []string{cnsoperatortypes.CNSFinalizer}
+	deletingClient := ctrlruntimefake.NewClientBuilder().WithScheme(testScheme).
+		WithObjects(oldInstance, deletingLiveInstance).Build()
+	r = &ReconcileCnsVolumeMetadata{client: deletingClient}
+	assert.False(t, r.liveCRForSameEntityExists(ctx, oldInstance))
+}
+
+func TestInvalidateAppliedMetadataHashesForVolume(t *testing.T) {
+	ctx := context.Background()
+	testScheme := runtime.NewScheme()
+	assert.NoError(t, cnsoperatorapis.AddToScheme(testScheme))
+
+	current := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "current", Namespace: "test-namespace"},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			VolumeNames: []string{"volume-1"},
+		},
+	}
+	peer := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: "test-namespace"},
+		Spec: cnsvolumemetadatav1alpha1.CnsVolumeMetadataSpec{
+			VolumeNames: []string{"volume-1"},
+		},
+		Status: cnsvolumemetadatav1alpha1.CnsVolumeMetadataStatus{
+			VolumeStatus: []cnsvolumemetadatav1alpha1.CnsVolumeMetadataVolumeStatus{
+				{VolumeName: "volume-1", Updated: true, AppliedMetadataHash: "v1:abc"},
+			},
+		},
+	}
+	fakeClient := ctrlruntimefake.NewClientBuilder().WithScheme(testScheme).
+		WithStatusSubresource(peer).
+		WithObjects(current, peer).Build()
+	r := &ReconcileCnsVolumeMetadata{client: fakeClient}
+
+	r.invalidateAppliedMetadataHashesForVolume(ctx, current, "volume-1")
+
+	updated := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}
+	assert.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "peer", Namespace: "test-namespace"}, updated))
+	assert.Empty(t, getAppliedMetadataHashes(updated))
+	assert.True(t, isForceResyncRequested(updated))
+}
