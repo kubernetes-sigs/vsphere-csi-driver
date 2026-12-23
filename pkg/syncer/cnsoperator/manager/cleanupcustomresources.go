@@ -30,7 +30,10 @@ import (
 	batchattachv1a1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
 	cnsregistervolumev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsregistervolume/v1alpha1"
 	cnsunregistervolumev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsunregistervolume/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/controller/cnsvolumepolicysync"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -122,7 +125,54 @@ var (
 	newForConfig      = func(config *rest.Config) (kubernetes.Interface, error) {
 		return kubernetes.NewForConfig(config)
 	}
+	// publishPendingIndependentMode publishes the count of PVCs that have not moved to independent
+	// persistent mode. It is a variable so that tests can record the value.
+	publishPendingIndependentMode = prometheus.SetVKSPVCPendingIndependentMode
 )
+
+// backfillDoneChecker reports whether the attach-state backfill has finished.
+type backfillDoneChecker interface {
+	IsDone(ctx context.Context) bool
+}
+
+// countPendingIndependentModePVCs counts the PVCs attached to VKS node VMs in dependent persistent
+// mode, which have not moved to independent persistent yet, and publishes the count as a metric.
+// PVCs owned by a VirtualMachine or VSphereMachine (node and boot disks) are skipped: they are
+// created with the node VM and never move. Users cannot force the move of the others: a PVC moves
+// only when its disk is attached again.
+//
+// Nothing is published unless the feature is enabled and the backfill is done. Before that, legacy
+// attachments carry no key and older batch attachments carry an empty value, so the count would be
+// too low. It reads only the PVC informer cache, so it makes no API server or vCenter call.
+func countPendingIndependentModePVCs(ctx context.Context, enabled bool, backfill backfillDoneChecker) {
+	log := logger.GetLogger(ctx)
+	if !enabled || backfill == nil {
+		log.Info("Not counting PVCs that have not moved to independent persistent mode: " +
+			"attached-disk snapshot protection is off")
+		return
+	}
+	if !backfill.IsDone(ctx) {
+		log.Info("Not counting PVCs that have not moved to independent persistent mode: " +
+			"the attach-state backfill is not done yet")
+		return
+	}
+
+	pvcList := commonco.ContainerOrchestratorUtility.ListPVCs(ctx, "")
+	count := 0
+	for _, pvc := range pvcList {
+		// Node and boot disks are created with the node VM, not added by pvCSI, so the webhook never
+		// moves them to independent persistent mode. They would keep the count above 0 forever.
+		if cnsvolumepolicysync.IsVKSNodeOrBootDiskPVC(pvc) {
+			continue
+		}
+		if attachintent.IsPendingIndependentMode(pvc.GetAnnotations()) {
+			count++
+		}
+	}
+	publishPendingIndependentMode(count)
+	log.Infof("%d of %d PVCs are attached to VKS node VMs in dependent persistent mode and have not "+
+		"moved to independent persistent mode yet", count, len(pvcList))
+}
 
 // cleanupOrphanedBatchAttachPVCs removes the `CNSPvcFinalizer` from the PVCs in cases
 // where the CnsNodeVmBatchAttachment CR gets deleted before the PVCs.

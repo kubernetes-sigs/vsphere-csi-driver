@@ -379,7 +379,7 @@ func (r *Reconciler) recheckBeforePatch(
 	item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 	pvc *corev1.PersistentVolumeClaim,
 ) (skipReason, skipMsg string, err error) {
-	if isVKSNodeOrBootDiskPVC(pvc) {
+	if IsVKSNodeOrBootDiskPVC(pvc) {
 		return policysyncv1alpha1.ReasonVKSNodeVolume, "PVC is now owned by a VirtualMachine or VSphereMachine", nil
 	}
 	if detectVKSBackedPVC(pvc).isVKS {

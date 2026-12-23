@@ -55,10 +55,10 @@ type doneChecker interface {
 	IsDone(ctx context.Context) bool
 }
 
-// isFeatureOn reports whether attached-disk snapshot protection is on: the capability and the
+// IsFeatureOn reports whether attached-disk snapshot protection is on: the capability and the
 // attached-volume-snapshot-protection FSS. The feature needs batch attach, so it counts as on only
 // when the shared disk FSS is on too.
-func isFeatureOn(ctx context.Context) bool {
+func IsFeatureOn(ctx context.Context) bool {
 	orch := commonco.ContainerOrchestratorUtility
 	return orch.IsFSSEnabled(ctx, common.SupportsAttachedDiskSnapshotProtection) &&
 		orch.IsFSSEnabled(ctx, common.AttachedVolumeSnapshotProtection) &&
@@ -76,7 +76,7 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 		log.Debug("Not registering the attach-state backfill indexes as this is a non-WCP CSI deployment")
 		return nil
 	}
-	capabilityOn := isFeatureOn(ctx)
+	capabilityOn := IsFeatureOn(ctx)
 
 	// The reader is only needed when the capability is on, so the client is not built otherwise.
 	var done doneChecker
