@@ -3288,6 +3288,23 @@ var _ = ginkgo.Describe("Volume Snapshot Basic Test", func() {
 		}
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+		// external-resizer (v2.3.x+) does not start a new controller expansion while a previously issued
+		// node expansion is still pending (PVC in NodeResizePending). Since this test is offline, mount the
+		// volume once in a pod so the file system resize of the first expansion completes, then delete the
+		// pod so that the rest of the test continues with a detached volume.
+		ginkgo.By("Create a pod to complete the pending file system resize of the first expansion")
+		resizePod, err := createPod(ctx, client, namespace, nil, []*v1.PersistentVolumeClaim{pvclaim}, false, "")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		ginkgo.By("Waiting for file system resize to finish")
+		pvclaim, err = waitForFSResize(pvclaim, client)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		expectEqual(len(pvclaim.Status.Conditions), 0, "pvc should not have conditions")
+
+		ginkgo.By(fmt.Sprintf("Deleting the pod %s in namespace %s", resizePod.Name, namespace))
+		err = fpod.DeletePodWithWait(ctx, client, resizePod)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 		ginkgo.By("Create volume snapshot class")
 		volumeSnapshotClass, err := createVolumeSnapshotClass(ctx, snapc, deletionPolicy)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
