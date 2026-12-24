@@ -190,6 +190,24 @@ type sessionTrust struct {
 	// and recording the verification would hide it for a full
 	// sessionCheckInterval.
 	invalidations uint64
+	// replaced is set when ReplaceVirtualCenterInstance's retire logs the instance out
+	// after the registry switched to a newer one. It is never cleared. Connect refuses to
+	// log in on a replaced instance, because nothing would log that session out.
+	replaced bool
+}
+
+// markReplaced records that the instance was replaced.
+func (s *sessionTrust) markReplaced() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.replaced = true
+}
+
+// isReplaced reports whether the instance was replaced.
+func (s *sessionTrust) isReplaced() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replaced
 }
 
 // generation returns the invalidation count, to pass to markVerified.
@@ -674,6 +692,12 @@ func (vc *VirtualCenter) ConnectVimClient(ctx context.Context) (*vim25.Client, e
 	return vc.Client.Client, nil
 }
 
+// ErrVirtualCenterReplaced is returned by Connect, and by everything that connects through it, on a
+// VirtualCenter that a configuration reload replaced. The reload logs the replaced instance out and no
+// registry holds it, so a login on it would open a session that nothing logs out. A caller that holds
+// the instance across a reload fails with this error, and its retry loads the registered instance.
+var ErrVirtualCenterReplaced = errors.New("the vCenter connection was replaced by a configuration reload")
+
 // connectLocked is Connect's body. The caller must hold ClientMutex. It exists so that a caller can
 // read the clients Connect verified in the same hold, without taking ClientMutex a second time;
 // see ConnectCnsClient.
@@ -690,6 +714,11 @@ func (vc *VirtualCenter) connectLocked(ctx context.Context) error {
 	trust := vc.sessionTrustLocked()
 	if vc.Client != nil && vc.RestClient != nil && trust.trusted(vc.Client) {
 		return nil
+	}
+
+	if trust.isReplaced() {
+		log.Warn("not logging in on a vCenter instance that a configuration reload replaced")
+		return ErrVirtualCenterReplaced
 	}
 
 	gen := trust.generation()
@@ -1159,10 +1188,23 @@ func (vc *VirtualCenter) VimClient() *vim25.Client {
 // vc.RestClient concurrently with another goroutine's connect() reading them
 // past its own nil-check, panicking on a nil rest.Client. See UBMCNS-2383.
 func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
-	log := logger.GetLogger(ctx)
-
 	vc.ClientMutex.Lock()
 	defer vc.ClientMutex.Unlock()
+	return vc.disconnectLocked(ctx)
+}
+
+// disconnectReplaced marks vc as replaced and logs it out in one ClientMutex hold, so that no Connect can
+// log in between the two. Connect refuses from then on.
+func (vc *VirtualCenter) disconnectReplaced(ctx context.Context) error {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	vc.sessionTrustLocked().markReplaced()
+	return vc.disconnectLocked(ctx)
+}
+
+// disconnectLocked is Disconnect's body. The caller must hold ClientMutex.
+func (vc *VirtualCenter) disconnectLocked(ctx context.Context) error {
+	log := logger.GetLogger(ctx)
 
 	// Whatever happens below, the next Connect must not trust a session that
 	// was confirmed before this disconnect.
@@ -1464,7 +1506,7 @@ func ReplaceVirtualCenterInstance(ctx context.Context, vc *VirtualCenter,
 		}
 		log.Infof("Logging out %d vCenter instance(s) replaced by the instance for %q", len(replaced), host)
 		for _, old := range replaced {
-			if err := old.Disconnect(ctx); err != nil {
+			if err := old.disconnectReplaced(ctx); err != nil {
 				log.Warnf("failed to log out of a replaced vCenter instance: %v", err)
 			}
 		}
