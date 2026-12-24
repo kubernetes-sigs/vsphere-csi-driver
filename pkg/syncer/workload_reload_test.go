@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vmware/govmomi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	pbmsim "github.com/vmware/govmomi/pbm/simulator"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -125,12 +126,23 @@ func (e *workloadReloadTestEnv) writeConfig(t *testing.T, host string) {
 
 func newWorkloadReloadTestEnv(t *testing.T) *workloadReloadTestEnv {
 	t.Helper()
+	return newWorkloadReloadTestEnvWithPBM(t, true)
+}
+
+// newWorkloadReloadTestEnvWithPBM starts the simulator with or without the SPBM endpoint.
+func newWorkloadReloadTestEnvWithPBM(t *testing.T, withPBM bool) *workloadReloadTestEnv {
+	t.Helper()
 	ctx := context.Background()
 
 	model := simulator.VPX()
 	t.Cleanup(model.Remove)
 	require.NoError(t, model.Create())
 	model.Service.TLS = new(tls.Config)
+	// ReloadConfiguration connects SPBM on the new instance before it switches anything, as the storage pool
+	// service needs it.
+	if withPBM {
+		model.Service.RegisterSDK(pbmsim.New())
+	}
 	server := model.Service.NewServer()
 	t.Cleanup(server.Close)
 
@@ -267,6 +279,28 @@ func TestWorkloadReloadConfigurationReconnectFailedSwitchKeepsCurrentSession(t *
 
 	_, connected := old.ClientVersion()
 	assert.True(t, connected, "the instance still in use must stay connected when the switch fails")
+	assert.Equal(t, before, liveSessions(t, e.server), "the abandoned new session must be logged out")
+	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, e.vcconfig.Host)
+	require.NoError(t, err)
+	assert.Same(t, old, registered, "the registry must keep the instance still in use")
+}
+
+// TestWorkloadReloadConfigurationReconnectWithoutSPBMKeepsCurrentInstance checks a reload whose new instance
+// cannot connect to SPBM. The storage pool service needs SPBM on the instance it switches to, and the reload logs
+// the previous instance out, so the reload must fail before it switches anything: the instance in use stays
+// registered and connected, the new session is logged out, and nothing is reset.
+func TestWorkloadReloadConfigurationReconnectWithoutSPBMKeepsCurrentInstance(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnvWithPBM(t, false)
+	old, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	before := liveSessions(t, e.server)
+
+	require.Error(t, ReloadConfiguration(e.syncer, true))
+
+	assert.Empty(t, e.volMgr.resetVCs, "the volume manager must not be reset when SPBM cannot connect")
+	_, connected := old.ClientVersion()
+	assert.True(t, connected, "the instance still in use must stay connected")
 	assert.Equal(t, before, liveSessions(t, e.server), "the abandoned new session must be logged out")
 	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).GetVirtualCenter(ctx, e.vcconfig.Host)
 	require.NoError(t, err)
