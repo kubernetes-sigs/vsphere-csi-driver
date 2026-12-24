@@ -863,14 +863,13 @@ const (
 
 	// VSphereDPLPModernApp is the WCP capability that gates the Supervisor
 	// CnsRegisterVolume controller accepting a spec with both VolumeID and DiskURLPath
-	// set (the VKS volume-restore path). It is activated when VC >= 9.1.2,
-	// Supervisor >= 9.1.2, TKG >= 3.8.0, and the dp-operator snapservice has been
-	// registered and activated. The capability string matches the entry in
-	// supervisor-capabilities.yaml owned by the snapservice team.
+	// set (the VKS volume-restore path). It is activated when the VC FSS
+	// VSPHERE_DP_LP_MODERN_APP is enabled; it has no TKG, VKr or snapservice condition.
+	// The capability string matches the entry in supervisor-capabilities.yaml owned by
+	// the snapservice team.
 	//
-	// This capability is NOT associated with the VKSRegisterVolume guest-cluster FSS
-	// below: whether the VKSRegisterVolume controller starts does not depend on any
-	// Supervisor capability, only on the two-ConfigMap FSS check (see VKSRegisterVolume).
+	// The VKSRegisterVolume guest-cluster FSS below is paired with
+	// SupportsSnapServiceLocalProtection, not with this capability.
 	VSphereDPLPModernApp = "supports_vsphere_dp_lp_modern_app"
 
 	// SupportsSnapServiceLocalProtection is the WCP capability that indicates whether
@@ -890,9 +889,11 @@ const (
 	AttachedVolumeSnapshotProtection = "attached-volume-snapshot-protection"
 
 	// VKSRegisterVolume is the guest-cluster FSS that gates the VKSRegisterVolume
-	// operator. Requires the flag to be true in both the guest PVCSI ConfigMap and the
-	// Supervisor csi-feature-states ConfigMap (two-ConfigMap gating, not associated with
-	// any WCP capability — deliberately absent from WCPFeatureStateAssociatedWithPVCSI).
+	// operator. It is paired with the SupportsSnapServiceLocalProtection Supervisor
+	// capability (see WCPFeatureStateAssociatedWithPVCSI): the operator runs only when this
+	// flag is true in the guest PVCSI ConfigMap and that capability is activated on the
+	// Supervisor. If the guest is upgraded before the Supervisor or VC, the feature turns
+	// on only once the capability is activated.
 	VKSRegisterVolume = "vks-register-volume"
 
 	// LegacyVsanFileShareExpansion is a CSI-only FSS that gates volume expansion of legacy vSAN file
@@ -975,4 +976,5 @@ var WCPFeatureStateAssociatedWithPVCSI = map[string]string{
 	PodVMV2SupportFSS:                       PodVMV2Support,
 	SupportsExposingStoragePolicyAttributes: SupportsExposingStoragePolicyAttributes,
 	CNSBatchRelocatePolicySyncFSS:           CNSBatchRelocatePolicySync,
+	VKSRegisterVolume:                       SupportsSnapServiceLocalProtection,
 }
