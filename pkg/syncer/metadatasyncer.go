@@ -590,6 +590,20 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 				clusterFlavor, common.VsanFileVolumeService,
 				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
 		}
+		// vks-register-volume is effective only when the pvCSI FSS is true and the paired Supervisor
+		// capability is activated. If the guest is upgraded before the Supervisor (or VC), the pvCSI FSS
+		// is on but the capability is off, so the VKSRegisterVolume controller does not start. Watch the
+		// capability and restart the syncer when it turns on, so the feature starts once the Supervisor
+		// is upgraded with the capability enabled.
+		vksRegisterVolumePVCSIFSS := commonco.ContainerOrchestratorUtility.IsPVCSIFSSEnabled(
+			ctx, common.VKSRegisterVolume)
+		vksRegisterVolumeEnabled := commonco.ContainerOrchestratorUtility.IsFSSEnabled(
+			ctx, common.VKSRegisterVolume)
+		if vksRegisterVolumePVCSIFSS && !vksRegisterVolumeEnabled {
+			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx,
+				clusterFlavor, common.WCPFeatureStateAssociatedWithPVCSI[common.VKSRegisterVolume],
+				metadataSyncer.configInfo.GetCfg().GC.Port, metadataSyncer.configInfo.GetCfg().GC.Endpoint)
+		}
 		// Resolve the VM/PVC storage-policy mutability feature using the pvCSI FSS name. The
 		// capability name used on the Supervisor is not a key in the guest internal FSS ConfigMap,
 		// so it must not be passed to IsPVCSIFSSEnabled/IsFSSEnabled here.
