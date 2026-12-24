@@ -601,7 +601,6 @@ func (r *ReconcileCnsVolumeMetadata) invalidateAppliedMetadataHashesForVolume(ct
 		}
 
 		changed := false
-		original := other.DeepCopy()
 		for j := range other.Status.VolumeStatus {
 			status := &other.Status.VolumeStatus[j]
 			if status.VolumeName == volumeName && status.AppliedMetadataHash != "" {
@@ -617,7 +616,7 @@ func (r *ReconcileCnsVolumeMetadata) invalidateAppliedMetadataHashesForVolume(ct
 				"fingerprint for instance %q and volume %q. Err: %v", other.Name, volumeName, err)
 			continue
 		}
-		original = other.DeepCopy()
+		original := other.DeepCopy()
 		if other.Annotations == nil {
 			other.Annotations = make(map[string]string)
 		}
