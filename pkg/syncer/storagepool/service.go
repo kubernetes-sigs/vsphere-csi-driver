@@ -177,16 +177,20 @@ func (sps *Service) GetSPController() *SpController {
 // ResetVC will be called whenever the connection to vCenter is recycled. This
 // will renew the PropertyCollector listener of StoragePool as well as update
 // the controllers with the new refreshed VC connection.
-func ResetVC(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+//
+// It returns an error, and leaves the controllers on their current instance,
+// when it cannot connect to SPBM on vc. A caller that is replacing the
+// instance the controllers use must treat that as a failure and keep the
+// current instance: logging it out while the controllers still use it makes
+// the PropertyCollector listener log in on it again, and nothing would log
+// that session out.
+func ResetVC(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	log := logger.GetLogger(ctx)
 	if vc == nil {
-		log.Errorf("VirtualCenter not given to Reset")
-		return
+		return logger.LogNewError(log, "VirtualCenter not given to Reset")
 	}
-	err := vc.ConnectPbm(ctx)
-	if err != nil {
-		log.Errorf("Failed to connect to SPBM service. Err: %+v", err)
-		return
+	if err := vc.ConnectPbm(ctx); err != nil {
+		return logger.LogNewErrorf(log, "failed to connect to SPBM service. Err: %+v", err)
 	}
 	log.Info("Resetting VC connection in StoragePool service")
 	defaultStoragePoolServiceLock.Lock()
@@ -219,4 +223,5 @@ func ResetVC(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		// PC listener will automatically reestablish its session with VC.
 		log.Info("Successfully reset VC connection in StoragePool service")
 	}
+	return nil
 }
