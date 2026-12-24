@@ -3336,9 +3336,14 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 			// The storage pool service switches to the new instance later, and needs SPBM on it. Check that
 			// it can connect now, while the reload can still fail cleanly. Once the instance is replaced, the
 			// previous one is logged out, and a storage pool service still on it would log in on it again.
-			if err = vcenter.ConnectPbm(ctx); err != nil {
-				abandon()
-				return logger.LogNewErrorf(log, "failed to connect to SPBM on the new vCenter connection. err=%v", err)
+			// Only a new instance needs this: without a config change the instance is the one in use, nothing
+			// is replaced, and failing here would also skip applying the rest of the reload.
+			if configChanged {
+				if err = vcenter.ConnectPbm(ctx); err != nil {
+					abandon()
+					return logger.LogNewErrorf(log,
+						"failed to connect to SPBM on the new vCenter connection. err=%v", err)
+				}
 			}
 			err = metadataSyncer.volumeManager.ResetManager(ctx, vcenter)
 			if err != nil {
