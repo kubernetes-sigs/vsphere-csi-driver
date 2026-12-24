@@ -394,3 +394,56 @@ func TestNodeIDToNameMapBidirectional(t *testing.T) {
 	assert.False(t, reverseExists)
 	assert.Equal(t, "host-2", m.nameToID["node-b"])
 }
+
+// TestIsFSSEnabledInGcVKSRegisterVolume verifies that the guest vks-register-volume FSS is
+// effective only when the pvcsi FSS is true and the paired Supervisor capability is activated.
+func TestIsFSSEnabledInGcVKSRegisterVolume(t *testing.T) {
+	ctx := context.Background()
+	savedMap := WcpCapabilitiesMap
+	defer func() { WcpCapabilitiesMap = savedMap }()
+
+	if got := common.WCPFeatureStateAssociatedWithPVCSI[common.VKSRegisterVolume]; got !=
+		common.SupportsSnapServiceLocalProtection {
+		t.Fatalf("vks-register-volume must be paired with %s, got %q",
+			common.SupportsSnapServiceLocalProtection, got)
+	}
+
+	newOrchestrator := func(internalValue string) K8sOrchestrator {
+		return K8sOrchestrator{
+			supervisorFSS: FSSConfigMapInfo{
+				configMapName:      cnsconfig.DefaultSupervisorFSSConfigMapName,
+				configMapNamespace: cnsconfig.DefaultCSINamespace,
+				featureStates:      map[string]string{common.VKSRegisterVolume: "true"},
+				featureStatesLock:  &sync.RWMutex{},
+			},
+			clusterFlavor: cnstypes.CnsClusterFlavorGuest,
+			internalFSS: FSSConfigMapInfo{
+				configMapName:      cnsconfig.DefaultInternalFSSConfigMapName,
+				configMapNamespace: cnsconfig.DefaultCSINamespace,
+				featureStates:      map[string]string{common.VKSRegisterVolume: internalValue},
+				featureStatesLock:  &sync.RWMutex{},
+			},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		internal   string
+		capability bool
+		want       bool
+	}{
+		{"pvcsi FSS and capability on", "true", true, true},
+		{"pvcsi FSS on, capability off", "true", false, false},
+		{"pvcsi FSS off, capability on", "false", true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			WcpCapabilitiesMap = &sync.Map{}
+			WcpCapabilitiesMap.Store(common.SupportsSnapServiceLocalProtection, tc.capability)
+			orch := newOrchestrator(tc.internal)
+			if got := orch.IsFSSEnabled(ctx, common.VKSRegisterVolume); got != tc.want {
+				t.Errorf("IsFSSEnabled = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
