@@ -18,15 +18,19 @@ package vsphere
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 )
 
 // reloadInstance does what a reconnecting configuration reload does: it logs in on a new instance, registers it in
 // place of the current one, and retires the current one. It returns the replaced and the new instance.
-func reloadInstance(ctx context.Context, t *testing.T, vcconfig *VirtualCenterConfig) (replaced, current *VirtualCenter) {
+func reloadInstance(ctx context.Context, t *testing.T,
+	vcconfig *VirtualCenterConfig) (replaced, current *VirtualCenter) {
 	t.Helper()
 	replaced, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
 	require.NoError(t, err)
@@ -104,4 +108,82 @@ func TestReplacedInstanceRefusesConnectFromManyCallers(t *testing.T) {
 		require.ErrorIs(t, err, ErrVirtualCenterReplaced)
 	}
 	require.Nil(t, replaced.Client)
+}
+
+// TestConnectRacingTheRetireNeverLeavesASession runs Connect on the instance while the reload retires it. Marking
+// and logout share one ClientMutex hold, so every Connect either runs before the logout, and succeeds on the live
+// session, or after it, and is refused. None may log in on the instance after the logout.
+func TestConnectRacingTheRetireNeverLeavesASession(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+
+	replaced, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	current := &VirtualCenter{Config: vcconfig, ClientMutex: &sync.Mutex{}}
+	require.NoError(t, current.Connect(ctx))
+
+	started := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var unexpected []error
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-started
+			for j := 0; j < 200; j++ {
+				if err := replaced.Connect(ctx); err != nil {
+					if !errors.Is(err, ErrVirtualCenterReplaced) {
+						mu.Lock()
+						unexpected = append(unexpected, err)
+						mu.Unlock()
+					}
+					return
+				}
+			}
+		}()
+	}
+	close(started)
+	retire := ReplaceVirtualCenterInstance(ctx, current, vcconfig.Host)
+	retire(ctx)
+	wg.Wait()
+
+	require.Empty(t, unexpected)
+	require.ErrorIs(t, replaced.Connect(ctx), ErrVirtualCenterReplaced)
+	require.Nil(t, replaced.Client, "a Connect must not log in after the instance was logged out")
+}
+
+// TestRetireMarksOnlyTheInstancesItReplaces checks that a host change marks the previous host's instance, and
+// that the instance that is registered afterwards, and one that was never passed to retire, are not marked.
+func TestRetireMarksOnlyTheInstancesItReplaces(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+
+	previousHost := commontypes.NewFQDN("previous-host.example")
+	previous := &VirtualCenter{Config: &VirtualCenterConfig{Host: previousHost}, ClientMutex: &sync.Mutex{}}
+	vCenterInstancesLock.Lock()
+	vCenterInstances[previousHost] = previous
+	vCenterInstancesLock.Unlock()
+
+	bystander, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	current := &VirtualCenter{Config: vcconfig, ClientMutex: &sync.Mutex{}}
+	require.NoError(t, current.Connect(ctx))
+
+	retire := ReplaceVirtualCenterInstance(ctx, current, previousHost)
+	retire(ctx)
+
+	for name, vc := range map[string]*VirtualCenter{
+		"previous host's instance": previous,
+		"same host's instance":     bystander,
+	} {
+		vc.ClientMutex.Lock()
+		marked := vc.sessionTrustLocked().isReplaced()
+		vc.ClientMutex.Unlock()
+		require.True(t, marked, name+" must be marked replaced")
+	}
+	current.ClientMutex.Lock()
+	require.False(t, current.sessionTrustLocked().isReplaced(), "the registered instance must not be marked")
+	current.ClientMutex.Unlock()
+	require.NoError(t, current.Connect(ctx))
 }
