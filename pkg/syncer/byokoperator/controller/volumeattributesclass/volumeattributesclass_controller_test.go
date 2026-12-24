@@ -34,6 +34,7 @@ import (
 	csicommon "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
+	ctrlcommon "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/byokoperator/controller/common"
 )
 
 // setVACSupportForTest points commonco.ContainerOrchestratorUtility at a fake orchestrator
@@ -65,7 +66,7 @@ func newTestReconciler(t *testing.T, objs ...client.Object) *reconciler {
 	return &reconciler{
 		Client: fakeClient,
 		logger: logger.GetLoggerWithNoContext().Named("test"),
-		// vcClient/cryptoClient intentionally left nil: the cases exercised here must not
+		// getVC/cryptoClient intentionally left nil: the cases exercised here must not
 		// dereference them (see TestReconcileNormal_NoPolicyID and
 		// TestReconcile_BeingDeletedSkipsReconcileNormal).
 	}
@@ -137,4 +138,8 @@ func TestReconcile_BeingDeletedSkipsReconcileNormal(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
+}
+
+func TestAddToManagerRequiresGetVirtualCenter(t *testing.T) {
+	require.Error(t, AddToManager(context.Background(), nil, ctrlcommon.Options{}))
 }

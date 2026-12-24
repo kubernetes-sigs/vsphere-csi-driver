@@ -38,6 +38,10 @@ func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Opt
 		controlledTypeName = reflect.TypeOf(controlledType).Elem().Name()
 	)
 
+	if opts.GetVirtualCenter == nil {
+		return fmt.Errorf("the %s controller needs Options.GetVirtualCenter", controlledTypeName)
+	}
+
 	r := &reconciler{
 		Client:       mgr.GetClient(),
 		logger:       logger.GetLoggerWithNoContext().Named("controllers").Named(controlledTypeName),

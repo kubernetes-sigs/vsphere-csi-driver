@@ -18,6 +18,7 @@ package storageclass
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	csitypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/types"
+	ctrlcommon "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/byokoperator/controller/common"
 )
 
 // markerClient records the StorageClasses the reconciler marks. It embeds the interface, so any other call
@@ -87,4 +89,23 @@ func TestReconcileUsesTheInstanceRegisteredAfterAReload(t *testing.T) {
 		"the reconcile must not log in again on the instance the reload replaced: nothing would log it out")
 	require.NotNil(t, current.Client, "the reconcile uses the new instance")
 	require.NotNil(t, current.PbmClient, "the reconcile connects PBM on the new instance")
+}
+
+// If the registry cannot give the current instance, the reconcile fails, so that controller-runtime requeues it,
+// and marks nothing.
+func TestReconcileFailsWhenTheCurrentInstanceCannotBeFetched(t *testing.T) {
+	cryptoClient := &markerClient{}
+	r := &reconciler{
+		logger:       zap.NewNop().Sugar(),
+		cryptoClient: cryptoClient,
+		getVC: func(context.Context) (*vsphere.VirtualCenter, error) {
+			return nil, errors.New("no instance")
+		},
+	}
+	require.Error(t, r.reconcileNormal(context.Background(), encryptedStorageClass()))
+	require.Zero(t, cryptoClient.marked)
+}
+
+func TestAddToManagerRequiresGetVirtualCenter(t *testing.T) {
+	require.Error(t, AddToManager(context.Background(), nil, ctrlcommon.Options{}))
 }
