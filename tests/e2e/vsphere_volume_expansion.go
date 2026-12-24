@@ -4146,46 +4146,10 @@ func invokeTestForExpandVolumeMultipleTimes(f *framework.Framework, client clien
 		}
 	}
 
-	ginkgo.By("Waiting for controller resize to finish")
-	err = waitForPvResizeForGivenPvc(pvclaim, client, totalResizeWaitPeriod)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	// reconciler takes a few secs in this case to update
-	if guestCluster {
-		ginkgo.By("Checking for resize on SVC PV")
-		err = verifyPVSizeinSupervisorWithWait(ctx, svcPVCName, newSize)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	}
-
-	isPrivateNetwork := GetBoolEnvVarOrDefault("IS_PRIVATE_NETWORK", false)
-	if isPrivateNetwork {
-		ginkgo.By("Checking for conditions on pvc")
-		pvclaim, err = waitForPVCToReachFileSystemResizePendingCondition(client, namespace, pvclaim.Name, pollTimeout)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	}
-
-	if guestCluster {
-		ginkgo.By("Checking for 'FileSystemResizePending' status condition on SVC PVC")
-		_, err = checkSvcPvcHasGivenStatusCondition(pv.Spec.CSI.VolumeHandle,
-			true, v1.PersistentVolumeClaimFileSystemResizePending)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	}
-
-	ginkgo.By(fmt.Sprintf("Invoking QueryCNSVolumeWithResult with VolumeID: %s", volHandle))
-	queryResult, err := e2eVSphere.queryCNSVolumeWithResult(volHandle)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	if len(queryResult.Volumes) == 0 {
-		err = fmt.Errorf("queryCNSVolumeWithResult returned no volume")
-	}
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	ginkgo.By("Verifying disk size requested in volume expansion is honored")
-	newSizeInMb := int64(12288)
-	if queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails).CapacityInMb != newSizeInMb {
-		err = fmt.Errorf("received wrong disk size after volume expansion. Expected: %d Actual: %d",
-			newSizeInMb, queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails).CapacityInMb)
-	}
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
+	// external-resizer (v2.3.x+) does not start a new controller expansion while a previously issued node
+	// expansion is still pending (PVC in NodeResizePending). With no pod using the PVC, that node expansion can
+	// never complete, so the PV would never reach the final size. Hence the controller resize to the final size
+	// and the CNS size are verified only after a pod has mounted the volume and the file system resize is done.
 	// Create a Pod to use this PVC, and verify volume has been attached
 	ginkgo.By("Creating pod to attach PV to the node")
 	pod, err := createPod(ctx, client, namespace, nil, []*v1.PersistentVolumeClaim{pvclaim}, false, execCommand)
@@ -4225,6 +4189,20 @@ func invokeTestForExpandVolumeMultipleTimes(f *framework.Framework, client clien
 
 	pvcConditions := pvclaim.Status.Conditions
 	expectEqual(len(pvcConditions), 0, "pvc should not have conditions")
+
+	ginkgo.By("Waiting for controller resize to finish")
+	err = waitForPvResizeForGivenPvc(pvclaim, client, totalResizeWaitPeriod)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	// reconciler takes a few secs in this case to update
+	if guestCluster {
+		ginkgo.By("Checking for resize on SVC PV")
+		err = verifyPVSizeinSupervisorWithWait(ctx, svcPVCName, newSize)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+
+	ginkgo.By("Verifying disk size requested in volume expansion is honored")
+	err = verifyCnsVolumeSizeInMb(volHandle, newSize.Value()/(1<<20))
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	var fsSize int64
 
@@ -4269,6 +4247,58 @@ func invokeTestForExpandVolumeMultipleTimes(f *framework.Framework, client clien
 			fmt.Sprintf("Volume %q is not detached from the node %q", volHandle, pod.Spec.NodeName))
 	}
 
+}
+
+// verifyCnsVolumeSizeInMb queries CNS for the volume and verifies its capacity equals expectedSizeInMb.
+func verifyCnsVolumeSizeInMb(volHandle string, expectedSizeInMb int64) error {
+	ginkgo.By(fmt.Sprintf("Invoking QueryCNSVolumeWithResult with VolumeID: %s", volHandle))
+	queryResult, err := e2eVSphere.queryCNSVolumeWithResult(volHandle)
+	if err != nil {
+		return err
+	}
+	if len(queryResult.Volumes) == 0 {
+		return fmt.Errorf("queryCNSVolumeWithResult returned no volume")
+	}
+	actual := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails).CapacityInMb
+	if actual != expectedSizeInMb {
+		return fmt.Errorf("received wrong disk size after volume expansion. Expected: %d Actual: %d",
+			expectedSizeInMb, actual)
+	}
+	return nil
+}
+
+// deletePodAndWaitForVolumeDetach deletes the pod and waits until the volume is detached from the node
+// (or, on supervisor, until the PodVM is gone). DeletePodWithWait alone returns once the pod object is gone,
+// which does not guarantee that the volume has been detached.
+func deletePodAndWaitForVolumeDetach(ctx context.Context, client clientset.Interface, pod *v1.Pod,
+	volHandle string) error {
+	// Capture these before the pod is deleted.
+	nodeName := pod.Spec.NodeName
+	vmUUID := pod.Annotations[vmUUIDLabel]
+
+	if err := fpod.DeletePodWithWait(ctx, client, pod); err != nil {
+		return err
+	}
+
+	if supervisorCluster {
+		if vmUUID == "" {
+			return fmt.Errorf("pod %s doesn't have %s annotation", pod.Name, vmUUIDLabel)
+		}
+		if _, err := e2eVSphere.getVMByUUIDWithWait(ctx, vmUUID, supervisorClusterOperationsTimeout); err == nil {
+			return fmt.Errorf("PodVM with vmUUID: %s still exists. So volume: %s is not detached from the PodVM",
+				vmUUID, volHandle)
+		}
+		return nil
+	}
+
+	isDiskDetached, err := e2eVSphere.waitForVolumeDetachedFromNode(client, volHandle, nodeName)
+	if err != nil {
+		return err
+	}
+	if !isDiskDetached {
+		return fmt.Errorf("volume %q is not detached from the node %q", volHandle, nodeName)
+	}
+	return nil
 }
 
 func invokeTestForUnsupportedFileVolumeExpansion(f *framework.Framework,
@@ -4376,13 +4406,13 @@ func waitForPvResize(pv *v1.PersistentVolume, c clientset.Interface,
 	defer cancel()
 	return wait.PollUntilContextTimeout(ctx, resizePollInterval, duration, true,
 		func(ctx context.Context) (bool, error) {
-			pv, err := c.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
+			updatedPv, err := c.CoreV1().PersistentVolumes().Get(ctx, pv.Name, metav1.GetOptions{})
 
 			if err != nil {
 				return false, fmt.Errorf("error fetching pv %q for resizing %v", pv.Name, err)
 			}
 
-			pvSize := pv.Spec.Capacity[v1.ResourceStorage]
+			pvSize := updatedPv.Spec.Capacity[v1.ResourceStorage]
 
 			// If pv size is greater or equal to requested size that means controller resize is finished.
 			if pvSize.Cmp(size) >= 0 {
