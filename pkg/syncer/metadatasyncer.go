@@ -3333,6 +3333,13 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				abandon()
 				return logger.LogNewErrorf(log, "failed to create an instance of volume manager. err=%v", err)
 			}
+			// The storage pool service switches to the new instance later, and needs SPBM on it. Check that
+			// it can connect now, while the reload can still fail cleanly. Once the instance is replaced, the
+			// previous one is logged out, and a storage pool service still on it would log in on it again.
+			if err = vcenter.ConnectPbm(ctx); err != nil {
+				abandon()
+				return logger.LogNewErrorf(log, "failed to connect to SPBM on the new vCenter connection. err=%v", err)
+			}
 			err = metadataSyncer.volumeManager.ResetManager(ctx, vcenter)
 			if err != nil {
 				abandon()
@@ -3345,7 +3352,11 @@ func ReloadConfiguration(metadataSyncer *metadataSyncInformer, reconnectToVCFrom
 				retire = cnsvsphere.ReplaceVirtualCenterInstance(ctx, vcenter, metadataSyncer.host)
 			}
 			metadataSyncer.volumeManager = volumeManager
-			storagepool.ResetVC(ctx, vcenter)
+			// ConnectPbm succeeded above, so this fails only if the session was lost since. There is no way
+			// back after the switch, so log it; the storage pool listener reconnects on its own.
+			if err := storagepool.ResetVC(ctx, vcenter); err != nil {
+				log.Errorf("failed to reset the storage pool service on the new vCenter connection: %v", err)
+			}
 
 			// Full sync indexes its per-vCenter maps by host, so they must exist for the new host
 			// before it is used.
