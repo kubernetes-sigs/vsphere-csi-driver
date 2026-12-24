@@ -124,7 +124,8 @@ var _ reconcile.Reconciler = &ReconcileVKSRegisterVolume{}
 // Add creates a new VKSRegisterVolume Controller and registers it with the manager.
 //
 // Guard: only active when clusterFlavor == CnsClusterFlavorGuest AND the VKSRegisterVolume FSS
-// is enabled in both the guest PVCSI ConfigMap and the Supervisor csi-feature-states ConfigMap.
+// is enabled in the guest PVCSI ConfigMap AND the paired Supervisor capability
+// (supports_snap_service_local_protection) is activated.
 func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	configInfo *commonconfig.ConfigurationInfo, volumeManager volumes.Manager) error {
 	ctx, log := logger.GetNewContextWithLogger()
