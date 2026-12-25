@@ -64,21 +64,11 @@ type SpbmPolicyContent struct {
 	Profiles []SpbmPolicySubProfile `json:"profiles"`
 }
 
-// ConnectPbm creates a PBM client for the virtual center.
+// ConnectPbm creates a PBM client for the virtual center. Prefer ConnectPbmClient and make the PBM call on the
+// client it returns: reading vc.PbmClient after this returns can find it nil if a Disconnect ran in between.
 func (vc *VirtualCenter) ConnectPbm(ctx context.Context) error {
-	log := logger.GetLogger(ctx)
-	var err = vc.Connect(ctx)
-	if err != nil {
-		log.Errorf("failed to connect to Virtual Center %q with err: %v", vc.Config.Host, err)
-		return err
-	}
-	if vc.PbmClient == nil {
-		if vc.PbmClient, err = pbm.NewClient(ctx, vc.Client.Client); err != nil {
-			log.Errorf("failed to create pbm client with err: %v", err)
-			return err
-		}
-	}
-	return nil
+	_, err := vc.ConnectPbmClient(ctx)
+	return err
 }
 
 // ConnectPbmClient connects to vCenter and returns the PBM client, creating it if there is none. Make the PBM
