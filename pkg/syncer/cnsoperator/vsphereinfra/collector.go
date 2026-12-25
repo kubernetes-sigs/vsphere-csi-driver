@@ -27,6 +27,7 @@ import (
 
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/view"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/types"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -92,7 +93,10 @@ func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 		log.Errorf("vsphereinfra: cannot get the vCenter instance: %v", err)
 		return
 	}
-	if err := vc.Connect(ctx); err != nil {
+	// Use the vim client that ConnectVimClient returns, never vc.Client: a reload that replaces the instance logs
+	// it out and sets vc.Client to nil, which would make a later read of the field panic.
+	client, err := vc.ConnectVimClient(ctx)
+	if err != nil {
 		log.Errorf("vsphereinfra: cannot connect to vCenter: %v", err)
 		return
 	}
@@ -105,7 +109,7 @@ func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 		// (e.g. vCenter session expiry, network blip), not after each batch
 		// of updates. So the reconnect below runs once per session teardown,
 		// not once per callback fire.
-		err := runPCSession(ctx, vc)
+		err := runPCSession(ctx, client)
 
 		if ctx.Err() != nil {
 			log.Infof("vsphereinfra: context cancelled, stopping inventory watcher")
@@ -127,7 +131,8 @@ func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 			log.Errorf("vsphereinfra: cannot get the vCenter instance (%v); stopping watcher", err)
 			return
 		}
-		if connErr := vc.Connect(ctx); connErr != nil {
+		var connErr error
+		if client, connErr = vc.ConnectVimClient(ctx); connErr != nil {
 			log.Errorf("vsphereinfra: cannot reconnect to vCenter (%v); stopping watcher", connErr)
 			return
 		}
@@ -137,10 +142,10 @@ func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 
 // runPCSession creates a PropertyCollector, runs WaitForUpdatesEx until the
 // session ends, and cleans up.
-func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
+func runPCSession(ctx context.Context, client *vim25.Client) error {
 	log := logger.GetLogger(ctx)
 
-	pc, err := property.DefaultCollector(vc.Client.Client).Create(ctx)
+	pc, err := property.DefaultCollector(client).Create(ctx)
 	if err != nil {
 		log.Errorf("vsphereinfra: cannot create PropertyCollector: %v", err)
 		return err
@@ -151,7 +156,7 @@ func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	// session server-side. Same reasoning as storagepool/listener.go.
 	defer func() { _ = pc.Destroy(context.Background()) }()
 
-	filter, cv, err := buildWaitFilter(ctx, vc)
+	filter, cv, err := buildWaitFilter(ctx, client)
 	if err != nil {
 		log.Errorf("vsphereinfra: cannot build wait filter: %v", err)
 		return err
@@ -171,9 +176,8 @@ func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 // returns a WaitFilter that tracks Datastore, HostSystem, and
 // ClusterComputeResource objects.
 func buildWaitFilter(
-	ctx context.Context, vc *cnsvsphere.VirtualCenter) (*property.WaitFilter, *view.ContainerView, error) {
+	ctx context.Context, client *vim25.Client) (*property.WaitFilter, *view.ContainerView, error) {
 	log := logger.GetLogger(ctx)
-	client := vc.Client.Client
 
 	rootFolder := client.ServiceContent.RootFolder
 	log.Infof("vsphereinfra: creating ContainerView rooted at %s", rootFolder.Value)

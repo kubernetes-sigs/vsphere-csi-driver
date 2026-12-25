@@ -86,11 +86,14 @@ func (r *reconciler) reconcileNormal(ctx context.Context, obj *storagev1.Storage
 	if err != nil {
 		return fmt.Errorf("failed to get VirtualCenter: %w", err)
 	}
-	if err := vc.ConnectPbm(ctx); err != nil {
+	// Use the client ConnectPbmClient returns, not vc.PbmClient: a reload logs the instance out and clears that
+	// field.
+	pbmClient, err := vc.ConnectPbmClient(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to connect VirtualCenter: %w", err)
 	}
 
-	ok, err := vc.PbmClient.SupportsEncryption(ctx, policyID)
+	ok, err := pbmClient.SupportsEncryption(ctx, policyID)
 	if err != nil {
 		return err
 	}

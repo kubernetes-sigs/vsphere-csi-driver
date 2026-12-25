@@ -128,3 +128,91 @@ func TestWatcherContinuesOnTheInstanceRegisteredAfterAReload(t *testing.T) {
 		"the watcher must not log in again on the instance the reload replaced: nothing would log it out")
 	require.NotNil(t, current.Client)
 }
+
+// afterCreatePropertyCollector runs hook once, right after the first CreatePropertyCollector request returns.
+type afterCreatePropertyCollector struct {
+	soap.RoundTripper
+	once sync.Once
+	hook func()
+}
+
+func (a *afterCreatePropertyCollector) RoundTrip(ctx context.Context, req, res soap.HasFault) error {
+	err := a.RoundTripper.RoundTrip(ctx, req, res)
+	if _, ok := req.(*methods.CreatePropertyCollectorBody); ok {
+		a.once.Do(a.hook)
+	}
+	return err
+}
+
+// A reload can land while the watcher is setting up its session. It logs the instance out, which sets its client
+// fields to nil, so the setup must not read them again after connecting: that panics, the watcher stops, and it
+// reports nothing until its next start. Instead the setup must fail on the logged-out session and the watcher must
+// resume on the instance that is registered.
+func TestWatcherSurvivesAReloadDuringSessionSetup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	configInfo := unittestcommon.SimulatedVCenterConfig(t)
+
+	var mu sync.Mutex
+	var asked []*vsphere.VirtualCenter
+	getVC := func(ctx context.Context) (*vsphere.VirtualCenter, error) {
+		vc, err := vsphere.GetCurrentVirtualCenterInstance(ctx, configInfo)
+		if err == nil {
+			mu.Lock()
+			asked = append(asked, vc)
+			mu.Unlock()
+		}
+		return vc, err
+	}
+	askedOf := func(want *vsphere.VirtualCenter) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, vc := range asked {
+			if vc == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	atStart, err := vsphere.GetCurrentVirtualCenterInstance(ctx, configInfo)
+	require.NoError(t, err)
+	var previous, current *vsphere.VirtualCenter
+	reloaded := make(chan struct{})
+	atStart.Client.Client.RoundTripper = &afterCreatePropertyCollector{
+		RoundTripper: atStart.Client.Client.RoundTripper,
+		hook: func() {
+			previous, current = unittestcommon.ReloadSimulatedVirtualCenter(ctx, t, configInfo)
+			close(reloaded)
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runWatcherSession(ctx, getVC)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("the watcher did not stop")
+		}
+	})
+
+	select {
+	case <-reloaded:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the reload did not run during the session setup")
+	}
+	require.Same(t, atStart, previous)
+
+	require.Eventually(t, func() bool { return askedOf(current) }, 30*time.Second, 50*time.Millisecond,
+		"the watcher must resume on the instance that is registered after the reload")
+	select {
+	case <-done:
+		t.Fatal("the watcher stopped: it must survive a reload during the session setup")
+	default:
+	}
+	require.Nil(t, previous.Client, "the watcher must not log in again on the replaced instance")
+}
