@@ -19,8 +19,11 @@ package storagepool
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,6 +42,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
+	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -127,6 +131,7 @@ func findAccessibleNodes(ctx context.Context, datastore *object.Datastore,
 	log := logger.GetLogger(ctx)
 
 	nodes := make(map[string]bool)
+	var errs []error
 	// Now find the k8s node names of these hosts.
 	hostMoIDTok8sName, err := getHostMoIDToK8sNameMap(ctx)
 	if err != nil {
@@ -158,12 +163,13 @@ func findAccessibleNodes(ctx context.Context, datastore *object.Datastore,
 		if err != nil {
 			log.Errorf("Error finding the host %s Maintenance Mode state: %v", host.Reference().Value, err)
 			inMM = true
+			errs = append(errs, fmt.Errorf("failed to read host %s: %w", host.Reference().Value, err))
 		}
 		nodes[thisName] = inMM
 	}
 
 	log.Debugf("Accessible nodes in MM for datastore %s: %v", datastore.Reference().Value, nodes)
-	return nodes, nil
+	return nodes, errors.Join(errs...)
 }
 
 // getHostInMaintenanceMode returns whether the given host is in MaintenanceMode.
@@ -242,37 +248,38 @@ func updateSPTypeInSC(ctx context.Context, scName, dsType string) error {
 		log.Errorf("Failed to create k8s client for cluster, err=%+v", err)
 		return err
 	}
+	return addSPTypesToSC(ctx, clientSet, scName, []string{dsType})
+}
+
+// addSPTypesToSC adds the given datastore types to the annotation of the given StorageClass with
+// at most one patch. Nothing is written when all of them are already present.
+func addSPTypesToSC(ctx context.Context, clientSet clientset.Interface, scName string, dsTypes []string) error {
+	log := logger.GetLogger(ctx)
 	sc, err := clientSet.StorageV1().StorageClasses().Get(ctx, scName, metav1.GetOptions{})
 	if err != nil {
 		log.Errorf("Failed to get storage class object from cluster, err=%+v", err)
 		return err
 	}
-	annotations := sc.Annotations
-	if annotations == nil {
-		annotations = make(map[string]string)
+	var spTypes []string
+	if current, present := sc.Annotations[spTypeAnnotationKey]; present {
+		spTypes = strings.Split(current, ",")
 	}
-	compatSPTypes, ok := annotations[spTypeAnnotationKey]
-	if !ok {
-		// Create a new annotation by name.
-		annotations[spTypeAnnotationKey] = dsType
-	} else {
-		// Check if dsType is already present in the annotation value.
-		spTypes := strings.Split(compatSPTypes, ",")
-		for _, spType := range spTypes {
-			if spType == dsType {
-				// dsType is already present.
-				return nil
-			}
+	changed := false
+	for _, dsType := range dsTypes {
+		if !slices.Contains(spTypes, dsType) {
+			spTypes = append(spTypes, dsType)
+			changed = true
 		}
-		// Create a comma-separated list of dsTypes as an annotation value.
-		compatSPTypes += "," + dsType
-		annotations[spTypeAnnotationKey] = compatSPTypes
+	}
+	if !changed {
+		return nil
 	}
 
 	patch := map[string]interface{}{
 		"metadata": map[string]interface{}{
 			"annotations": map[string]string{
-				spTypeAnnotationKey: annotations[spTypeAnnotationKey],
+				// A comma-separated list of dsTypes.
+				spTypeAnnotationKey: strings.Join(spTypes, ","),
 			},
 		},
 	}

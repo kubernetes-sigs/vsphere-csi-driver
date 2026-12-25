@@ -18,6 +18,7 @@ package storagepool
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -146,6 +147,7 @@ func initListener(ctx context.Context, scWatchCntlr *StorageClassWatch,
 						err := spController.updateIntendedState(ctx, ds.Value, summary, scWatchCntlr)
 						if err != nil {
 							log.Errorf("Error updating StoragePool for datastore %v. Err: %v", ds, err)
+							scWatchCntlr.requestRetry()
 						}
 					} else {
 						// Handle changes in "hosts in cluster", "hosts
@@ -224,8 +226,16 @@ func scheduleReconcileAllStoragePools(ctx context.Context, freq time.Duration,
 // ReconcileAllStoragePools creates/updates/deletes StoragePool instances for
 // datastores found in this k8s cluster. This should be invoked when there is
 // a potential change in the list of datastores in the cluster.
-func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWatch, spCtl *SpController) error {
+// A failed or partial reconcile is retried with backoff by the StorageClass watch, so callers do not
+// have to retry it.
+func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWatch,
+	spCtl *SpController) (retErr error) {
 	log := logger.GetLogger(ctx)
+	defer func() {
+		if retErr != nil {
+			scWatchCntlr.requestRetry()
+		}
+	}()
 
 	// Only one thread at a time can execute ReconcileAllStoragePools.
 	reconcileAllMutex.Lock()
@@ -252,6 +262,9 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 			readErr)
 	}
 	validStoragePoolNames := make(map[string]bool)
+	// A failure for one datastore or host must not stop the others, but it has to be returned so
+	// that the reconcile is retried. Nothing else triggers another one on an idle cluster.
+	var errs []error
 	// Create StoragePools that are missing and add them to intendedStateMap.
 	for clusterID, DSs := range clusterIDToDSs {
 		for _, dsInfo := range DSs {
@@ -259,12 +272,15 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 			intendedState, err := newIntendedState(ctx, clusterID, dsInfo, scWatchCntlr)
 			if err != nil {
 				log.Errorf("Error reconciling StoragePool for datastore %s. Err: %v", dsInfo.Reference().Value, err)
+				errs = append(errs, err)
 				continue
 			}
+			errs = append(errs, intendedState.readErr)
 
 			err = spCtl.applyIntendedState(ctx, intendedState)
 			if err != nil {
 				log.Errorf("Error applying intended state of StoragePool %s. Err: %v", intendedState.spName, err)
+				errs = append(errs, err)
 				continue
 			}
 
@@ -273,18 +289,19 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 				err := spCtl.updateVsanSnaIntendedState(ctx, intendedState, validStoragePoolNames, scWatchCntlr)
 				if err != nil {
 					log.Errorf("Error updating intended state of vSAN SNA StoragePools. Err: %v", err)
-					continue
+					errs = append(errs, err)
 				}
 			}
 		}
 	}
 
 	if readErr != nil {
-		return readErr
+		return errors.Join(append(errs, readErr)...)
 	}
 
 	// Delete unknown StoragePool instances owned by this driver.
-	return deleteStoragePools(ctx, validStoragePoolNames, spCtl)
+	errs = append(errs, deleteStoragePools(ctx, validStoragePoolNames, spCtl))
+	return errors.Join(errs...)
 }
 
 func deleteStoragePools(ctx context.Context, validStoragePoolNames map[string]bool, spCtl *SpController) error {
