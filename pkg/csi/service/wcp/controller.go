@@ -1475,6 +1475,12 @@ func (c *controller) createBlockVolume(ctx context.Context, req *csi.CreateVolum
 			// for a linked clone cannot know beforehand whether it is supported, so create a full clone of the
 			// snapshot instead of failing the request.
 			//
+			// This is CNS's own decision and is independent of the zones advertised in
+			// InfraStoragePolicyInfo/StoragePolicyInfo ZonesSupportingLinkedClone. Those are not consulted here and are
+			// stricter (every host in the zone must be ESXi 9.1+, except for host-local policies), so a linked clone
+			// request in a zone that is not advertised can still succeed as a linked clone without reaching this
+			// fallback.
+			//
 			// Record the decision on the PVC before the full clone is created: the retries of this request, which still
 			// ask for a linked clone, must create the full clone again and not treat it as a linked clone. If it cannot
 			// be recorded, fail the request: nothing was created yet, so the retry tries the linked clone again.

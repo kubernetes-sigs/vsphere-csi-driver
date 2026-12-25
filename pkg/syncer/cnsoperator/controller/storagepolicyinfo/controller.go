@@ -1032,7 +1032,13 @@ func linkedCloneZonesForNamespace(ctx context.Context, zp zonesProvider,
 		activeClustersByZone = activeClusterSetsForZones(ctx, zp, instance.Namespace, nsZones)
 	}
 
-	lcZones, err = computeLinkedCloneZonesForNamespace(ctx, activeClustersByZone, infraSPI.Name, nsZones)
+	// Host-local policies keep the any-host rule: a host-local linked clone is pinned to the source
+	// volume's host, so only that host's version matters (see checkLinkedClone in the
+	// clusterstoragepolicyinfo controller, which applies the same rule to InfraSPI).
+	infraCaps := infraSPI.Status.VolumeCapabilities
+	requireAllHosts := infraCaps == nil || !infraCaps.SupportsHostLocal
+	lcZones, err = computeLinkedCloneZonesForNamespace(ctx, activeClustersByZone, infraSPI.Name, nsZones,
+		requireAllHosts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1069,13 +1075,14 @@ func activeClusterSetsForZones(ctx context.Context, zp zonesProvider, namespace 
 // computeLinkedCloneZonesForNamespace returns the sorted subset of nsZones in which the storage
 // policy identified by policyName (its K8s-compliant name) supports LinkedClone, using data
 // already cached by vsphereinfra.StoragePolicyInfoCache.
-// A zone supports LinkedClone for the namespace if any host mounting a datastore compatible with
-// policyName within that zone, and belonging to a cluster the namespace is actually active on
-// within that zone, is running ESXi 9.1 or above.
+// With requireAllHosts, a zone supports LinkedClone for the namespace if every host mounting a
+// datastore compatible with policyName within that zone, and belonging to a cluster the namespace is
+// actually active on within that zone, is running ESXi 9.1 or above (and there is at least one such
+// host). Without it (host-local policies), one such ESXi 9.1+ host is enough.
 func computeLinkedCloneZonesForNamespace(ctx context.Context, activeClustersByZone map[string]map[string]bool,
-	policyName string, nsZones []string) ([]string, error) {
+	policyName string, nsZones []string, requireAllHosts bool) ([]string, error) {
 	return qualifyingZonesForNamespace(ctx, activeClustersByZone, "LinkedClone", policyName, nsZones,
-		hostSupportsLinkedClone)
+		requireAllHosts, hostSupportsLinkedClone)
 }
 
 // computeHPLCZonesForNamespace returns the sorted subset of lcZones in which HighPerformanceLinkedClone
@@ -1088,12 +1095,14 @@ func computeHPLCZonesForNamespace(ctx context.Context, activeClustersByZone map[
 		return nil, nil
 	}
 	return qualifyingZonesForNamespace(ctx, activeClustersByZone, "HighPerformanceLinkedClone", policyName, lcZones,
-		hostSupportsHighPerformanceLinkedClone)
+		false, hostSupportsHighPerformanceLinkedClone)
 }
 
 // qualifyingZonesForNamespace walks the hosts mounting a datastore compatible with policyName
-// within each of nsZones and returns, sorted, the zones having at least one host that qualifies
-// for LC or HPLC. The walk of a zone stops at its first qualifying host. A host is only
+// within each of nsZones and returns, sorted, the qualifying zones. When requireAll is false a zone
+// qualifies if at least one host qualifies (the walk stops at the first one); when true, every
+// in-scope host must qualify and the zone must have at least one such host (the walk stops at the
+// first non-qualifying host). A host is only
 // considered if its parent cluster is in that zone's precomputed active-cluster set
 // (activeClusterSetsForZones) — a zone can span multiple clusters, and the namespace may only
 // be active on a subset of them.
@@ -1101,7 +1110,7 @@ func computeHPLCZonesForNamespace(ctx context.Context, activeClustersByZone map[
 // the logs, since both checks walk the same hosts/datastores/zones and would otherwise be
 // indistinguishable.
 func qualifyingZonesForNamespace(ctx context.Context, activeClustersByZone map[string]map[string]bool,
-	operation string, policyName string, nsZones []string,
+	operation string, policyName string, nsZones []string, requireAll bool,
 	qualifies func(ctx context.Context, hostID string) (bool, error)) ([]string, error) {
 	log := logger.GetLogger(ctx)
 
@@ -1120,7 +1129,7 @@ func qualifyingZonesForNamespace(ctx context.Context, activeClustersByZone map[s
 			continue
 		}
 		qualified, err := zoneHasQualifyingHost(ctx, activeClusterSet, hostClusterCache, operation, policyName,
-			zone, qualifies)
+			zone, requireAll, qualifies)
 		if err != nil {
 			return nil, err
 		}
@@ -1134,11 +1143,15 @@ func qualifyingZonesForNamespace(ctx context.Context, activeClustersByZone map[s
 	return zones, nil
 }
 
-// zoneHasQualifyingHost reports whether any host mounting a datastore compatible with policyName
-// in zone, and belonging to a cluster in activeClusterSet, qualifies. hostClusterCache is shared
-// across zones by the caller.
+// zoneHasQualifyingHost reports whether the hosts mounting a datastore compatible with policyName
+// in zone, and belonging to a cluster in activeClusterSet, qualify: any one of them when requireAll
+// is false, or all of them (and at least one host) when requireAll is true. With requireAll, unknown
+// data (a compatible datastore with no cached hosts, or a host with no known cluster) fails the zone
+// rather than being skipped, since the unknown host might be pre-9.1; only hosts whose cluster is
+// known and not active in the zone are skipped. hostClusterCache is shared across zones by the caller.
 func zoneHasQualifyingHost(ctx context.Context, activeClusterSet map[string]bool,
 	hostClusterCache map[string]string, operation string, policyName string, zone string,
+	requireAll bool,
 	qualifies func(ctx context.Context, hostID string) (bool, error)) (bool, error) {
 	log := logger.GetLogger(ctx)
 
@@ -1149,9 +1162,16 @@ func zoneHasQualifyingHost(ctx context.Context, activeClusterSet map[string]bool
 	log.Debugf("zoneHasQualifyingHost[%s]: policy %q has %d compatible datastore(s) cached "+
 		"in zone %q", operation, policyName, len(zoneDS), zone)
 
+	qualifiedCount := 0
 	for dsID := range zoneDS {
 		hosts, ok := vsphereinfra.GetCache().GetDsHosts(dsID)
 		if !ok {
+			if requireAll {
+				// Unknown hosts could be pre-9.1, so the zone can't be confirmed.
+				log.Infof("zoneHasQualifyingHost[%s]: no hosts cached yet for datastore %s "+
+					"(policy %q, zone %q); zone does not qualify", operation, dsID, policyName, zone)
+				return false, nil
+			}
 			log.Debugf("zoneHasQualifyingHost[%s]: no hosts cached yet for datastore %s "+
 				"(policy %q, zone %q); skipping", operation, dsID, policyName, zone)
 			continue
@@ -1162,6 +1182,13 @@ func zoneHasQualifyingHost(ctx context.Context, activeClusterSet map[string]bool
 			if !cached {
 				clusterID, _ = vsphereinfra.GetCache().ClusterForHost(hostID)
 				hostClusterCache[hostID] = clusterID
+			}
+			if clusterID == "" && requireAll {
+				// Cluster unknown (e.g. cache not yet populated): the host may belong to this zone
+				// and be pre-9.1, so the zone can't be confirmed.
+				log.Infof("zoneHasQualifyingHost[%s]: cluster for host %s not yet known (datastore %s, "+
+					"zone %q); zone does not qualify", operation, hostID, dsID, zone)
+				return false, nil
 			}
 			if clusterID == "" || !activeClusterSet[clusterID] {
 				log.Debugf("zoneHasQualifyingHost[%s]: host %s cluster %q is not active in "+
@@ -1176,13 +1203,22 @@ func zoneHasQualifyingHost(ctx context.Context, activeClusterSet map[string]bool
 			if qualified {
 				log.Infof("zoneHasQualifyingHost[%s]: host %s qualifies for policy %q via "+
 					"datastore %s in zone %q", operation, hostID, policyName, dsID, zone)
-				return true, nil
+				if !requireAll {
+					return true, nil
+				}
+				qualifiedCount++
+				continue
+			}
+			if requireAll {
+				log.Infof("zoneHasQualifyingHost[%s]: host %s does not qualify for policy %q "+
+					"(datastore %s, zone %q); zone does not qualify", operation, hostID, policyName, dsID, zone)
+				return false, nil
 			}
 			log.Debugf("zoneHasQualifyingHost[%s]: host %s does not qualify for policy %q "+
 				"(datastore %s, zone %q)", operation, hostID, policyName, dsID, zone)
 		}
 	}
-	return false, nil
+	return requireAll && qualifiedCount > 0, nil
 }
 
 // hostSupportsLinkedClone reports whether a host cached by the inventory watcher is

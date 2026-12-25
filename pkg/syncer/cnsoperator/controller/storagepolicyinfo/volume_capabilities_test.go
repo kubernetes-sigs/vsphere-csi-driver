@@ -57,7 +57,7 @@ func zoneAZonesProvider(namespace string) *mockZonesProvider {
 func TestQualifyingZonesForNamespace_NoZones(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	zones, err := qualifyingZonesForNamespace(ctx, nil, "test-op", "policy-1", nil,
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -71,7 +71,7 @@ func TestQualifyingZonesForNamespace_NoActiveClusterInZone(t *testing.T) {
 	// there, so the zone is skipped before datastores are even consulted.
 	zones, err := qualifyingZonesForNamespace(ctx, map[string]map[string]bool{}, "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -80,7 +80,7 @@ func TestQualifyingZonesForNamespace_ZoneNotCached(t *testing.T) {
 	ctx := logger.NewContextWithLogger(context.Background())
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		"policy-never-cached", []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -95,7 +95,7 @@ func TestQualifyingZonesForNamespace_DatastoreNotInDsToHosts(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -114,7 +114,7 @@ func TestQualifyingZonesForNamespace_QualifyingHostFound(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(_ context.Context, hostID string) (bool, error) { return hostID == "host-2", nil })
+		false, func(_ context.Context, hostID string) (bool, error) { return hostID == "host-2", nil })
 	require.NoError(t, err)
 	assert.Equal(t, []string{"zone-a"}, zones)
 }
@@ -137,7 +137,7 @@ func TestQualifyingZonesForNamespace_HostClusterNotActiveForNamespace(t *testing
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return true, nil })
+		false, func(context.Context, string) (bool, error) { return true, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -156,7 +156,7 @@ func TestQualifyingZonesForNamespace_NoQualifyingHost(t *testing.T) {
 
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return false, nil })
+		false, func(context.Context, string) (bool, error) { return false, nil })
 	require.NoError(t, err)
 	assert.Empty(t, zones)
 }
@@ -176,7 +176,7 @@ func TestQualifyingZonesForNamespace_QualifiesErrorPropagates(t *testing.T) {
 	wantErr := errors.New("boom")
 	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op",
 		policyName, []string{"zone-a"},
-		func(context.Context, string) (bool, error) { return false, wantErr })
+		false, func(context.Context, string) (bool, error) { return false, wantErr })
 	assert.ErrorIs(t, err, wantErr)
 	assert.Empty(t, zones)
 }
@@ -561,7 +561,7 @@ func TestQualifyingZonesForNamespace_ReturnsEveryQualifyingZoneSorted(t *testing
 	}
 
 	zones, err := qualifyingZonesForNamespace(ctx, activeClustersByZone, "test-op", policyName,
-		[]string{"zone-c", "zone-b", "zone-a"}, hostSupportsLinkedClone)
+		[]string{"zone-c", "zone-b", "zone-a"}, true, hostSupportsLinkedClone)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"zone-a", "zone-c"}, zones)
 }
@@ -640,4 +640,137 @@ func TestSyncVolumeCapabilitiesFromInfraSPI_ZoneNotActiveForNamespaceExcluded(t 
 	require.NotNil(t, instance.Status.VolumeCapabilities)
 	assert.Equal(t, []string{"zone-a"}, instance.Status.VolumeCapabilities.ZonesSupportingLinkedClone)
 	assert.Equal(t, []string{"zone-a"}, instance.Status.VolumeCapabilities.ZonesSupportingHighPerformanceLinkedClone)
+}
+
+// TestQualifyingZonesForNamespace_RequireAll verifies that with requireAll a zone qualifies only
+// when every in-scope host qualifies, while the any-host mode still accepts a mixed zone.
+func TestQualifyingZonesForNamespace_RequireAll(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const policyName = "policy-qzfn-requireall"
+	const clusterID = "cluster-for-zone-a"
+	clearPolicyZoneCache(t, policyName)
+	t.Cleanup(func() { vsphereinfra.GetCache().UpdateDsHosts("ds-qzfn-ra", map[string]struct{}{}) })
+	t.Cleanup(func() { vsphereinfra.GetCache().InvalidateCluster(clusterID) })
+
+	vsphereinfra.GetCache().SetDatastoresForPolicyZones(policyName, map[string][]string{"zone-a": {"ds-qzfn-ra"}})
+	vsphereinfra.GetCache().UpdateDsHosts("ds-qzfn-ra", map[string]struct{}{"host-1": {}, "host-2": {}})
+	vsphereinfra.GetCache().UpdateClusterHosts(clusterID, map[string]struct{}{"host-1": {}, "host-2": {}})
+
+	onlyHost1 := func(_ context.Context, hostID string) (bool, error) { return hostID == "host-1", nil }
+	allHosts := func(context.Context, string) (bool, error) { return true, nil }
+
+	zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, true, onlyHost1)
+	require.NoError(t, err)
+	assert.Empty(t, zones, "requireAll: one non-qualifying host disqualifies the zone")
+
+	zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, false, onlyHost1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zone-a"}, zones, "any-host mode still accepts a mixed zone")
+
+	zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+		[]string{"zone-a"}, true, allHosts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zone-a"}, zones, "requireAll: all hosts qualify")
+}
+
+// TestQualifyingZonesForNamespace_RequireAllUnknownDataFailsZone verifies that with requireAll a
+// host with no known cluster, or a datastore with no cached hosts, disqualifies the zone instead of
+// being skipped (the unknown host might be pre-9.1), while any-host mode still skips them.
+func TestQualifyingZonesForNamespace_RequireAllUnknownDataFailsZone(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const policyName = "policy-qzfn-ra-unknown"
+	const clusterID = "cluster-for-zone-a"
+	allHosts := func(context.Context, string) (bool, error) { return true, nil }
+
+	t.Run("host with unknown cluster", func(t *testing.T) {
+		clearPolicyZoneCache(t, policyName)
+		t.Cleanup(func() { vsphereinfra.GetCache().UpdateDsHosts("ds-ra-unk-1", map[string]struct{}{}) })
+		t.Cleanup(func() { vsphereinfra.GetCache().InvalidateCluster(clusterID) })
+		vsphereinfra.GetCache().SetDatastoresForPolicyZones(policyName, map[string][]string{"zone-a": {"ds-ra-unk-1"}})
+		// host-2 is mounted but its cluster hasn't been cached yet.
+		vsphereinfra.GetCache().UpdateDsHosts("ds-ra-unk-1", map[string]struct{}{"host-1": {}, "host-2": {}})
+		vsphereinfra.GetCache().UpdateClusterHosts(clusterID, map[string]struct{}{"host-1": {}})
+
+		zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+			[]string{"zone-a"}, true, allHosts)
+		require.NoError(t, err)
+		assert.Empty(t, zones)
+
+		zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+			[]string{"zone-a"}, false, allHosts)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"zone-a"}, zones)
+	})
+
+	t.Run("datastore with no cached hosts", func(t *testing.T) {
+		clearPolicyZoneCache(t, policyName)
+		t.Cleanup(func() { vsphereinfra.GetCache().UpdateDsHosts("ds-ra-unk-2", map[string]struct{}{}) })
+		t.Cleanup(func() { vsphereinfra.GetCache().InvalidateCluster(clusterID) })
+		vsphereinfra.GetCache().SetDatastoresForPolicyZones(policyName,
+			map[string][]string{"zone-a": {"ds-ra-unk-2", "ds-ra-unk-3-uncached"}})
+		vsphereinfra.GetCache().UpdateDsHosts("ds-ra-unk-2", map[string]struct{}{"host-1": {}})
+		vsphereinfra.GetCache().UpdateClusterHosts(clusterID, map[string]struct{}{"host-1": {}})
+
+		zones, err := qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+			[]string{"zone-a"}, true, allHosts)
+		require.NoError(t, err)
+		assert.Empty(t, zones)
+
+		zones, err = qualifyingZonesForNamespace(ctx, zoneAActiveClusters(), "test-op", policyName,
+			[]string{"zone-a"}, false, allHosts)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"zone-a"}, zones)
+	})
+}
+
+// TestLinkedCloneZonesForNamespace_HostLocalUsesAnyHostRule verifies that a zone mixing ESXi 9.1+
+// and older hosts supports LinkedClone for a host-local policy (a host-local linked clone only
+// involves the source volume's host) but not for a regular policy, which requires every host.
+func TestLinkedCloneZonesForNamespace_HostLocalUsesAnyHostRule(t *testing.T) {
+	ctx := logger.NewContextWithLogger(context.Background())
+	const policyName = "policy-lccfn-hostlocal"
+	const namespace = "ns-lccfn-hostlocal"
+	const clusterID = "cluster-for-zone-a"
+	clearPolicyZoneCache(t, policyName)
+	t.Cleanup(func() {
+		vsphereinfra.GetCache().UpdateDsHosts("ds-lccfn-hl-new", map[string]struct{}{})
+		vsphereinfra.GetCache().UpdateDsHosts("ds-lccfn-hl-old", map[string]struct{}{})
+		vsphereinfra.GetCache().InvalidateHostVersion("host-lccfn-hl-new")
+		vsphereinfra.GetCache().InvalidateHostVersion("host-lccfn-hl-old")
+		vsphereinfra.GetCache().InvalidateCluster(clusterID)
+	})
+
+	// Each host has its own local datastore, as GetHostLocalAccessibleZones reports them.
+	vsphereinfra.GetCache().SetDatastoresForPolicyZones(policyName,
+		map[string][]string{"zone-a": {"ds-lccfn-hl-new", "ds-lccfn-hl-old"}})
+	vsphereinfra.GetCache().UpdateDsHosts("ds-lccfn-hl-new", map[string]struct{}{"host-lccfn-hl-new": {}})
+	vsphereinfra.GetCache().UpdateDsHosts("ds-lccfn-hl-old", map[string]struct{}{"host-lccfn-hl-old": {}})
+	vsphereinfra.GetCache().UpdateHostVersion("host-lccfn-hl-new", "9.1.0")
+	vsphereinfra.GetCache().UpdateHostVersion("host-lccfn-hl-old", "8.0.3")
+	vsphereinfra.GetCache().UpdateClusterHosts(clusterID,
+		map[string]struct{}{"host-lccfn-hl-new": {}, "host-lccfn-hl-old": {}})
+
+	instance := &spiv1alpha1.StoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: namespace},
+		Status: spiv1alpha1.StoragePolicyInfoStatus{
+			Topology: &spiv1alpha1.Topology{TopologyType: "zonal", AccessibleZones: []string{"zone-a"}},
+		},
+	}
+	infraSPI := &infraspiv1alpha1.InfraStoragePolicyInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName},
+		Status: infraspiv1alpha1.InfraStoragePolicyInfoStatus{
+			VolumeCapabilities: &infraspiv1alpha1.VolumeCapabilities{SupportsHostLocal: true},
+		},
+	}
+
+	lcZones, _, err := linkedCloneZonesForNamespace(ctx, zoneAZonesProvider(namespace), nil, instance, infraSPI)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zone-a"}, lcZones, "host-local: one ESXi 9.1+ host is enough")
+
+	infraSPI.Status.VolumeCapabilities.SupportsHostLocal = false
+	lcZones, _, err = linkedCloneZonesForNamespace(ctx, zoneAZonesProvider(namespace), nil, instance, infraSPI)
+	require.NoError(t, err)
+	assert.Empty(t, lcZones, "non-host-local: every host must be ESXi 9.1+")
 }

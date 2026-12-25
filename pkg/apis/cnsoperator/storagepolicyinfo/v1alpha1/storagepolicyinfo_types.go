@@ -33,8 +33,9 @@ type VolumeCapabilities struct {
 	SupportsHostLocal bool `json:"supportsHostLocal"`
 
 	// ZonesSupportingLinkedClone is the set of zones accessible to this namespace where linked
-	// clones are supported (zones having at least one ESXi 9.1+ host that mounts a datastore
-	// compatible with the policy). An empty list means no zone supports it.
+	// clones are supported (zones where every ESXi host mounting a datastore
+	// compatible with the policy is ESXi 9.1+; for host-local policies, zones having at
+	// least one such ESXi 9.1+ host). An empty list means no zone supports it.
 	// +listType=set
 	// +kubebuilder:validation:items:MinLength=1
 	ZonesSupportingLinkedClone []string `json:"zonesSupportingLinkedClone"`
