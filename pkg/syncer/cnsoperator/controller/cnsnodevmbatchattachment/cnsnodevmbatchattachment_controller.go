@@ -41,6 +41,7 @@ import (
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -882,6 +883,18 @@ func (r *Reconciler) detachVolumes(ctx context.Context,
 
 	for _, volumeID := range slices.Sorted(maps.Keys(volumesToDetach)) {
 		volume := volumesToDetach[volumeID]
+		cond := findDetachedConditionForVolume(instance, volumeID, volume)
+		if isTerminalDetachCooldown(cond, instance.Generation) {
+			log.Infof("Skipping detach of volume %s of PVC %q in namespace %s for instance %s: "+
+				"previous terminal detach failure at %s is within max backoff %s",
+				volumeID, volume.pvc, instance.Namespace, instance.Name,
+				cond.LastTransitionTime.Time, cnsoperatortypes.MaxBackOffDurationForReconciler)
+			terminalErr, prevErr := terminalDetachErrorFromMessage(cond.Message)
+			volumesThatFailedToDetach[volumeID] = prevErr
+			terminalCauses[volumeID] = terminalErr.Cause
+			continue
+		}
+
 		log.Infof("Detach call started for volume %s of PVC %q in namespace %s for instance %s",
 			volumeID, volume.pvc, instance.Namespace, instance.Name)
 
@@ -933,37 +946,88 @@ func (r *Reconciler) detachVolumes(ctx context.Context,
 // in the instance's Ready condition.
 func markDetachFailed(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string,
 	volume volumeToDetach, err error, reason string) {
-	log := logger.GetLogger(ctx)
-
-	found := false
-	for _, entry := range instance.Status.VolumeStatus {
-		if !common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID) {
-			continue
-		}
-		found = true
-		updateInstanceVolumeStatus(ctx, instance, entry.Name, entry.PersistentVolumeClaim.ClaimName,
-			"", "", err, v1alpha1.ConditionDetached, reason)
-	}
-	if found || volume.pvc == "" {
+	entries := detachStatusEntries(instance, volumeID, volume)
+	if len(entries) == 0 {
+		logger.GetLogger(ctx).Infof("No status entry for volume %s of PVC %s to record its detach error in",
+			volumeID, volume.pvc)
 		return
 	}
+	for _, i := range entries {
+		pvc := &instance.Status.VolumeStatus[i].PersistentVolumeClaim
+		cond := conditions.FalseCondition(v1alpha1.ConditionDetached, reason, "%s", trimMessage(err))
+		cond.ObservedGeneration = instance.Generation
+		if reason == v1alpha1.ReasonDetachFailedTerminal {
+			// A fresh terminal failure starts a new cooldown even if its message is unchanged.
+			conditions.Delete(pvc, v1alpha1.ConditionDetached)
+		}
+		conditions.Set(pvc, cond)
+	}
+}
 
-	fallback := ""
-	for _, entry := range instance.Status.VolumeStatus {
+// detachStatusEntries returns all exact matches. Without one, use the last detaching
+// entry for this PVC, or the first eligible entry if none is marked detaching.
+func detachStatusEntries(instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string, volume volumeToDetach) []int {
+	var matches []int
+	for i, entry := range instance.Status.VolumeStatus {
+		if common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID) {
+			matches = append(matches, i)
+		}
+	}
+	if len(matches) > 0 || volume.pvc == "" {
+		return matches
+	}
+	fallback := -1
+	for i, entry := range instance.Status.VolumeStatus {
 		if entry.PersistentVolumeClaim.ClaimName != volume.pvc || entry.PersistentVolumeClaim.CnsVolumeID != "" ||
 			isSpecEntryOfPVC(instance, entry.Name, volume.pvc) {
 			continue
 		}
-		if fallback == "" || strings.HasSuffix(entry.Name, detachSuffix) {
-			fallback = entry.Name
+		if fallback == -1 || strings.HasSuffix(entry.Name, detachSuffix) {
+			fallback = i
 		}
 	}
-	if fallback == "" {
-		log.Infof("No status entry for volume %s of PVC %s to record its detach error in", volumeID, volume.pvc)
-		return
+	if fallback == -1 {
+		return nil
 	}
-	updateInstanceVolumeStatus(ctx, instance, fallback, volume.pvc, "", "", err,
-		v1alpha1.ConditionDetached, reason)
+	return []int{fallback}
+}
+
+func findDetachedConditionForVolume(instance *v1alpha1.CnsNodeVMBatchAttachment, volumeID string,
+	volume volumeToDetach) *metav1.Condition {
+	for _, i := range detachStatusEntries(instance, volumeID, volume) {
+		pvc := &instance.Status.VolumeStatus[i].PersistentVolumeClaim
+		if cond := conditions.Get(pvc, v1alpha1.ConditionDetached); cond != nil {
+			return cond
+		}
+	}
+	return nil
+}
+
+func isTerminalDetachCooldown(cond *metav1.Condition, generation int64) bool {
+	return cond != nil && cond.ObservedGeneration == generation &&
+		cond.Status == metav1.ConditionFalse &&
+		cond.Reason == v1alpha1.ReasonDetachFailedTerminal &&
+		!cond.LastTransitionTime.IsZero() &&
+		time.Since(cond.LastTransitionTime.Time) < cnsoperatortypes.MaxBackOffDurationForReconciler
+}
+
+type skippedTerminalDetachError struct {
+	msg string
+	err *volumes.TerminalError
+}
+
+func (e *skippedTerminalDetachError) Error() string { return e.msg }
+func (e *skippedTerminalDetachError) Unwrap() error { return e.err }
+
+func terminalDetachErrorFromMessage(msg string) (*volumes.TerminalError, error) {
+	const marker = " (terminal fault: "
+	if idx := strings.LastIndex(msg, marker); idx != -1 && strings.HasSuffix(msg, ")") {
+		cause := msg[idx+len(marker) : len(msg)-1]
+		tErr := &volumes.TerminalError{Cause: cause, Err: errors.New(msg[:idx])}
+		return tErr, tErr
+	}
+	tErr := &volumes.TerminalError{Cause: msg, Err: errors.New(msg)}
+	return tErr, &skippedTerminalDetachError{msg: msg, err: tErr}
 }
 
 // removeFinalizerAndStatusEntry runs after volumeID was detached. It removes this VM's used-by

@@ -2689,10 +2689,15 @@ type terminalFaultMockVolumeManager struct {
 	unittestcommon.MockVolumeManager
 	terminalIDs map[string]bool
 	failedIDs   map[string]bool
+	detachCalls map[string]int
 }
 
 func (m *terminalFaultMockVolumeManager) DetachVolume(ctx context.Context, vm *cnsvsphere.VirtualMachine,
 	volumeID string) (string, error) {
+	if m.detachCalls == nil {
+		m.detachCalls = make(map[string]int)
+	}
+	m.detachCalls[volumeID]++
 	if m.terminalIDs[volumeID] {
 		return "vim.fault.InvalidDeviceSpec", &volumes.TerminalError{
 			Cause: "the disk is part of a VM snapshot",
@@ -2828,6 +2833,131 @@ func TestCompleteReconciliationWithErrorRequeuesTerminalErrorsAfterMaxBackOff(t 
 		namespacedName, time.Second, terminalErr)
 	require.NoError(t, reconcileErr)
 	assert.Equal(t, cnsoperatortypes.MaxBackOffDurationForReconciler, res.RequeueAfter)
+}
+
+func TestProcessDetachSkipsTerminallyFailedVolumeUntilMaxBackOff(t *testing.T) {
+	t.Run("skips terminal detach during cooldown by volumeID and retries after max backoff", func(t *testing.T) {
+		testCnsNodeVMBatchAttachment := setupTestCnsNodeVMBatchAttachment()
+		r := setTestEnvironment(&testCnsNodeVMBatchAttachment, false)
+		volMgr := &terminalFaultMockVolumeManager{
+			terminalIDs: map[string]bool{"123-456": true},
+			failedIDs:   map[string]bool{"789-012": true},
+		}
+		r.volumeManager = volMgr
+		commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+		testCnsNodeVMBatchAttachment.Status.VolumeStatus[0].PersistentVolumeClaim.CnsVolumeID = "123-456"
+		testCnsNodeVMBatchAttachment.Status.VolumeStatus[1].PersistentVolumeClaim.CnsVolumeID = "789-012"
+
+		toDetach := detachPVCs(map[string]string{"pvc-1": "123-456", "pvc-2": "789-012"})
+
+		// Call 1: both volumes call DetachVolume once; overall error is non-terminal due to pvc-2.
+		failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, toDetach)
+		require.Error(t, err)
+		assert.False(t, volumes.IsTerminalError(err))
+		assert.Equal(t, []string{"123-456", "789-012"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, 1, volMgr.detachCalls["123-456"])
+		assert.Equal(t, 1, volMgr.detachCalls["789-012"])
+
+		cond1 := findVolumeDetachedCondition(testCnsNodeVMBatchAttachment.Status.VolumeStatus[0])
+		require.NotNil(t, cond1)
+		assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal, cond1.Reason)
+		t1 := cond1.LastTransitionTime
+		expectedErrMsg := cond1.Message
+
+		// Call 2: immediately within MaxBackOffDurationForReconciler; 123-456 is skipped while 789-012 retries.
+		failed, err = r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, toDetach)
+		require.Error(t, err)
+		assert.False(t, volumes.IsTerminalError(err))
+		assert.Equal(t, []string{"123-456", "789-012"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, expectedErrMsg, failed["123-456"].Error())
+		assert.Equal(t, 1, volMgr.detachCalls["123-456"],
+			"terminally failed volume must not be retried before cooldown expires")
+		assert.Equal(t, 2, volMgr.detachCalls["789-012"])
+		cond2 := findVolumeDetachedCondition(testCnsNodeVMBatchAttachment.Status.VolumeStatus[0])
+		require.NotNil(t, cond2)
+		assert.Equal(t, t1, cond2.LastTransitionTime)
+
+		// Call 3: transient failure on 789-012 resolves; 123-456 is still skipped and error is now terminal.
+		volMgr.failedIDs["789-012"] = false
+		failed, err = r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, toDetach)
+		require.Error(t, err)
+		assert.True(t, volumes.IsTerminalError(err),
+			"when only the cooldown-skipped terminal volume fails, overall error must be terminal")
+		assert.Equal(t, []string{"123-456"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, 1, volMgr.detachCalls["123-456"])
+		assert.Equal(t, 3, volMgr.detachCalls["789-012"])
+
+		// Call 4: backdate LastTransitionTime past MaxBackOffDurationForReconciler so
+		// DetachVolume retries and refreshes LastTransitionTime.
+		backdatedTime := time.Now().UTC().Truncate(time.Second).Add(
+			-cnsoperatortypes.MaxBackOffDurationForReconciler - 2*time.Second)
+		backdated := metav1.NewTime(backdatedTime)
+		pvcStatus := &testCnsNodeVMBatchAttachment.Status.VolumeStatus[0].PersistentVolumeClaim
+		for i := range pvcStatus.Conditions {
+			if pvcStatus.Conditions[i].Type == v1alpha1.ConditionDetached {
+				pvcStatus.Conditions[i].LastTransitionTime = backdated
+			}
+		}
+
+		failed, err = r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}))
+		require.Error(t, err)
+		assert.True(t, volumes.IsTerminalError(err))
+		assert.Equal(t, []string{"123-456"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, 2, volMgr.detachCalls["123-456"],
+			"terminally failed volume must retry once MaxBackOffDurationForReconciler elapses")
+		cond4 := findVolumeDetachedCondition(testCnsNodeVMBatchAttachment.Status.VolumeStatus[0])
+		require.NotNil(t, cond4)
+		assert.True(t, cond4.LastTransitionTime.After(backdated.Time),
+			"LastTransitionTime must be refreshed after an actual terminal retry")
+
+		// Call 5: immediate retry after refreshed LastTransitionTime skips DetachVolume again.
+		failed, err = r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}))
+		require.Error(t, err)
+		assert.True(t, volumes.IsTerminalError(err))
+		assert.Equal(t, []string{"123-456"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, 2, volMgr.detachCalls["123-456"],
+			"terminally failed volume must stay in cooldown after refreshed failure")
+	})
+
+	t.Run("skips terminal detach via detaching fallback entry when CnsVolumeID is empty", func(t *testing.T) {
+		testCnsNodeVMBatchAttachment := setupTestCnsNodeVMBatchAttachment()
+		r := setTestEnvironment(&testCnsNodeVMBatchAttachment, false)
+		volMgr := &terminalFaultMockVolumeManager{
+			terminalIDs: map[string]bool{"123-456": true},
+			failedIDs:   map[string]bool{"789-012": true},
+		}
+		r.volumeManager = volMgr
+		commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
+
+		// Simulate renamed :detaching entry whose CnsVolumeID has not been populated yet.
+		testCnsNodeVMBatchAttachment.Status.VolumeStatus[0].Name = "disk-1" + detachSuffix
+		testCnsNodeVMBatchAttachment.Status.VolumeStatus[0].PersistentVolumeClaim.CnsVolumeID = ""
+		testCnsNodeVMBatchAttachment.Status.VolumeStatus[1].PersistentVolumeClaim.CnsVolumeID = "789-012"
+
+		toDetach := detachPVCs(map[string]string{"pvc-1": "123-456", "pvc-2": "789-012"})
+		_, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, toDetach)
+		require.Error(t, err)
+		assert.Equal(t, 1, volMgr.detachCalls["123-456"])
+		assert.Equal(t, 1, volMgr.detachCalls["789-012"])
+
+		cond := findVolumeDetachedCondition(testCnsNodeVMBatchAttachment.Status.VolumeStatus[0])
+		require.NotNil(t, cond)
+		assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal, cond.Reason)
+
+		failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+			&testCnsNodeVMBatchAttachment, toDetach)
+		require.Error(t, err)
+		assert.Equal(t, []string{"123-456", "789-012"}, slices.Sorted(maps.Keys(failed)))
+		assert.Equal(t, 1, volMgr.detachCalls["123-456"],
+			"fallback :detaching entry must also suppress immediate retries during cooldown")
+		assert.Equal(t, 2, volMgr.detachCalls["789-012"])
+	})
 }
 
 // When the status update fails, a terminal error must still be requeued after the max backoff,
@@ -5582,4 +5712,46 @@ func TestPvcAnnotationPatchDoesNotRestoreRemovedKeys(t *testing.T) {
 		assert.NotContains(t, got.Annotations, staleKey)
 		assert.Equal(t, "yes", got.Annotations["keep"])
 	})
+}
+
+func TestDetachCooldownUsesLastDetachingFallback(t *testing.T) {
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{
+		attachedVolumeStatus("first"+detachSuffix, "data", ""),
+		attachedVolumeStatus("second"+detachSuffix, "data", ""),
+	}
+	first := &instance.Status.VolumeStatus[0].PersistentVolumeClaim
+	conditions.MarkError(first, v1alpha1.ConditionDetached, v1alpha1.ReasonDetachFailed, errors.New("older failure"))
+	manager := &terminalFaultMockVolumeManager{terminalIDs: map[string]bool{"vol": true}}
+	r := &Reconciler{volumeManager: manager}
+	toDetach := map[string]volumeToDetach{"vol": {pvc: "data"}}
+	for i := 0; i < 2; i++ {
+		_, terminal := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+		require.Contains(t, terminal, "vol")
+	}
+	assert.Equal(t, 1, manager.detachCalls["vol"])
+	assert.Equal(t, v1alpha1.ReasonDetachFailed, findVolumeDetachedCondition(instance.Status.VolumeStatus[0]).Reason)
+	assert.Equal(t, v1alpha1.ReasonDetachFailedTerminal,
+		findVolumeDetachedCondition(instance.Status.VolumeStatus[1]).Reason)
+}
+
+func TestNewSpecGenerationRetriesTerminalDetach(t *testing.T) {
+	instance := setupTestCnsNodeVMBatchAttachment()
+	instance.Generation = 1
+	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{attachedVolumeStatus("disk", "data", "vol")}
+	manager := &terminalFaultMockVolumeManager{terminalIDs: map[string]bool{"vol": true}}
+	r := &Reconciler{volumeManager: manager}
+	toDetach := map[string]volumeToDetach{"vol": {pvc: "data"}}
+	_, terminal := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	require.Contains(t, terminal, "vol")
+	_, terminal = r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	require.Contains(t, terminal, "vol")
+	require.Equal(t, 1, manager.detachCalls["vol"], "the same request should remain in cooldown")
+
+	// The PVC was re-added and removed before the controller observed either update.
+	instance.Generation += 2
+	delete(manager.terminalIDs, "vol")
+	failed, _ := r.detachVolumes(context.Background(), nil, testVM(), toDetach, &instance)
+	assert.Empty(t, failed)
+	assert.Equal(t, 2, manager.detachCalls["vol"])
 }
