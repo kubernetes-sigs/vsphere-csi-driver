@@ -71,11 +71,9 @@ func NewManager(
 
 	cryptoClient := crypto.NewClient(ctx, mgr.GetClient())
 
-	vcconfig, err := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
-	var vcClient *cnsvsphere.VirtualCenter
-	if err == nil {
-		vcClient, err = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
-	}
+	// The volume manager needs the instance only to start with; a reload hands it the new one. The
+	// reconcilers get the instance from GetVirtualCenter on each use.
+	vcClient, err := cnsvsphere.GetCurrentVirtualCenterInstance(ctx, configInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +86,9 @@ func NewManager(
 
 	if err := controller.AddToManager(ctx, mgr, ctrlcommon.Options{
 		ClusterFlavor: clusterFlavor,
-		VCenterClient: vcClient,
+		GetVirtualCenter: func(ctx context.Context) (*cnsvsphere.VirtualCenter, error) {
+			return cnsvsphere.GetCurrentVirtualCenterInstance(ctx, configInfo)
+		},
 		CryptoClient:  cryptoClient,
 		VolumeManager: volumeManager,
 	}); err != nil {

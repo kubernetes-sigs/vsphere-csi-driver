@@ -526,15 +526,14 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		} else {
 			// SupportsExposingStoragePolicyAttributes is enabled — start the shared
 			// vSphere inventory watcher used by ClusterSPI and InfraSPI controllers.
-			vcconfig, vcErr := cnsvsphere.GetVirtualCenterConfig(ctx, configInfo.GetCfg())
-			var vc *cnsvsphere.VirtualCenter
-			if vcErr == nil {
-				vc, vcErr = cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
-			}
-			if vcErr != nil {
+			// Fail now if there is no vCenter instance; the watcher then gets the current instance on each
+			// session, as a reload replaces it.
+			if _, vcErr := cnsvsphere.GetCurrentVirtualCenterInstance(ctx, configInfo); vcErr != nil {
 				return logger.LogNewErrorf(log, "failed to get vCenter instance for inventory watcher: %v", vcErr)
 			}
-			vsphereinfra.StartInventoryWatcher(ctx, vc)
+			vsphereinfra.StartInventoryWatcher(ctx, func(ctx context.Context) (*cnsvsphere.VirtualCenter, error) {
+				return cnsvsphere.GetCurrentVirtualCenterInstance(ctx, configInfo)
+			})
 		}
 		if !commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SupportsPerNamespaceNetworkProviders) {
 			go commonco.ContainerOrchestratorUtility.HandleLateEnablementOfCapability(ctx, clusterFlavor,

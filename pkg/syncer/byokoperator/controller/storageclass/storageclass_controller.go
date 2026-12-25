@@ -38,10 +38,14 @@ func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Opt
 		controlledTypeName = reflect.TypeOf(controlledType).Elem().Name()
 	)
 
+	if opts.GetVirtualCenter == nil {
+		return fmt.Errorf("the %s controller needs Options.GetVirtualCenter", controlledTypeName)
+	}
+
 	r := &reconciler{
 		Client:       mgr.GetClient(),
 		logger:       logger.GetLoggerWithNoContext().Named("controllers").Named(controlledTypeName),
-		vcClient:     opts.VCenterClient,
+		getVC:        opts.GetVirtualCenter,
 		cryptoClient: opts.CryptoClient,
 	}
 
@@ -53,7 +57,7 @@ func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Opt
 type reconciler struct {
 	client.Client
 	logger       *zap.SugaredLogger
-	vcClient     *vsphere.VirtualCenter
+	getVC        func(ctx context.Context) (*vsphere.VirtualCenter, error)
 	cryptoClient crypto.Client
 }
 
@@ -76,11 +80,20 @@ func (r *reconciler) reconcileNormal(ctx context.Context, obj *storagev1.Storage
 		return nil
 	}
 
-	if err := r.vcClient.ConnectPbm(ctx); err != nil {
+	// Get the instance on each reconcile: a reload replaces it and logs the previous one out, and connecting
+	// that one would open a session nothing logs out.
+	vc, err := r.getVC(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get VirtualCenter: %w", err)
+	}
+	// Use the client ConnectPbmClient returns, not vc.PbmClient: a reload logs the instance out and clears that
+	// field.
+	pbmClient, err := vc.ConnectPbmClient(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to connect VirtualCenter: %w", err)
 	}
 
-	ok, err := r.vcClient.PbmClient.SupportsEncryption(ctx, policyID)
+	ok, err := pbmClient.SupportsEncryption(ctx, policyID)
 	if err != nil {
 		return err
 	}

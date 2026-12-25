@@ -17,6 +17,8 @@ limitations under the License.
 package common
 
 import (
+	"context"
+
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
@@ -26,6 +28,9 @@ import (
 type Options struct {
 	CryptoClient  crypto.Client
 	VolumeManager volume.Manager
-	VCenterClient *vsphere.VirtualCenter
-	ClusterFlavor cnstypes.CnsClusterFlavor
+	// GetVirtualCenter returns the VirtualCenter instance that is current at the time of the call. A
+	// configuration reload replaces the instance and logs the previous one out, so a reconciler must call this on
+	// each use and must not keep the result.
+	GetVirtualCenter func(ctx context.Context) (*vsphere.VirtualCenter, error)
+	ClusterFlavor    cnstypes.CnsClusterFlavor
 }

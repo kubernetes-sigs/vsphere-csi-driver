@@ -27,6 +27,7 @@ import (
 
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/view"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/types"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -41,17 +42,25 @@ const restartDelay = time.Minute
 // watches HostSystem, Datastore, and ClusterComputeResource objects across the
 // entire vCenter inventory. It returns immediately; the watcher runs in the
 // background.
-func StartInventoryWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
-	go manageWatcher(ctx, vc)
+//
+// getVC returns the VirtualCenter instance that is current at the time of the call. A configuration reload
+// replaces the instance and logs the previous one out, so the watcher calls getVC each time it starts or
+// resumes a session and does not keep the result: connecting the instance it got at start would log in again on
+// an instance nothing tracks, and nothing would ever log that session out.
+func StartInventoryWatcher(ctx context.Context, getVC GetVirtualCenterFunc) {
+	go manageWatcher(ctx, getVC)
 }
+
+// GetVirtualCenterFunc returns the VirtualCenter instance that is current at the time of the call.
+type GetVirtualCenterFunc func(ctx context.Context) (*cnsvsphere.VirtualCenter, error)
 
 // manageWatcher is the single long-lived goroutine that owns the watcher
 // lifecycle.  It loops: run a session to completion, then either stop
 // (ctx cancelled) or wait restartDelay and try again.
-func manageWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+func manageWatcher(ctx context.Context, getVC GetVirtualCenterFunc) {
 	log := logger.GetLogger(ctx)
 	for {
-		runWatcherSession(ctx, vc)
+		runWatcherSession(ctx, getVC)
 
 		select {
 		case <-ctx.Done():
@@ -67,7 +76,7 @@ func manageWatcher(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 // WaitForUpdatesEx error it immediately attempts to reconnect; only when the
 // reconnect itself fails (or ctx is cancelled) does it return so manageWatcher
 // can decide whether to restart.
-func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+func runWatcherSession(ctx context.Context, getVC GetVirtualCenterFunc) {
 	log := logger.GetLogger(ctx)
 	// This runs in its own goroutine (see StartInventoryWatcher), so an
 	// unrecovered panic here — e.g. from unexpected vCenter data — would crash
@@ -79,7 +88,15 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		}
 	}()
 
-	if err := vc.Connect(ctx); err != nil {
+	vc, err := getVC(ctx)
+	if err != nil {
+		log.Errorf("vsphereinfra: cannot get the vCenter instance: %v", err)
+		return
+	}
+	// Use the vim client that ConnectVimClient returns, never vc.Client: a reload that replaces the instance logs
+	// it out and sets vc.Client to nil, which would make a later read of the field panic.
+	client, err := vc.ConnectVimClient(ctx)
+	if err != nil {
 		log.Errorf("vsphereinfra: cannot connect to vCenter: %v", err)
 		return
 	}
@@ -92,7 +109,7 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		// (e.g. vCenter session expiry, network blip), not after each batch
 		// of updates. So the reconnect below runs once per session teardown,
 		// not once per callback fire.
-		err := runPCSession(ctx, vc)
+		err := runPCSession(ctx, client)
 
 		if ctx.Err() != nil {
 			log.Infof("vsphereinfra: context cancelled, stopping inventory watcher")
@@ -105,10 +122,17 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 			log.Infof("vsphereinfra: PropertyCollector session ended cleanly; reconnecting to vCenter")
 		}
 
+		// A reload may have replaced the instance and logged the previous one out, which is the usual reason a
+		// session ends. Take the current instance rather than reconnecting the one this loop started with.
 		// Connect() no-ops if the existing session is still valid (checks
 		// sessionMgr.UserSession first), so this is cheap even if the
 		// session didn't actually need re-establishing.
-		if connErr := vc.Connect(ctx); connErr != nil {
+		if vc, err = getVC(ctx); err != nil {
+			log.Errorf("vsphereinfra: cannot get the vCenter instance (%v); stopping watcher", err)
+			return
+		}
+		var connErr error
+		if client, connErr = vc.ConnectVimClient(ctx); connErr != nil {
 			log.Errorf("vsphereinfra: cannot reconnect to vCenter (%v); stopping watcher", connErr)
 			return
 		}
@@ -118,10 +142,10 @@ func runWatcherSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 
 // runPCSession creates a PropertyCollector, runs WaitForUpdatesEx until the
 // session ends, and cleans up.
-func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
+func runPCSession(ctx context.Context, client *vim25.Client) error {
 	log := logger.GetLogger(ctx)
 
-	pc, err := property.DefaultCollector(vc.Client.Client).Create(ctx)
+	pc, err := property.DefaultCollector(client).Create(ctx)
 	if err != nil {
 		log.Errorf("vsphereinfra: cannot create PropertyCollector: %v", err)
 		return err
@@ -132,7 +156,7 @@ func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 	// session server-side. Same reasoning as storagepool/listener.go.
 	defer func() { _ = pc.Destroy(context.Background()) }()
 
-	filter, cv, err := buildWaitFilter(ctx, vc)
+	filter, cv, err := buildWaitFilter(ctx, client)
 	if err != nil {
 		log.Errorf("vsphereinfra: cannot build wait filter: %v", err)
 		return err
@@ -152,9 +176,8 @@ func runPCSession(ctx context.Context, vc *cnsvsphere.VirtualCenter) error {
 // returns a WaitFilter that tracks Datastore, HostSystem, and
 // ClusterComputeResource objects.
 func buildWaitFilter(
-	ctx context.Context, vc *cnsvsphere.VirtualCenter) (*property.WaitFilter, *view.ContainerView, error) {
+	ctx context.Context, client *vim25.Client) (*property.WaitFilter, *view.ContainerView, error) {
 	log := logger.GetLogger(ctx)
-	client := vc.Client.Client
 
 	rootFolder := client.ServiceContent.RootFolder
 	log.Infof("vsphereinfra: creating ContainerView rooted at %s", rootFolder.Value)

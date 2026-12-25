@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/pbm"
 	pbmmethods "github.com/vmware/govmomi/pbm/methods"
 	pbmtypes "github.com/vmware/govmomi/pbm/types"
@@ -63,21 +64,63 @@ type SpbmPolicyContent struct {
 	Profiles []SpbmPolicySubProfile `json:"profiles"`
 }
 
-// ConnectPbm creates a PBM client for the virtual center.
+// ConnectPbm creates a PBM client for the virtual center. Prefer ConnectPbmClient and make the PBM call on the
+// client it returns: reading vc.PbmClient after this returns can find it nil if a Disconnect ran in between.
 func (vc *VirtualCenter) ConnectPbm(ctx context.Context) error {
+	_, err := vc.ConnectPbmClient(ctx)
+	return err
+}
+
+// ConnectPbmClient connects to vCenter and returns the PBM client, creating it if there is none. Make the PBM
+// calls on the returned client, never on vc.PbmClient: a reload that replaces the instance logs it out and
+// clears that field, so reading it after ConnectPbm returns can find it nil.
+//
+// The client is created outside ClientMutex, as ConnectCnsClient does, because pbm.NewClient makes a round
+// trip to vCenter and every other caller of Connect queues behind the lock. If the connection changes while it
+// is created, the client belongs to a session that is gone, so it is dropped and the build is retried once on
+// the new connection.
+func (vc *VirtualCenter) ConnectPbmClient(ctx context.Context) (*pbm.Client, error) {
 	log := logger.GetLogger(ctx)
-	var err = vc.Connect(ctx)
-	if err != nil {
-		log.Errorf("failed to connect to Virtual Center %q with err: %v", vc.Config.Host, err)
-		return err
-	}
-	if vc.PbmClient == nil {
-		if vc.PbmClient, err = pbm.NewClient(ctx, vc.Client.Client); err != nil {
-			log.Errorf("failed to create pbm client with err: %v", err)
-			return err
+	for attempt := 0; attempt < 2; attempt++ {
+		vimClient, pbmClient, err := vc.connectAndReadPbmClient(ctx)
+		if err != nil {
+			log.Errorf("failed to connect to Virtual Center %q with err: %v", vc.Config.Host, err)
+			return nil, err
 		}
+		if pbmClient != nil {
+			return pbmClient, nil
+		}
+		built, err := pbm.NewClient(ctx, vimClient.Client)
+		if err != nil {
+			log.Errorf("failed to create pbm client with err: %v", err)
+			return nil, err
+		}
+		vc.ClientMutex.Lock()
+		if vc.Client == vimClient {
+			if vc.PbmClient == nil {
+				vc.PbmClient = built
+			}
+			pbmClient = vc.PbmClient
+			vc.ClientMutex.Unlock()
+			return pbmClient, nil
+		}
+		vc.ClientMutex.Unlock()
 	}
-	return nil
+	return nil, ErrVCenterConnectionChanged
+}
+
+// connectAndReadPbmClient runs Connect and, in the same ClientMutex hold, reads the vim client it verified and
+// the current PBM client, which is nil if none has been created yet.
+func (vc *VirtualCenter) connectAndReadPbmClient(ctx context.Context) (*govmomi.Client, *pbm.Client, error) {
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	if err := vc.connectLocked(ctx); err != nil {
+		return nil, nil, err
+	}
+	if vc.Client == nil {
+		return nil, nil, fmt.Errorf("vCenter %q has no client after connecting", vc.Config.Host)
+	}
+	return vc.Client, vc.PbmClient, nil
 }
 
 // DisconnectPbm destroys the PBM client for the virtual center.
