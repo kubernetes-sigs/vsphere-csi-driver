@@ -42,12 +42,11 @@ import (
 func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	volumeHandle string, metadataSyncer *metadataSyncInformer) {
 	log := logger.GetLogger(ctx)
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI VolumeUpdated: Unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
-	defer finish()
 	var newMetadata *cnsvolumemetadatav1alpha1.CnsVolumeMetadata
 	// Create CnsVolumeMetaDataSpec based on the resource type.
 	switch resource := resourceType.(type) {
@@ -73,9 +72,6 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	currentMetadata := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}
 	key := types.NamespacedName{Namespace: sv.namespace, Name: newMetadata.Name}
 	if err := sv.cns.Get(ctx, key, currentMetadata); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
 		if apierrors.IsNotFound(err) {
 			newMetadata.Namespace = sv.namespace
 			if err := sv.cns.Create(ctx, newMetadata); err != nil {
@@ -84,9 +80,6 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 			return
 		}
 		log.Errorf("pvCSI VolumeUpdated: Unable to fetch CnsVolumeMetadata: %v. Error: %v", newMetadata.Name, err)
-		return
-	}
-	if ctx.Err() != nil {
 		return
 	}
 	original := currentMetadata.DeepCopy()
@@ -105,12 +98,11 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadataSyncInformer,
 	pv *v1.PersistentVolume) {
 	log := logger.GetLogger(ctx)
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI VolumeDeleted: Unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
-	defer finish()
 	if pv.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimRetain {
 		svPVC, err := sv.core.CoreV1().PersistentVolumeClaims(sv.namespace).
 			Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
@@ -152,7 +144,7 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 				}
 			}
 
-			if needsCleanup && ctx.Err() == nil {
+			if needsCleanup {
 				log.Infof("PVC %q deleted from guest cluster, Removing annotation and label from supervisor", svPVC.Name)
 				// Create controller-runtime client for supervisor cluster
 				supervisorRuntimeClient, err := client.New(sv.restConfig, client.Options{})
@@ -173,9 +165,6 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 		}
 	}
 
-	if ctx.Err() != nil {
-		return
-	}
 	volumeMetadataName := cnsvolumemetadatav1alpha1.GetCnsVolumeMetadataName(
 		sv.gc.TanzuKubernetesClusterUID, uID)
 	log.Debugf("pvCSI VolumeDeleted: Invoking delete on CnsVolumeMetadata : %v", volumeMetadataName)
@@ -196,12 +185,11 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 // supervisor cluster when pod has been created/deleted on the guest cluster.
 func pvcsiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSyncInformer, deleteFlag bool) {
 	log := logger.GetLogger(ctx)
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI PODUpdatedDeleted: Unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
-	defer finish()
 	var entityReferences []cnsvolumemetadatav1alpha1.CnsOperatorEntityReference
 	var volumes []string
 	// Iterate through volumes attached to pod.
@@ -224,7 +212,7 @@ func pvcsiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSy
 			}
 		}
 	}
-	if len(volumes) > 0 && ctx.Err() == nil {
+	if len(volumes) > 0 {
 		if !deleteFlag {
 			newMetadata := cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec(volumes,
 				sv.gc, string(pod.GetUID()), pod.Name,
@@ -269,12 +257,11 @@ func pvcsiSnapshotDeleted(ctx context.Context, vs *snapv1.VolumeSnapshot, metada
 		return
 	}
 
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI SnapshotDeleted: unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
-	defer finish()
 
 	guestSnapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient, err :=
 		getCachedSnapshotClients(ctx, sv)

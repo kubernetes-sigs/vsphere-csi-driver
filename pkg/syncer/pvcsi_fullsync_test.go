@@ -45,6 +45,7 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -68,8 +69,8 @@ func TestPvcsiFullSyncReloadDuringList(t *testing.T) {
 	}, nil)
 	s.coCommonInterface = &mockCOCommonForFullSync{}
 	next := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "replacement"}}
-	// The shared namespace contains metadata for both identities. Neither client
-	// may reconcile the old inventory once the list returns after a reload.
+	// The shared namespace contains metadata for both identities. The running pass
+	// must still clean up only its own stale metadata after the reload.
 	scheme := runtime.NewScheme()
 	require.NoError(t, cnsoperatorapis.AddToScheme(scheme))
 	old := newCleanupTestCVM("old", s.configInfo.GetCfg().GC.TanzuKubernetesClusterUID, "old", "",
@@ -77,7 +78,9 @@ func TestPvcsiFullSyncReloadDuringList(t *testing.T) {
 	other := newCleanupTestCVM("replacement-pv-uid", "replacement", pv.Name, "",
 		cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV, "")
 	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(old, other).Build()
-	s.guestSupervisor = &guestSupervisor{gc: s.configInfo.GetCfg().GC, namespace: cleanupSupervisor}
+	originalCore := k8sfake.NewClientset()
+	s.guestSupervisor = &guestSupervisor{gc: s.configInfo.GetCfg().GC, namespace: cleanupSupervisor,
+		core: originalCore, restConfig: &rest.Config{Host: "https://supervisor.test"}}
 	s.guestSupervisor.cns = interceptor.NewClient(store, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			require.NoError(t, c.List(ctx, list, opts...))
@@ -86,8 +89,7 @@ func TestPvcsiFullSyncReloadDuringList(t *testing.T) {
 			return nil
 		},
 	})
-	err := PvcsiFullSync(t.Context(), s)
-	require.Empty(t, s.guestOperations)
+	require.NoError(t, PvcsiFullSync(t.Context(), s))
 	require.Equal(t, next.GC, s.guestSupervisor.gc)
 	var remaining cnsvolumemetadatav1alpha1.CnsVolumeMetadataList
 	require.NoError(t, store.List(t.Context(), &remaining))
@@ -95,56 +97,44 @@ func TestPvcsiFullSyncReloadDuringList(t *testing.T) {
 	for _, item := range remaining.Items {
 		names = append(names, item.Name)
 	}
-	assert.ElementsMatch(t, []string{old.Name, other.Name}, names)
-	require.ErrorIs(t, err, context.Canceled)
+	require.ElementsMatch(t, []string{"cluster-uid-pv-uid", "cluster-uid-claim-uid", other.Name}, names)
+	require.Len(t, originalCore.Actions(), 1)
+	require.Equal(t, cleanupSupervisor, originalCore.Actions()[0].GetNamespace())
 }
 
 func TestPvcsiVolumeUpdatedReloadDuringGet(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, cnsoperatorapis.AddToScheme(scheme))
 	store := fake.NewClientBuilder().WithScheme(scheme).Build()
-	started := make(chan struct{})
+	replacement := fake.NewClientBuilder().WithScheme(scheme).Build()
+	cfg := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "first"}}
+	next := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "second"}}
+	s := &metadataSyncInformer{configInfo: cnsconfig.NewConfigurationInfo(cfg)}
 	old := interceptor.NewClient(store, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
 			obj client.Object, opts ...client.GetOption) error {
-			// Let the NotFound response race with replacement of the clients.
+			// Reload after the first read, before the handler creates the missing metadata.
 			err := c.Get(ctx, key, obj, opts...)
-			close(started)
-			<-ctx.Done()
+			defer runtimeconfig.LockReload()()
+			s.replaceGuestSupervisorClients(next, &guestSupervisor{namespace: "replacement", cns: replacement})
 			return err
 		},
 	})
-	cfg := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "first"}}
-	s := &metadataSyncInformer{configInfo: cnsconfig.NewConfigurationInfo(cfg),
-		guestSupervisor: &guestSupervisor{gc: cfg.GC, namespace: "original", cns: old}}
+	s.guestSupervisor = &guestSupervisor{gc: cfg.GC, namespace: "original", cns: old}
 	pv := makeBlockPV("pv", "sv-claim", "claim", "ns")
 	pv.UID = "pv-uid"
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		pvcsiVolumeUpdated(ctx, pv, "sv-claim", s)
-	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("metadata read did not start")
+	for _, tc := range []struct {
+		reader         client.Reader
+		namespace, uid string
+	}{{store, "original", "first"}, {replacement, "replacement", "second"}} {
+		pvcsiVolumeUpdated(t.Context(), pv, "sv-claim", s)
+		var list cnsvolumemetadatav1alpha1.CnsVolumeMetadataList
+		require.NoError(t, tc.reader.List(t.Context(), &list))
+		require.Len(t, list.Items, 1)
+		require.Equal(t, tc.namespace, list.Items[0].Namespace)
+		require.Equal(t, tc.uid+"-pv-uid", list.Items[0].Name)
+		require.Equal(t, tc.uid, list.Items[0].Spec.GuestClusterID)
 	}
-	next := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "second"}}
-	unlock := runtimeconfig.LockReload()
-	s.replaceGuestSupervisorClients(next, &guestSupervisor{namespace: "replacement", cns: store})
-	unlock()
-	<-done
-	require.NoError(t, ctx.Err())
-	pvcsiVolumeUpdated(ctx, pv, "sv-claim", s)
-	var list cnsvolumemetadatav1alpha1.CnsVolumeMetadataList
-	require.NoError(t, store.List(ctx, &list))
-	require.Len(t, list.Items, 1)
-	require.Equal(t, "replacement", list.Items[0].Namespace)
-	require.Equal(t, "second-pv-uid", list.Items[0].Name)
-	require.Equal(t, "second", list.Items[0].Spec.GuestClusterID)
-	require.Empty(t, s.guestOperations)
 }
 
 // Pointer helper function
@@ -1452,13 +1442,9 @@ func TestIsReadyVolumeSnapshotContent_NotReady(t *testing.T) {
 	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with ReadyToUse=false")
 }
 
-// TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill tests the upgrade-path
-// annotation backfill added in setGuestClusterDetailsOnSupervisorPVC. The private
-// function constructs its own controller-runtime client, so we drive the same
-// patch sequence through the shared common.BuildGuestPvcAnnotation helper (the
-// single source of truth for the annotation key set) plus k8s.PatchObject — the
-// same pattern used by TestPVCPatchFunctionality above. The pure key/value logic
-// is covered directly by TestBuildGuestPvcAnnotation in the common package.
+// TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill checks the
+// upgrade backfill rules with a fake client. TestGuestPolicySyncAPIServer
+// exercises the production patch across reloads and resource version conflicts.
 func TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill(t *testing.T) {
 	ctx := context.Background()
 

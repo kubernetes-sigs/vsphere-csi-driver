@@ -88,12 +88,11 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	guestCnsVolumeMetadataList := cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
 
 	// Get the supervisor namespace in which the guest cluster is deployed.
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("FullSync: could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
 		return err
 	}
-	defer finish()
 
 	// Populate guestCnsVolumeMetadataList with cnsvolumemetadata objects created
 	// from the guest cluster.
@@ -109,9 +108,6 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	err = sv.cns.List(ctx, supervisorNamespaceList, client.InNamespace(sv.namespace))
 	if err != nil {
 		log.Warnf("FullSync: Failed to get CnsVolumeMetadatas from supervisor cluster. Err: %v", err)
-		return err
-	}
-	if err = ctx.Err(); err != nil {
 		return err
 	}
 	// cleanup remaining duplicate cnsvolumemetadata post migration from legacy to non-legacy clusters.
@@ -144,9 +140,6 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Identify cnsvolumemetadata objects that need to be updated or created
 	// on the supervisor cluster API server.
 	for _, guestObject := range guestCnsVolumeMetadataList.Items {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
 		if supervisorObject, exists := supervisorObjectsMap[guestObject.Name]; !exists {
 			// Create objects that do not exist.
 			log.Infof("FullSync: Creating CnsVolumeMetadata %v on the supervisor cluster for entity type %q",
@@ -173,9 +166,6 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Delete outdated cnsvolumemetadata objects present in
 	// the supervisor cluster API server that shouldn't exist.
 	for _, supervisorObject := range supervisorCnsVolumeMetadataList.Items {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
 		if _, exists := guestObjectsMap[supervisorObject.Name]; !exists {
 			log.Infof("FullSync: Deleting CnsVolumeMetadata %v on the supervisor cluster for entity type %q",
 				supervisorObject.Name, supervisorObject.Spec.EntityType)
@@ -185,9 +175,6 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 		}
 	}
 
-	if err = ctx.Err(); err != nil {
-		return err
-	}
 	// Set csi.vsphere-volume labels and CNS finalizer(if SVPVCSnapshotProtectionFinalizer FSS enabled)
 	// on the Supervisor PVC, which is requested from TKC Cluster
 	err = setGuestClusterDetailsOnSupervisorPVC(ctx, metadataSyncer, sv)
@@ -227,7 +214,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 		}
 	}
 	log.Infof("FullSync: End")
-	return ctx.Err()
+	return nil
 }
 
 // isNonLegacyClusterOwner reports whether the owner reference points at a Cluster API
@@ -301,9 +288,6 @@ func cleanUpCnsVolumeMetadata(ctx context.Context, sv *guestSupervisor,
 		}
 	}
 	for _, cvm := range toDeleteCnsVolumeMetadataList.Items {
-		if ctx.Err() != nil {
-			return
-		}
 		if cnsVolMetadataMap[cnsVolumeMetadataEntityKey(cvm.Spec)] > 1 {
 			if err := sv.cns.Delete(ctx, &cvm); err != nil {
 				log.Warnf("FullSync: Failed to delete CnsVolumeMetadata %v. Err: %v", cvm.Name, err)
@@ -428,12 +412,11 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 	log := logger.GetLogger(ctx)
 	log.Info("AddNodeAffinityRulesOnPV Start.")
 	// Get the supervisor namespace in which the guest cluster is deployed.
-	ctx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("FullSync: could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
 		return
 	}
-	defer finish()
 
 	pvList, err := getPVsInBoundAvailableOrReleased(ctx, metadataSyncer)
 	if err != nil {
@@ -452,9 +435,6 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 
 	pvsWithoutSupervisorPvcTopologyAnnotation := make(map[string]*v1.PersistentVolume)
 	addNodeAffinityOnPVInternal := func(pv *v1.PersistentVolume) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		if pv.Spec.NodeAffinity == nil {
 			supervisorPVClaim, err := sv.core.CoreV1().
 				PersistentVolumeClaims(sv.namespace).Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
@@ -514,9 +494,6 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 			if err != nil {
 				log.Errorf("error Creating two way merge patch for PV %q with error : %v", pv.Name, err)
 				return err
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
 			}
 			_, err = k8sClient.CoreV1().PersistentVolumes().Patch(
 				ctx, pv.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
@@ -617,9 +594,6 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 	}()
 
 	for _, pv := range pvList {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if pv.Spec.ClaimRef != nil && pv.Status.Phase == v1.VolumeBound {
 			svPVC, err := sv.core.CoreV1().PersistentVolumeClaims(sv.namespace).
 				Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
@@ -679,8 +653,13 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				}
 			}
 
-			if patchNeeded {
-				err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
+			// A reload can change the guest UID while keeping the same PVC.
+			// Since later syncs preserve an existing annotation, check that the
+			// configuration is still current before recording ownership. The
+			// resource version guards against concurrent PVC updates.
+			if patchNeeded && metadataSyncer.isCurrentGuestSupervisor(sv) {
+				patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+				err = supervisorRuntimeClient.Patch(ctx, svPVC, patch)
 				if err != nil {
 					msg := fmt.Sprintf("failed to patch supervisor PVC: %q with guest cluster labels in %q namespace."+
 						"Error: %+v", pv.Spec.CSI.VolumeHandle, sv.namespace, err)

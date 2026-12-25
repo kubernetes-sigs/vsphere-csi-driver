@@ -18,6 +18,7 @@ package syncer
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -39,6 +40,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
@@ -47,6 +49,7 @@ import (
 	"k8s.io/client-go/rest"
 	restfake "k8s.io/client-go/rest/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -120,9 +123,8 @@ func TestGuestPolicySyncStartupReloadAndShutdown(t *testing.T) {
 	// Simulate an older installation without the item grant.
 	cfg.GC.TanzuKubernetesClusterName = "vks"
 	syncer := &metadataSyncInformer{guestClient: f.guest,
-		guestSupervisor: &guestSupervisor{gc: cfg.GC, namespace: f.backing.Namespace,
-			core: kubefake.NewClientset(), cns: denied},
-		configInfo: cnsconfig.NewConfigurationInfo(cfg), k8sInformerManager: shared}
+		guestSupervisor: &guestSupervisor{gc: cfg.GC, core: kubefake.NewClientset(), cns: denied},
+		configInfo:      cnsconfig.NewConfigurationInfo(cfg), k8sInformerManager: shared}
 	sharedStop := make(chan struct{})
 	probes := 0
 	done := make(chan struct{})
@@ -138,7 +140,7 @@ func TestGuestPolicySyncStartupReloadAndShutdown(t *testing.T) {
 			default:
 				return true, nil
 			}
-		}, f.w.patchPVC, time.Millisecond)
+		}, func(context.Context) (string, error) { return f.backing.Namespace, nil }, f.w.patchPVC, time.Millisecond)
 	})
 	defer stop()
 	require.Eventually(t, denied.listed.Load, 5*time.Second, 10*time.Millisecond)
@@ -238,8 +240,19 @@ func TestGuestPolicySyncRetryMetrics(t *testing.T) {
 }
 
 func TestGuestPolicySyncRetryAfter(t *testing.T) {
-	for _, code := range []int{429, 503} {
-		t.Run(http.StatusText(code), func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  int
+		body  string
+		delay time.Duration
+	}{
+		{"plain 429", 429, "", 7 * time.Second},
+		{"plain 503", 503, "", 7 * time.Second},
+		{"structured 503", 503, `"reason":"ServiceUnavailable"`, 7 * time.Second},
+		{"longer header", 429, `"reason":"TooManyRequests","details":{"retryAfterSeconds":2}`, 7 * time.Second},
+		{"longer body", 429, `"reason":"TooManyRequests","details":{"retryAfterSeconds":9}`, 9 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newGuestPolicySyncFixture(t)
 				attempts := 0
@@ -253,8 +266,14 @@ func TestGuestPolicySyncRetryAfter(t *testing.T) {
 						_, err := f.guest.CoreV1().Namespaces().Update(t.Context(), f.ns, metav1.UpdateOptions{})
 						require.NoError(t, err)
 					}
-					return &http.Response{StatusCode: code, Header: http.Header{"Retry-After": {"7"}},
-						Body: io.NopCloser(strings.NewReader("overloaded"))}
+					header := http.Header{"Retry-After": {"7"}}
+					body := "overloaded"
+					if tc.body != "" {
+						header.Set("Content-Type", "application/json")
+						body = fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":%d,%s}`,
+							tc.code, tc.body)
+					}
+					return &http.Response{StatusCode: tc.code, Header: header, Body: io.NopCloser(strings.NewReader(body))}
 				})
 				f.w.patchPVC = guestPVCPatchOnce(guest.CoreV1().RESTClient())
 				q := workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[guestItemKey](
@@ -272,7 +291,7 @@ func TestGuestPolicySyncRetryAfter(t *testing.T) {
 				for q.NumRequeues(f.key) > 0 {
 					require.True(t, f.w.processNext(t.Context()))
 				}
-				require.GreaterOrEqual(t, time.Since(start), 7*time.Second)
+				require.GreaterOrEqual(t, time.Since(start), tc.delay)
 				require.Equal(t, policy.ReasonGuestOptedOut, string(f.live(t).Status.Guest.Reason))
 				require.Equal(t, 1, attempts)
 			})
@@ -384,7 +403,8 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "token")
 	require.NoError(t, os.WriteFile(token, []byte("initial"), 0600))
 	namespace := "team"
-	readNS := func(context.Context) (string, error) { return namespace, nil }
+	var nsErr error
+	readNS := func(context.Context) (string, error) { return namespace, nsErr }
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: testGuestCertificate(t)})
 	build := func(_ context.Context, endpoint, port string) *rest.Config {
 		return &rest.Config{Host: "https://" + net.JoinHostPort(endpoint, port), BearerTokenFile: token,
@@ -394,21 +414,27 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 		defer runtimeconfig.LockReload()()
 		return s.configureGuestSupervisor(t.Context(), cfg, build, readNS)
 	}
+	// Guest startup and reload must work without a policy sync watcher.
+	nsErr = errors.New("namespace unavailable")
 	require.NoError(t, reload(cfg))
-	for _, change := range []string{"token", "unreadable CA", "empty namespace", "port", "namespace", "trust",
-		"UID", "name", "endpoint"} {
+	_, _, _, err := newGuestPolicySyncWatcher(t.Context(), s, readNS)
+	require.ErrorIs(t, err, nsErr)
+	require.Nil(t, s.guestPolicySyncCancel)
+	nsErr = nil
+	for _, change := range []string{"token", "unreadable CA", "empty namespace", "unreadable namespace",
+		"port", "namespace", "trust", "UID", "name", "endpoint"} {
 		t.Run(change, func(t *testing.T) {
 			before := s.configInfo.GetCfg()
 			next := *before
-			prev := s.guestSupervisor
-			prev.supervisorSnapClient = newFakeSnapshotClientset()
-			opCtx, op, finish, err := s.beginGuestSync(t.Context())
-			require.NoError(t, err)
-			defer finish()
-			require.Same(t, prev, op)
-			_, runCtx, stop, err := newGuestPolicySyncWatcher(t.Context(), s)
+			core, api := s.guestSupervisor.core, s.guestSupervisor.cns
+			watcher, runCtx, stop, err := newGuestPolicySyncWatcher(t.Context(), s, readNS)
 			require.NoError(t, err)
 			defer stop()
+			require.Equal(t, namespace, watcher.namespace)
+			require.Equal(t, before.GC.TanzuKubernetesClusterUID, watcher.clusterUID)
+			require.Equal(t, before.GC.TanzuKubernetesClusterName, watcher.clusterName)
+			require.Same(t, core, watcher.supervisor)
+			require.Same(t, api, watcher.items)
 			switch change {
 			case "token":
 				require.NoError(t, os.WriteFile(token, []byte("rotated"), 0600))
@@ -416,12 +442,16 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 				old := ca
 				ca = []byte("bad CA")
 				defer func() { ca = old }()
-			case "port":
-				next.GC.Port = "6443"
 			case "empty namespace":
 				old := namespace
 				namespace = "  "
 				defer func() { namespace = old }()
+			case "unreadable namespace":
+				nsErr = errors.New("namespace unavailable")
+				next.GC.Port = "6443"
+				defer func() { nsErr = nil }()
+			case "port":
+				next.GC.Port = "6443"
 			case "namespace":
 				namespace = "other"
 			case "trust":
@@ -434,9 +464,10 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 				next.GC.Endpoint = "replaced.test"
 			}
 			err = reload(&next)
-			failed := change == "unreadable CA" || change == "empty namespace"
+			failed := change == "unreadable CA" || change == "empty namespace" || change == "unreadable namespace"
 			if failed {
 				require.Error(t, err)
+				require.Equal(t, watcher.namespace, s.guestSupervisor.namespace)
 				require.Same(t, before, s.configInfo.GetCfg())
 			} else {
 				require.NoError(t, err)
@@ -444,24 +475,66 @@ func TestGuestPolicySyncReloadInputs(t *testing.T) {
 			}
 			if change == "token" || failed {
 				require.NoError(t, runCtx.Err())
-				require.NoError(t, opCtx.Err())
-				require.Same(t, prev, s.guestSupervisor)
+				require.Same(t, core, s.guestSupervisor.core)
+				require.Same(t, api, s.guestSupervisor.cns)
 			} else {
 				require.ErrorIs(t, runCtx.Err(), context.Canceled)
-				require.ErrorIs(t, opCtx.Err(), context.Canceled)
-				require.NotSame(t, prev.core, s.guestSupervisor.core)
-				require.NotSame(t, prev.cns, s.guestSupervisor.cns)
-				require.Equal(t, before.GC, op.gc)
-				require.Equal(t, next.GC, s.guestSupervisor.gc)
+				require.NotSame(t, core, s.guestSupervisor.core)
+				require.NotSame(t, api, s.guestSupervisor.cns)
 				require.Equal(t, namespace, s.guestSupervisor.namespace)
-				require.NotSame(t, prev.restConfig, s.guestSupervisor.restConfig)
-				require.Nil(t, s.guestSupervisor.supervisorSnapClient)
+				// A retry must use the namespace published with these clients,
+				// even if the mounted file changes before the next reload.
+				restarted, _, cancel, err := newGuestPolicySyncWatcher(t.Context(), s,
+					func(context.Context) (string, error) { return "unpublished", nil })
+				require.NoError(t, err)
+				defer cancel()
+				require.Equal(t, namespace, restarted.namespace)
+				require.Same(t, s.guestSupervisor.core, restarted.supervisor)
+				require.Same(t, s.guestSupervisor.cns, restarted.items)
 				require.Equal(t, net.JoinHostPort(next.GC.Endpoint, next.GC.Port),
 					s.guestSupervisor.core.CoreV1().RESTClient().Get().URL().Host)
 			}
 		})
-		require.Empty(t, s.guestOperations)
 	}
+}
+
+func TestGuestPolicySyncSharedClientCARotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	first := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: testGuestCertificate(t)})
+	second, _, err := cert.GenerateSelfSignedCertKey("supervisor.test", nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, first, 0600))
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &cnsconfig.Config{}
+		s := &metadataSyncInformer{configInfo: cnsconfig.NewConfigurationInfo(cfg)}
+		build := func(context.Context, string, string) *rest.Config {
+			return &rest.Config{Host: "https://supervisor.test", TLSClientConfig: rest.TLSClientConfig{CAFile: path}}
+		}
+		readNS := func(context.Context) (string, error) { return "team", nil }
+		require.NoError(t, s.configureGuestSupervisor(t.Context(), cfg, build, readNS))
+		// Health and resize keep the original shared client across reloads.
+		informer := s.guestSupervisor.core
+		checkTrust := func(c clientset.Interface, want []byte) {
+			t.Helper()
+			rt := c.CoreV1().RESTClient().(*rest.RESTClient).Client.Transport
+			// Trigger the transport's CA refresh check without opening a connection.
+			req, err := http.NewRequest(http.MethodGet, "https:///missing-host", nil)
+			require.NoError(t, err)
+			_, err = rt.RoundTrip(req)
+			require.Error(t, err)
+			tls, err := utilnet.TLSClientConfig(rt)
+			require.NoError(t, err)
+			roots := x509.NewCertPool()
+			require.True(t, roots.AppendCertsFromPEM(want))
+			require.True(t, roots.Equal(tls.RootCAs))
+		}
+		checkTrust(informer, first)
+		require.NoError(t, os.WriteFile(path, second, 0600))
+		time.Sleep(10 * time.Minute)
+		checkTrust(informer, second)
+		require.NoError(t, s.configureGuestSupervisor(t.Context(), cfg, build, readNS))
+		checkTrust(s.guestSupervisor.core, second)
+	})
 }
 
 func testGuestCertificate(t *testing.T) []byte {

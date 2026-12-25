@@ -45,6 +45,7 @@ import (
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
@@ -112,7 +113,7 @@ func startGuestPolicySync(ctx context.Context, stop <-chan struct{}, policySync,
 // join the previous generation before starting workers with the new identity.
 func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer,
 	discover func(context.Context, clientset.Interface) (bool, error),
-	patch guestPVCPatcher, retry time.Duration) {
+	readNamespace func(context.Context) (string, error), patch guestPVCPatcher, retry time.Duration) {
 	log := logger.GetLogger(ctx)
 	lastFailure := ""
 	delay := retry
@@ -123,7 +124,7 @@ func runGuestPolicySync(ctx context.Context, syncer *metadataSyncInformer,
 		if err == nil && served {
 			var watcher *guestPolicySyncWatcher
 			var runCtx context.Context
-			watcher, runCtx, cancel, err = newGuestPolicySyncWatcher(ctx, syncer)
+			watcher, runCtx, cancel, err = newGuestPolicySyncWatcher(ctx, syncer, readNamespace)
 			if err == nil {
 				watcher.patchPVC = patch
 				err = watcher.run(runCtx, syncer.k8sInformerManager)
@@ -169,21 +170,25 @@ func guestPolicySyncVACServed(ctx context.Context, guest clientset.Interface) (b
 	return false, nil
 }
 
-func newGuestPolicySyncWatcher(ctx context.Context, syncer *metadataSyncInformer) (
+func newGuestPolicySyncWatcher(ctx context.Context, syncer *metadataSyncInformer,
+	readNamespace func(context.Context) (string, error)) (
 	*guestPolicySyncWatcher, context.Context, context.CancelFunc, error) {
-	runCtx, sv, cancel, err := syncer.beginGuestSync(ctx)
+	defer runtimeconfig.LockReload()()
+	sv, err := syncer.guestSupervisorLocked(ctx, readNamespace)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	cfg := sv.gc
 	items, ok := sv.cns.(client.WithWatch)
-	if !ok || sv.gc.TanzuKubernetesClusterName == "" || sv.gc.TanzuKubernetesClusterUID == "" {
-		cancel()
+	if !ok || cfg.TanzuKubernetesClusterName == "" || cfg.TanzuKubernetesClusterUID == "" {
 		return nil, nil, nil, errors.New("missing item watch client or guest cluster identity")
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	syncer.guestPolicySyncCancel = cancel
 	return &guestPolicySyncWatcher{
 		guest: syncer.guestClient, supervisor: sv.core, items: items,
-		namespace: sv.namespace, clusterName: sv.gc.TanzuKubernetesClusterName,
-		clusterUID: sv.gc.TanzuKubernetesClusterUID,
+		namespace: sv.namespace, clusterName: cfg.TanzuKubernetesClusterName,
+		clusterUID: cfg.TanzuKubernetesClusterUID,
 	}, runCtx, cancel, nil
 }
 

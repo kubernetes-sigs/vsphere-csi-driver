@@ -140,9 +140,9 @@ type metadataSyncInformer struct {
 	podLister         corelisters.PodLister
 	coCommonInterface commonco.COCommonInterface
 
-	// Guest clients and operations are protected by runtimeconfig.LockReload.
-	guestSupervisor *guestSupervisor
-	guestOperations map[context.Context]context.CancelFunc
+	// Publish the guest configuration and replace the watcher under runtimeconfig.LockReload.
+	guestSupervisor       *guestSupervisor
+	guestPolicySyncCancel context.CancelFunc
 	// fileVolumeClient is a controller-runtime client for reading FileVolume CRs
 	// (fvs.vcf.broadcom.com/v1alpha1). Initialized only when IsVsanFileVolumeServiceEnabled
 	// is true; nil otherwise.
@@ -167,7 +167,8 @@ type metadataSyncInformer struct {
 }
 
 // guestSupervisor pins the identity and clients for one configuration.
-// A reload replaces the whole instance, including its lazy snapshot cache.
+// Once the namespace is resolved under the reload lock, only the snapshot
+// cache can change. In-flight work retains its clients across a reload.
 type guestSupervisor struct {
 	gc         config.GCConfig
 	namespace  string

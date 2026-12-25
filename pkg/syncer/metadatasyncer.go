@@ -991,7 +991,7 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorGuest {
 		stopPolicySync := startGuestPolicySync(ctx, stopCh, IsCNSBatchRelocatePolicySyncEnabled,
 			IsVMPVCStoragePolicyMutabilityEnabled, func(ctx context.Context) {
-				runGuestPolicySync(ctx, metadataSyncer, guestPolicySyncVACServed,
+				runGuestPolicySync(ctx, metadataSyncer, guestPolicySyncVACServed, cnsconfig.GetSupervisorNamespace,
 					guestPVCPatchOnce(k8sClient.CoreV1().RESTClient()), common.DefaultFeatureEnablementCheckInterval)
 			})
 		defer stopPolicySync()
@@ -3175,65 +3175,56 @@ type guestSupervisorConnection struct {
 	burst                             int
 }
 
-// Called under the reload lock. The namespace file may be temporarily
-// unavailable at startup. Retry on first use and pin it until reload.
-func (s *metadataSyncInformer) currentGuestSupervisor(ctx context.Context) (*guestSupervisor, error) {
+// Resolve the namespace lazily so a missing provider file cannot block startup.
+func readSupervisorNamespace(ctx context.Context, read func(context.Context) (string, error)) (string, error) {
+	ns, err := read(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read Supervisor namespace: %w", err)
+	}
+	ns = strings.TrimSpace(ns)
+	if ns == "" {
+		return "", errors.New("empty Supervisor namespace")
+	}
+	return ns, nil
+}
+
+// Call with the reload lock held. Pin the namespace before returning the clients
+// to the first consumer. Subsequent changes must go through configuration reload.
+func (s *metadataSyncInformer) guestSupervisorLocked(ctx context.Context,
+	readNamespace func(context.Context) (string, error)) (*guestSupervisor, error) {
 	sv := s.guestSupervisor
 	if sv == nil {
 		return nil, errors.New("guest syncer has no Supervisor clients")
 	}
 	if sv.namespace == "" {
-		ns, err := cnsconfigGetSupervisorNamespace(ctx)
+		ns, err := readSupervisorNamespace(ctx, readNamespace)
 		if err != nil {
 			return nil, err
 		}
-		sv.namespace = strings.TrimSpace(ns)
-		if sv.namespace == "" {
-			return nil, errors.New("empty Supervisor namespace")
-		}
+		sv.namespace = ns
 	}
 	return sv, nil
 }
 
-// The volume health and resize informers bind to a Supervisor client and
-// namespace together at initialization.
-func (s *metadataSyncInformer) guestCoreClient(ctx context.Context) (clientset.Interface, string, error) {
+// Each operation uses the same identity and clients from its first read through
+// its last write. Release the lock before any API calls.
+func (s *metadataSyncInformer) guestSupervisorForSync(ctx context.Context) (*guestSupervisor, error) {
 	defer runtimeconfig.LockReload()()
-	sv, err := s.currentGuestSupervisor(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	return sv.core, sv.namespace, nil
+	return s.guestSupervisorLocked(ctx, cnsconfigGetSupervisorNamespace)
 }
 
-// beginGuestSync captures one generation under the reload lock. Release the
-// lock before any API calls. Reload cancels outstanding operations, even
-// when the policy sync watcher is disabled.
-func (s *metadataSyncInformer) beginGuestSync(ctx context.Context) (
-	context.Context, *guestSupervisor, context.CancelFunc, error) {
+func (s *metadataSyncInformer) isCurrentGuestSupervisor(sv *guestSupervisor) bool {
 	defer runtimeconfig.LockReload()()
-	sv, err := s.currentGuestSupervisor(ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	if s.guestOperations == nil {
-		s.guestOperations = make(map[context.Context]context.CancelFunc)
-	}
-	s.guestOperations[ctx] = cancel
-	return ctx, sv, func() {
-		cancel()
-		defer runtimeconfig.LockReload()()
-		delete(s.guestOperations, ctx)
-	}, nil
+	return s.guestSupervisor == sv
 }
 
 // Called at startup or under runtimeconfig.LockReload after both clients are ready.
+// Only the policy watcher needs to stop. Metadata and cleanup operations can finish.
 func (s *metadataSyncInformer) replaceGuestSupervisorClients(cfg *cnsconfig.Config, sv *guestSupervisor) {
-	for _, cancel := range s.guestOperations {
-		cancel()
+	if s.guestPolicySyncCancel != nil {
+		s.guestPolicySyncCancel()
+		s.guestPolicySyncCancel = nil
 	}
-	clear(s.guestOperations)
 	sv.gc = cfg.GC
 	s.guestSupervisor = sv
 	s.configInfo.SetCfg(cfg)
@@ -3256,26 +3247,21 @@ func (s *metadataSyncInformer) configureGuestSupervisor(ctx context.Context, cfg
 		host: rc.Host, tokenFile: rc.BearerTokenFile, caFile: rc.CAFile, caBundle: string(tls.CAData),
 		qps: rc.QPS, burst: rc.Burst,
 	}
-	namespace, nsErr := readNamespace(ctx)
-	namespace = strings.TrimSpace(namespace)
-	if nsErr != nil || namespace == "" {
-		if s.guestSupervisor != nil && s.guestSupervisor.namespace != "" {
-			if nsErr != nil {
-				return fmt.Errorf("read Supervisor namespace: %w", nsErr)
-			}
-			return errors.New("empty Supervisor namespace")
+	var namespace string
+	prev := s.guestSupervisor
+	if prev != nil && prev.namespace != "" {
+		var err error
+		namespace, err = readSupervisorNamespace(ctx, readNamespace)
+		if err != nil {
+			return err
 		}
-		namespace = ""
 	}
-	if prev := s.guestSupervisor; prev != nil && conn.tokenFile != "" && prev.connection == conn &&
+	if prev != nil && conn.tokenFile != "" && prev.connection == conn &&
 		cfg.GC == prev.gc && namespace == prev.namespace {
 		s.configInfo.SetCfg(cfg)
 		return nil
 	}
-	// Lazy clients must use the same CA as the core and CNS clients even
-	// when the mounted file rotates before their first use.
-	rc = restclient.CopyConfig(rc)
-	rc.CAData = tls.CAData
+	// Keep the file-backed CA and token so long-lived informers can refresh both.
 	cns, err := k8s.NewClientForGroup(ctx, rc, cnsoperatorv1alpha1.GroupName)
 	if err != nil {
 		return fmt.Errorf("create Supervisor CNS client: %w", err)
@@ -3812,15 +3798,13 @@ func pvAdded(obj interface{}, metadataSyncer *metadataSyncInformer) {
 	if pv.Spec.CSI.VolumeAttributes[common.VolumeContextAttributeLinkedCloneVolumeSnapshotSourceUID] == "" {
 		return
 	}
-	opCtx, sv, finish, err := metadataSyncer.beginGuestSync(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Warnf("PVAdded: cannot verify fallback for PV %s: %v", pv.Name, err)
 		// Still protect the source snapshot locally when fallback can't be verified.
-		opCtx, sv = ctx, &guestSupervisor{}
-	} else {
-		defer finish()
+		sv = &guestSupervisor{}
 	}
-	if err := protectGuestLinkedCloneSnapshot(opCtx, metadataSyncer.guestClient, sv.core, sv.namespace, pv); err != nil {
+	if err := protectGuestLinkedCloneSnapshot(ctx, metadataSyncer.guestClient, sv.core, sv.namespace, pv); err != nil {
 		log.Warnf("PVAdded: %v", err)
 	}
 }
@@ -4894,23 +4878,23 @@ func initVolumeHealthReconciler(ctx context.Context, tkgKubeClient clientset.Int
 	s *metadataSyncInformer) error {
 	log := logger.GetLogger(ctx)
 	// Get the supervisor namespace in which the guest cluster is deployed.
-	svcKubeClient, supervisorNamespace, err := s.guestCoreClient(ctx)
+	sv, err := s.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
 		return err
 	}
-	log.Infof("supervisorNamespace %s", supervisorNamespace)
+	log.Infof("supervisorNamespace %s", sv.namespace)
 	log.Infof("initVolumeHealthReconciler is triggered")
 	tkgInformerFactory := informers.NewSharedInformerFactory(tkgKubeClient, volumeHealthResyncPeriod)
-	svcInformerFactory := informers.NewSharedInformerFactoryWithOptions(svcKubeClient,
-		volumeHealthResyncPeriod, informers.WithNamespace(supervisorNamespace))
+	svcInformerFactory := informers.NewSharedInformerFactoryWithOptions(sv.core,
+		volumeHealthResyncPeriod, informers.WithNamespace(sv.namespace))
 	stopCh := make(chan struct{})
 	defer close(stopCh)
-	rc, err := NewVolumeHealthReconciler(tkgKubeClient, svcKubeClient, volumeHealthResyncPeriod,
+	rc, err := NewVolumeHealthReconciler(tkgKubeClient, sv.core, volumeHealthResyncPeriod,
 		tkgInformerFactory, svcInformerFactory,
 		workqueue.NewTypedItemExponentialFailureRateLimiter[any](volumeHealthRetryIntervalStart,
 			volumeHealthRetryIntervalMax),
-		supervisorNamespace, stopCh,
+		sv.namespace, stopCh,
 	)
 	if err != nil {
 		return err
@@ -4922,7 +4906,7 @@ func initVolumeHealthReconciler(ctx context.Context, tkgKubeClient clientset.Int
 func initResizeReconciler(ctx context.Context, tkgClient clientset.Interface,
 	s *metadataSyncInformer) error {
 	log := logger.GetLogger(ctx)
-	supervisorClient, supervisorNamespace, err := s.guestCoreClient(ctx)
+	sv, err := s.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("resize: could not get supervisor namespace in which Tanzu Kubernetes Grid was deployed. "+
 			"Resize reconciler is not running for err: %v", err)
@@ -4935,7 +4919,7 @@ func initResizeReconciler(ctx context.Context, tkgClient clientset.Interface,
 	// https://github.com/kubernetes-sigs/vsphere-csi-driver/issues/585
 	informerFactory := informers.NewSharedInformerFactory(tkgClient, resizeResyncPeriod)
 
-	rc, err := newResizeReconciler(tkgClient, supervisorClient, supervisorNamespace,
+	rc, err := newResizeReconciler(tkgClient, sv.core, sv.namespace,
 		resizeResyncPeriod, informerFactory, workqueue.NewTypedItemExponentialFailureRateLimiter[any](
 			resizeRetryIntervalStart, resizeRetryIntervalMax), stopCh)
 	if err != nil {

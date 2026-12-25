@@ -18,6 +18,7 @@ package syncer
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http/httptest"
@@ -35,9 +36,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -46,6 +50,8 @@ import (
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	policy "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumepolicysync/v1alpha1"
 	crdconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/config"
+	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/admissionhandler"
@@ -168,6 +174,59 @@ func TestGuestPolicySyncAPIServer(t *testing.T) {
 	_, indexed, err := f.w.itemIndexer.GetByKey(client.ObjectKeyFromObject(other).String())
 	require.NoError(t, err)
 	require.False(t, indexed)
+
+	t.Run("guest ownership across reload", func(t *testing.T) {
+		f.testGuestOwnershipReload(t, cfg, core)
+	})
+}
+
+func (f *guestPolicySyncFixture) testGuestOwnershipReload(t *testing.T, cfg *rest.Config, core clientset.Interface) {
+	ctx := t.Context()
+	s := newGuestNFSTestSyncer(t, []*corev1.PersistentVolume{f.pv}, []*corev1.PersistentVolumeClaim{f.pvc}, nil)
+	s.coCommonInterface = newTestCOInterface(t, nil)
+	require.NoError(t, s.coCommonInterface.EnableFSS(ctx, common.ImprovedVolumeVisibility))
+	require.NoError(t, s.coCommonInterface.EnableFSS(ctx, common.SVPVCSnapshotProtectionFinalizer))
+	require.NoError(t, s.coCommonInterface.EnableFSS(ctx, common.SVPVCSnapshotFinalizerClusterDeletionCleanup))
+	gc := cnsconfig.GCConfig{TanzuKubernetesClusterName: "vks", TanzuKubernetesClusterUID: "old-uid",
+		ClusterDistribution: "TKGService"}
+	oldCore := kubefake.NewClientset(f.backing)
+	old := &guestSupervisor{core: oldCore, namespace: f.backing.Namespace, restConfig: cfg}
+	s.replaceGuestSupervisorClients(&cnsconfig.Config{GC: gc}, old)
+	next := &guestSupervisor{core: core, namespace: f.backing.Namespace, restConfig: cfg}
+	gc.TanzuKubernetesClusterUID = "new-uid"
+	// Change identity during the GET. Both generations can patch the same live PVC.
+	oldCore.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		defer runtimeconfig.LockReload()()
+		s.replaceGuestSupervisorClients(&cnsconfig.Config{GC: gc}, next)
+		return false, nil, nil
+	})
+	claims := core.CoreV1().PersistentVolumeClaims(f.backing.Namespace)
+	require.NoError(t, setGuestClusterDetailsOnSupervisorPVC(ctx, s, old))
+	require.Same(t, next, s.guestSupervisor)
+	pvc, err := claims.Get(ctx, f.backing.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, pvc.Labels, "vks/TKGService")
+	require.NotContains(t, pvc.Annotations, common.AnnKeyGuestClusterPvc)
+	require.Contains(t, pvc.Finalizers, cns.CNSVolumeFinalizer)
+
+	for range 2 {
+		require.NoError(t, setGuestClusterDetailsOnSupervisorPVC(ctx, s, next))
+		pvc, err = claims.Get(ctx, f.backing.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, "new-uid", pvc.Labels["vks/TKGService"])
+		var annotation map[string]string
+		require.NoError(t, json.Unmarshal([]byte(pvc.Annotations[common.AnnKeyGuestClusterPvc]), &annotation))
+		require.Equal(t, "new-uid", annotation[common.GuestClusterAnnotKeyClusterID])
+	}
+
+	// A delayed read from the current client must not overwrite a newer PVC.
+	stale := &guestSupervisor{core: kubefake.NewClientset(f.backing), namespace: f.backing.Namespace, restConfig: cfg}
+	gc.TanzuKubernetesClusterUID = "stale-uid"
+	s.replaceGuestSupervisorClients(&cnsconfig.Config{GC: gc}, stale)
+	require.NoError(t, setGuestClusterDetailsOnSupervisorPVC(ctx, s, stale))
+	after, err := claims.Get(ctx, f.backing.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, pvc.ResourceVersion, after.ResourceVersion)
 }
 
 // Check the error as serialized by the API server and decoded by client-go.

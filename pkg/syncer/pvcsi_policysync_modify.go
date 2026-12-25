@@ -315,8 +315,21 @@ func guestPVCPatchOnce(api restclient.Interface) guestPVCPatcher {
 	return func(ctx context.Context, pvc *corev1.PersistentVolumeClaim, data []byte) (
 		*corev1.PersistentVolumeClaim, error) {
 		updated := &corev1.PersistentVolumeClaim{}
-		err := api.Patch(types.MergePatchType).Namespace(pvc.Namespace).Resource("persistentvolumeclaims").
-			Name(pvc.Name).MaxRetries(0).Body(data).Do(ctx).Into(updated)
+		result := api.Patch(types.MergePatchType).Namespace(pvc.Namespace).Resource("persistentvolumeclaims").
+			Name(pvc.Name).MaxRetries(0).Body(data).Do(ctx)
+		err := result.Into(updated)
+		// Into prefers a structured Status over the raw HTTP error, which carries
+		// Retry-After. Preserve the longer delay without losing the API reason.
+		if status, ok := errors.AsType[*apierrors.StatusError](err); ok {
+			_, rawErr := result.Raw()
+			if seconds, _ := apierrors.SuggestsClientDelay(rawErr); seconds > 0 {
+				if status.ErrStatus.Details == nil {
+					status.ErrStatus.Details = &metav1.StatusDetails{}
+				}
+				details := status.ErrStatus.Details
+				details.RetryAfterSeconds = max(details.RetryAfterSeconds, int32(seconds))
+			}
+		}
 		return updated, err
 	}
 }
