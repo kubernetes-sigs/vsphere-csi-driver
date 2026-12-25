@@ -109,6 +109,13 @@ spec:
                     the last update operation on CNS for the given volume. Error message
                     will be empty if no error was encountered.
                   properties:
+                    appliedmetadatahash:
+                      description: AppliedMetadataHash is the fingerprint of the
+                        metadata that was last applied on CNS for this volume. CNS
+                        Operator skips the update on CNS when the metadata to be
+                        applied has the same fingerprint. This field must only be
+                        set by the CNS Operator.
+                      type: string
                     errormessage:
                       type: string
                     updated:
