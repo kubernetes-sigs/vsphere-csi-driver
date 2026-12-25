@@ -24,8 +24,11 @@ import (
 	"go.uber.org/zap"
 	storagev1 "k8s.io/api/storage/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -50,8 +53,31 @@ func AddToManager(ctx context.Context, mgr manager.Manager, opts ctrlcommoon.Opt
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&storagev1.StorageClass{}).
+		For(&storagev1.StorageClass{}, builder.WithPredicates(storagePolicyChanged())).
 		Complete(r)
+}
+
+// storagePolicyChanged lets create, delete and generic events through, and update events only when
+// the storage policy the StorageClass refers to changed. Encryption support is derived solely from
+// that policy, so reconciling on other updates (annotations written by other controllers, status
+// churn) only costs a ConfigMap read and a PBM call per event (UBMCNS-2939).
+// Periodic resyncs are also let through. They look like an update where the object did not change
+// (same ResourceVersion) and are the only periodic re-check of the policy's encryption support in
+// vCenter, which can change without any StorageClass change.
+func storagePolicyChanged() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSC, okOld := e.ObjectOld.(*storagev1.StorageClass)
+			newSC, okNew := e.ObjectNew.(*storagev1.StorageClass)
+			if !okOld || !okNew {
+				return true
+			}
+			if oldSC.ResourceVersion == newSC.ResourceVersion {
+				return true
+			}
+			return crypto.GetStoragePolicyID(oldSC) != crypto.GetStoragePolicyID(newSC)
+		},
+	}
 }
 
 type reconciler struct {

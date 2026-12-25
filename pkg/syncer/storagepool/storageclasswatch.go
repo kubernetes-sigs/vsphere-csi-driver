@@ -19,7 +19,6 @@ package storagepool
 import (
 	"context"
 	"os"
-	"reflect"
 	"strings"
 
 	"github.com/vmware/govmomi/vim25/soap"
@@ -37,9 +36,13 @@ import (
 // StorageClassWatch keeps state to watch storage classes and keep
 // an in-memory cache of datastore / storage pool accessibility.
 type StorageClassWatch struct {
-	scWatch        watch.Interface
-	clientset      *kubernetes.Clientset
-	vc             *cnsvsphere.VirtualCenter
+	scWatch   watch.Interface
+	clientset *kubernetes.Clientset
+	vc        *cnsvsphere.VirtualCenter
+	// policyToScMap maps storage policy ID -> StorageClass name -> StorageClass. The cache is only
+	// refreshed when a StorageClass is added, deleted or its storage policy changes, so the stored
+	// objects can be stale in every other field (annotations, labels, ...). Only use it to look up
+	// names and policy IDs. Read anything else from the API server.
 	policyToScMap  map[string]map[string]*storagev1.StorageClass
 	isHostLocalMap map[string]bool
 	spController   *SpController
@@ -178,12 +181,15 @@ func (w *StorageClassWatch) needsRefreshStorageClassCache(ctx context.Context, s
 		return false
 	}
 	// Lookup StorageClass from our cache.
-	cachedSc, found := w.policyToScMap[thisStoragePolicyID][sc.Name]
+	_, found := w.policyToScMap[thisStoragePolicyID][sc.Name]
 	switch eventType {
 	case watch.Added, watch.Modified:
-		// Need to refresh our cache if this StorageClass is missing or anything
-		// has changed in it.
-		if !found || !reflect.DeepEqual(sc, cachedSc) {
+		// Need to refresh our cache if this StorageClass is missing. The cache is keyed by policy ID,
+		// so a StorageClass whose storage policy changed is not found under its new policy ID and
+		// is covered by this check too. Comparing the whole object would also fire on metadata-only
+		// changes such as annotations, including the StoragePoolTypeHint annotation this controller
+		// writes itself, which turns every write into another full reconcile (UBMCNS-2939).
+		if !found {
 			log.Infof("StorageClassWatch cache refresh due to %s", sc.Name)
 			return true
 		}

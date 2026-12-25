@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -581,6 +583,11 @@ func (state *intendedState) createStoragePool(ctx context.Context, c client.Clie
 
 func (state *intendedState) updateStoragePool(ctx context.Context, c client.Client,
 	sp v1alpha1.StoragePool) (*v1alpha1.StoragePool, error) {
+	original := sp.DeepCopy()
+	// The generated DeepCopy of StoragePoolSpec does not copy the Parameters map, so copy it here.
+	// Otherwise the changes made to sp below would also show up in original and a changed
+	// datastoreUrl would be treated as no change.
+	original.Spec.Parameters = maps.Clone(sp.Spec.Parameters)
 	if sp.Spec.Parameters == nil {
 		sp.Spec.Parameters = make(map[string]string)
 	}
@@ -598,6 +605,16 @@ func (state *intendedState) updateStoragePool(ctx context.Context, c client.Clie
 	sp.Status.AccessibleNodes = state.nodes
 	sp.Status.CompatibleStorageClasses = state.compatSC
 	sp.Status.Error = state.getStoragePoolError()
+
+	// Skip the write when nothing changed. A no-op Update does not change the object, but the API
+	// server still audits it, and this runs on every reconcile (UBMCNS-2939). This function only
+	// sets spec.parameters, labels and status and never touches annotations, so those are the
+	// only fields compared here.
+	if apiequality.Semantic.DeepEqual(original.Spec, sp.Spec) &&
+		apiequality.Semantic.DeepEqual(original.Status, sp.Status) &&
+		apiequality.Semantic.DeepEqual(original.Labels, sp.Labels) {
+		return &sp, nil
+	}
 
 	err := c.Update(ctx, &sp)
 	return &sp, err
