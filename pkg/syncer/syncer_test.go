@@ -18,6 +18,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/google/uuid"
+	promclient "github.com/prometheus/client_golang/prometheus"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -1252,4 +1254,44 @@ func runTestCsiFullSync_WorkloadCluster(t *testing.T) {
 	}
 
 	t.Logf("CsiFullSync completed successfully for WORKLOAD cluster")
+
+	// A full sync that fails must be recorded as a failure in the metric. The client error
+	// is returned from an inner scope of CsiFullSync, which declares its own err.
+	errClient := errors.New("failed to create kubernetes client")
+	k8sNewClient = func(ctx context.Context) (clientset.Interface, error) {
+		return nil, errClient
+	}
+	passBefore := fullSyncMetricCount(t, prometheus.PrometheusPassStatus)
+	failBefore := fullSyncMetricCount(t, prometheus.PrometheusFailStatus)
+	if err := CsiFullSync(ctx, workloadMetadataSyncer, virtualCenter.Config.Host); !errors.Is(err, errClient) {
+		t.Fatalf("expected CsiFullSync to return %v, got %v", errClient, err)
+	}
+	if got := fullSyncMetricCount(t, prometheus.PrometheusFailStatus) - failBefore; got != 1 {
+		t.Errorf("expected 1 full sync recorded as failed, got %d", got)
+	}
+	if got := fullSyncMetricCount(t, prometheus.PrometheusPassStatus) - passBefore; got != 0 {
+		t.Errorf("expected no full sync recorded as passed, got %d", got)
+	}
+}
+
+// fullSyncMetricCount returns how many full syncs the metric has recorded with the given status.
+func fullSyncMetricCount(t *testing.T, status string) uint64 {
+	t.Helper()
+	families, err := promclient.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "vsphere_full_sync_ops_histogram" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "status" && label.GetValue() == status {
+					return metric.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
 }

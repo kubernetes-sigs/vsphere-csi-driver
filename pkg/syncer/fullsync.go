@@ -81,12 +81,14 @@ var queryVolumeByIDFn = common.QueryVolumeByID
 
 // CsiFullSync reconciles volume metadata on a vanilla k8s cluster with volume
 // metadata on CNS.
-func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc commontypes.FQDN) error {
+//
+// The result is named so that the deferred metric observer sees the error of
+// every return, including returns of an err declared in an inner scope.
+func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc commontypes.FQDN) (err error) {
 	log := logger.GetLogger(ctx)
 	log.Infof("FullSync for VC %s: start", vc)
 	fullSyncStartTime := time.Now()
 	var migrationFeatureStateForFullSync bool
-	var err error
 	// Fetch CSI migration feature state, before performing full sync operations.
 	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorVanilla {
 		if len(metadataSyncer.configInfo.GetCfg().VirtualCenter) == 1 {
