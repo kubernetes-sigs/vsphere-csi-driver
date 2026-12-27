@@ -19,6 +19,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"regexp"
@@ -185,9 +186,7 @@ func GetVolumeMigrationService(ctx context.Context, volumeManager *cnsvolume.Man
 					},
 					DeleteFunc: func(obj interface{}) {
 						log.Debugf("received delete event for VolumeMigration CR!")
-						var volumeMigrationObject migrationv1alpha1.CnsVSphereVolumeMigration
-						err := runtime.DefaultUnstructuredConverter.FromUnstructured(
-							obj.(*unstructured.Unstructured).Object, &volumeMigrationObject)
+						volumeMigrationObject, err := volumeMigrationFromDeleteEvent(obj)
 						if err != nil {
 							log.Errorf("failed to cast object to volumeMigrationObject. err: %v", err)
 							return
@@ -215,6 +214,24 @@ func GetVolumeMigrationService(ctx context.Context, volumeManager *cnsvolume.Man
 		volumeMigrationInstanceLock.RUnlock()
 	}
 	return volumeMigrationInstance, nil
+}
+
+// volumeMigrationFromDeleteEvent converts the object of an informer delete event. When the
+// watch misses a delete, the informer passes the last known object wrapped in a
+// cache.DeletedFinalStateUnknown instead of the *unstructured.Unstructured itself.
+func volumeMigrationFromDeleteEvent(obj interface{}) (*migrationv1alpha1.CnsVSphereVolumeMigration, error) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil, fmt.Errorf("unexpected object of type %T", obj)
+	}
+	var volumeMigrationObject migrationv1alpha1.CnsVSphereVolumeMigration
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &volumeMigrationObject); err != nil {
+		return nil, err
+	}
+	return &volumeMigrationObject, nil
 }
 
 // GetVolumeID returns VolumeID for a given VolumeSpec.
