@@ -933,7 +933,11 @@ func TestExpandFileVolumeViaFVS_Success(t *testing.T) {
 		newGiB     = int64(5)
 	)
 	existing := &fvv1alpha1.FileVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: fvName, Namespace: instanceNS},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        fvName,
+			Namespace:   instanceNS,
+			Annotations: map[string]string{fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI},
+		},
 		Spec: fvv1alpha1.FileVolumeSpec{
 			Size: *resource.NewQuantity(oldGiB<<30, resource.BinarySI),
 		},
@@ -976,6 +980,7 @@ func TestExpandFileVolumeViaFVS_Success(t *testing.T) {
 		ctrlclient.ObjectKey{Namespace: instanceNS, Name: fvName}, cur))
 	require.Equal(t, desiredBytes, cur.Spec.Size.Value(),
 		"FileVolume spec.size should have been bumped to the requested capacity")
+	require.Equal(t, existing.Annotations, cur.Annotations, "expansion must not change the annotations")
 }
 
 // TestExpandFileVolumeViaFVS_Idempotent: spec.size is already at or above the requested size and
@@ -1908,4 +1913,26 @@ func TestCreateFileVolumeViaFVS_SkipsUnhealthyInstance(t *testing.T) {
 		testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Failed"},
 		testInstanceNamespace{multiFVSInstanceB, multiFVSVPCPath, "Ready"})
 	require.Equal(t, map[string]int{multiFVSInstanceB: 20}, createFileVolumesAndCount(t, c, 20))
+}
+
+// TestCreateFileVolumeViaFVS_SetsCreatedByAnnotation verifies the CSI side of the FileVolume contract: the
+// object sent in the Create call already carries created-by=csi, and it is named after the bare PVC UID.
+func TestCreateFileVolumeViaFVS_SetsCreatedByAnnotation(t *testing.T) {
+	c := newMultiInstanceTestController(t, testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+	var created []*fvv1alpha1.FileVolume
+	c.fileVolumeClient = interceptor.NewClient(c.fileVolumeClient.(ctrlclient.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object,
+			opts ...ctrlclient.CreateOption) error {
+			created = append(created, obj.(*fvv1alpha1.FileVolume).DeepCopy())
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+
+	createFileVolumesAndCount(t, c, 1)
+
+	const pvcUID = "cccccccc-cccc-cccc-cccc-000000000000"
+	require.Len(t, created, 1)
+	require.Equal(t, "csi", created[0].Annotations["fvs.vcf.broadcom.com/created-by"])
+	require.Equal(t, pvcUID, created[0].Name)
+	require.Equal(t, pvcUID, created[0].Spec.PvcUID)
 }

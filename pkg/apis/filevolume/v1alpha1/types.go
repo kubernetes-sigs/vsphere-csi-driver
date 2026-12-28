@@ -42,6 +42,15 @@ const (
 	FileVolumeProtocolNFSv41 FileVolumeProtocol = "nfs4.1"
 )
 
+const (
+	// AnnotationCreatedBy identifies the component that created a FileVolume. It is set in the initial
+	// Create call and is immutable afterwards. On a FileVolume without it, clients manage snapshots.
+	AnnotationCreatedBy = "fvs.vcf.broadcom.com/created-by"
+	// CreatedByCSI is the only valid value of AnnotationCreatedBy: the volume was created by the CSI
+	// driver, and its snapshots are managed only through CSI.
+	CreatedByCSI = "csi"
+)
+
 // FileVolumeSpec defines the desired state of FileVolume.
 type FileVolumeSpec struct {
 	// *Required*

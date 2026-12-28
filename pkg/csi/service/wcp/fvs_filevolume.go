@@ -458,6 +458,10 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      fvName,
 				Namespace: targetNS,
+				Annotations: map[string]string{
+					// Must be part of the initial Create: it is immutable once the CR exists.
+					fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI,
+				},
 			},
 			Spec: fvv1alpha1.FileVolumeSpec{
 				PvcUID:    pvcUID,
