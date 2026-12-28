@@ -19,6 +19,7 @@ package wcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1761,4 +1762,150 @@ func TestReservedFVSStorageClassGuard(t *testing.T) {
 		require.True(t, isVsanFileServicePolicyStorageClass(sc),
 			"sc=%s: reserved-SC predicate must remain true so the guard rejects rather than falling through", sc)
 	}
+}
+
+const (
+	multiFVSConsumerNS = "pvc-ns"
+	multiFVSInstanceA  = "inst-ns-a"
+	multiFVSInstanceB  = "inst-ns-b"
+	multiFVSVPCPath    = "/orgs/default/projects/default/vpcs/same-vpc"
+)
+
+// testInstanceNamespace describes one FVS instance namespace in the multi-instance fixture. An empty
+// vpcPath leaves the namespace without the VPC network config annotation.
+type testInstanceNamespace struct {
+	name        string
+	vpcPath     string
+	healthState string
+}
+
+// newMultiInstanceTestController builds a consumer namespace on multiFVSVPCPath and the supplied FVS
+// instance namespaces, all in zone-a. FileVolumes created through it become Ready immediately.
+func newMultiInstanceTestController(t *testing.T, instances ...testInstanceNamespace) *controller {
+	t.Helper()
+	const consumerVPCConfig = multiFVSConsumerNS + "-vpc-config"
+	nsObjs := []runtime.Object{
+		&v1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:        multiFVSConsumerNS,
+			Annotations: map[string]string{AnnotationVPCNetworkConfig: consumerVPCConfig},
+		}},
+	}
+	dynObjs := []runtime.Object{testVPCNetworkConfigurationCR(consumerVPCConfig, multiFVSVPCPath)}
+	for _, inst := range instances {
+		ns := &v1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:   inst.name,
+			Labels: map[string]string{NamespaceLabelFVSInstance: "true"},
+		}}
+		if inst.vpcPath != "" {
+			vpcConfig := inst.name + "-vpc-config"
+			ns.Annotations = map[string]string{AnnotationVPCNetworkConfig: vpcConfig}
+			dynObjs = append(dynObjs, testVPCNetworkConfigurationCR(vpcConfig, inst.vpcPath))
+		}
+		nsObjs = append(nsObjs, ns)
+		dynObjs = append(dynObjs, fvsObj("fvs", inst.name, inst.healthState, "True"))
+	}
+
+	origZones := fvsZonesForNamespace
+	t.Cleanup(func() { fvsZonesForNamespace = origZones })
+	fvsZonesForNamespace = func(string) map[string]struct{} {
+		return map[string]struct{}{"zone-a": {}}
+	}
+
+	base := ctrlfake.NewClientBuilder().WithScheme(newFileVolumeSchemeForTest(t)).Build()
+	fvClient := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object,
+			opts ...ctrlclient.CreateOption) error {
+			if fv, ok := obj.(*fvv1alpha1.FileVolume); ok {
+				fv.Status = fvv1alpha1.FileVolumeStatus{
+					Phase:      fvv1alpha1.FileVolumePhaseReady,
+					ExportPath: "/export/" + fv.Name,
+					Endpoint:   "10.0.0.10",
+				}
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+
+	k8s := k8sfake.NewClientset(nsObjs...)
+	return &controller{
+		k8sClient:        k8s,
+		dynamicClient:    newTestDynamicClient(t, dynObjs...),
+		namespaceLister:  testNamespaceLister(t, k8s),
+		fileVolumeClient: fvClient,
+	}
+}
+
+// createFileVolumesAndCount provisions count volumes and returns how many FileVolume CRs each
+// instance namespace received.
+func createFileVolumesAndCount(t *testing.T, c *controller, count int) map[string]int {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < count; i++ {
+		_, _, err := c.createFileVolumeViaFVS(ctx, &csi.CreateVolumeRequest{
+			Name: fmt.Sprintf("pvc-cccccccc-cccc-cccc-cccc-%012d", i),
+			Parameters: map[string]string{
+				common.AttributePvcNamespace: multiFVSConsumerNS,
+				common.AttributePvcName:      fmt.Sprintf("rwx-pvc-%d", i),
+			},
+			AccessibilityRequirements: &csi.TopologyRequirement{
+				Preferred: []*csi.Topology{{Segments: map[string]string{v1.LabelTopologyZone: "zone-a"}}},
+			},
+		})
+		require.NoError(t, err)
+	}
+	fvs := &fvv1alpha1.FileVolumeList{}
+	require.NoError(t, c.fileVolumeClient.List(ctx, fvs))
+	require.Len(t, fvs.Items, count)
+	perNamespace := map[string]int{}
+	for i := range fvs.Items {
+		perNamespace[fvs.Items[i].Namespace]++
+	}
+	return perNamespace
+}
+
+// TestListFVSCandidateInstanceNamespaces_MultipleInstances verifies which of two FVS instance
+// namespaces are eligible for a consumer namespace, based on their VPC configuration.
+func TestListFVSCandidateInstanceNamespaces_MultipleInstances(t *testing.T) {
+	tests := []struct {
+		name       string
+		secondPath string
+		want       []string
+	}{
+		{"same VPC: both eligible", multiFVSVPCPath, []string{multiFVSInstanceA, multiFVSInstanceB}},
+		{"different VPC: second skipped", "/orgs/default/projects/default/vpcs/other-vpc",
+			[]string{multiFVSInstanceA}},
+		{"no VPC annotation: second skipped", "", []string{multiFVSInstanceA}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newMultiInstanceTestController(t,
+				testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"},
+				testInstanceNamespace{multiFVSInstanceB, tt.secondPath, "Ready"})
+			got, err := c.listFVSCandidateInstanceNamespaces(context.Background(), multiFVSConsumerNS,
+				[]string{"zone-a"})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.want, got)
+		})
+	}
+}
+
+// TestCreateFileVolumeViaFVS_SpreadsAcrossHealthyInstances verifies that volumes do not all land on one
+// instance when two are eligible. Selection is random, so only non-emptiness is asserted: the chance of
+// 50 volumes all choosing the same instance is 2^-49.
+func TestCreateFileVolumeViaFVS_SpreadsAcrossHealthyInstances(t *testing.T) {
+	c := newMultiInstanceTestController(t,
+		testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"},
+		testInstanceNamespace{multiFVSInstanceB, multiFVSVPCPath, "Ready"})
+	got := createFileVolumesAndCount(t, c, 50)
+	require.NotZero(t, got[multiFVSInstanceA], "distribution: %v", got)
+	require.NotZero(t, got[multiFVSInstanceB], "distribution: %v", got)
+}
+
+// TestCreateFileVolumeViaFVS_SkipsUnhealthyInstance verifies that every volume goes to the healthy
+// instance when the other eligible instance is not Ready.
+func TestCreateFileVolumeViaFVS_SkipsUnhealthyInstance(t *testing.T) {
+	c := newMultiInstanceTestController(t,
+		testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Failed"},
+		testInstanceNamespace{multiFVSInstanceB, multiFVSVPCPath, "Ready"})
+	require.Equal(t, map[string]int{multiFVSInstanceB: 20}, createFileVolumesAndCount(t, c, 20))
 }
