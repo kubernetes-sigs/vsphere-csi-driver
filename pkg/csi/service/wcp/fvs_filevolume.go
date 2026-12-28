@@ -184,7 +184,7 @@ func (c *controller) listFVSCandidateInstanceNamespaces(ctx context.Context, pvc
 		}
 		crName := ns.Annotations[AnnotationVPCNetworkConfig]
 		if crName == "" {
-			log.Debugf("listFVSCandidateInstanceNamespaces: skipping namespace %q: missing %q annotation",
+			log.Infof("listFVSCandidateInstanceNamespaces: skipping namespace %q: missing %q annotation",
 				ns.Name, AnnotationVPCNetworkConfig)
 			continue
 		}
@@ -194,6 +194,9 @@ func (c *controller) listFVSCandidateInstanceNamespaces(ctx context.Context, pvc
 		}
 		nsVPCPath := vpcPathFromVPCNetworkConfiguration(cr)
 		if nsVPCPath != vpcPath {
+			log.Infof("listFVSCandidateInstanceNamespaces: skipping namespace %q: VPC path %q "+
+				"(VPCNetworkConfiguration %q) does not match consumer VPC path %q",
+				ns.Name, nsVPCPath, crName, vpcPath)
 			continue
 		}
 		log.Infof("listFVSCandidateInstanceNamespaces: namespace %q matches consumer VPC path %q "+
@@ -434,7 +437,7 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 		})
 		for _, ns := range candidateNamespaces {
 			if svcErr := c.instanceNamespaceHasReadyFileVolumeService(ctx, ns); svcErr != nil {
-				log.Debugf("skipping instance namespace %q for FileVolume create: %v", ns, svcErr)
+				log.Infof("skipping instance namespace %q for FileVolume create: %v", ns, svcErr)
 				continue
 			}
 			targetNS = ns
@@ -444,6 +447,8 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.FailedPrecondition,
 				"no instance namespace with a healthy FileVolumeService for requested zones %v", requestedZones)
 		}
+		log.Infof("selected FVS instance namespace %q for PVC %s/%s from candidates %v",
+			targetNS, pvcNamespace, pvcName, candidateNamespaces)
 
 		fvTyped := &fvv1alpha1.FileVolume{
 			TypeMeta: metav1.TypeMeta{
