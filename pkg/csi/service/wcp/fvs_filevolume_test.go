@@ -2011,3 +2011,38 @@ func TestCreateFileVolumeViaFVS_PVCUnavailable(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateFileVolumeViaFVS_RetryRefreshesAnnotations verifies that a retried request updates the annotations of
+// the FileVolume made by an earlier one, because the syncer does not handle PVCs that are not Bound yet. The
+// request must still succeed when the PVC is gone, so that the provisioner can clean up the volume.
+func TestCreateFileVolumeViaFVS_RetryRefreshesAnnotations(t *testing.T) {
+	const pvcUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	ctx := context.Background()
+	c := newMultiInstanceTestController(t, testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+	createConsumerPVC(t, c, "rwx-pvc", pvcUID, map[string]string{"fvs.vcf.broadcom.com/test": "wrong"})
+	pvcs := c.k8sClient.CoreV1().PersistentVolumeClaims(multiFVSConsumerNS)
+	want := map[string]string{
+		"fvs.vcf.broadcom.com/test":                     "right",
+		"fvs.vcf.broadcom.com/created-by":               "csi",
+		"csi.vsphere.volume/propagated-fvs-annotations": "fvs.vcf.broadcom.com/test",
+	}
+	createAndGetAnnotations := func() map[string]string {
+		_, _, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest("rwx-pvc", pvcUID))
+		require.NoError(t, err)
+		fv := &fvv1alpha1.FileVolume{}
+		require.NoError(t, c.fileVolumeClient.Get(ctx,
+			ctrlclient.ObjectKey{Namespace: multiFVSInstanceA, Name: pvcUID}, fv))
+		return fv.Annotations
+	}
+	require.Equal(t, "wrong", createAndGetAnnotations()["fvs.vcf.broadcom.com/test"])
+
+	pvc, err := pvcs.Get(ctx, "rwx-pvc", metav1.GetOptions{})
+	require.NoError(t, err)
+	pvc.Annotations["fvs.vcf.broadcom.com/test"] = "right"
+	_, err = pvcs.Update(ctx, pvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, want, createAndGetAnnotations())
+
+	require.NoError(t, pvcs.Delete(ctx, "rwx-pvc", metav1.DeleteOptions{}))
+	require.Equal(t, want, createAndGetAnnotations())
+}

@@ -104,7 +104,7 @@ func newFVSAnnFixture(t *testing.T, flavor cnstypes.CnsClusterFlavor, source, ta
 			pvLister:      corelisters.NewPersistentVolumeLister(pvs),
 			pvcLister:     corelisters.NewPersistentVolumeClaimLister(pvcs),
 			supervisorClient: k8sfake.NewClientset(&v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-				Namespace: fvsAnnSVNS, Name: fvsAnnSVPVCName, Annotations: target}}),
+				Namespace: fvsAnnSVNS, Name: fvsAnnSVPVCName, ResourceVersion: "1", Annotations: target}}),
 			fileVolumeClient: ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(
 				&fvv1alpha1.FileVolume{ObjectMeta: metav1.ObjectMeta{
 					Namespace: fvsAnnInstanceNS, Name: fvsAnnPVCUID, Annotations: target}}).Build(),
@@ -240,20 +240,18 @@ func TestReconcileFVSAnnotations(t *testing.T) {
 	})
 }
 
-func TestApplyGuestFVSAnnotations(t *testing.T) {
-	ctx := context.Background()
+func TestReconcileGuestFVSAnnotations(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(t *testing.T, f *fvsAnnFixture)
-		want   bool
+		want   annotations
 	}{
-		{name: "FVS PVC", want: true},
+		{name: "FVS PVC", want: annotations{fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA}},
 		{name: "feature disabled", mutate: func(*testing.T, *fvsAnnFixture) {
 			IsVsanFileVolumeServiceEnabled = false
 		}},
-		{name: "not an FVS PVC", mutate: func(_ *testing.T, f *fvsAnnFixture) {
-			sc := "other-sc"
-			f.pvc.Spec.StorageClassName = &sc
+		{name: "not an FVS volume", mutate: func(_ *testing.T, f *fvsAnnFixture) {
+			f.pv.Spec.StorageClassName = "other-sc"
 		}},
 		{name: "recreated PVC", mutate: func(_ *testing.T, f *fvsAnnFixture) {
 			f.pv.Spec.ClaimRef.UID = k8stypes.UID("another-uid")
@@ -268,14 +266,8 @@ func TestApplyGuestFVSAnnotations(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(t, f)
 			}
-			svPVC := &v1.PersistentVolumeClaim{}
-			require.Equal(t, tt.want, applyGuestFVSAnnotations(ctx, f.syncer, f.pv, svPVC))
-			if tt.want {
-				require.Equal(t, annotations{fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA}, svPVC.Annotations)
-				require.False(t, applyGuestFVSAnnotations(ctx, f.syncer, f.pv, svPVC), "second pass must be a no-op")
-			} else {
-				require.Empty(t, svPVC.Annotations)
-			}
+			reconcileGuestFVSAnnotations(context.Background(), f.syncer, f.pv, fvsAnnSVNS)
+			require.Equal(t, tt.want, f.targetAnnotations(t))
 		})
 	}
 }

@@ -17,10 +17,24 @@ limitations under the License.
 package common
 
 import (
+	"context"
 	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	fvsapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume"
+	fvv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/filevolume/v1alpha1"
 )
 
 func TestSyncFVSAnnotations(t *testing.T) {
@@ -136,4 +150,68 @@ func TestFVSAnnotationsEqual(t *testing.T) {
 	require.True(t, FVSAnnotationsEqual(m{"fvs.vcf.broadcom.com/a": "1"}, m{"fvs.vcf.broadcom.com/a": "1"}))
 	require.False(t, FVSAnnotationsEqual(m{"fvs.vcf.broadcom.com/a": "1"}, m{"fvs.vcf.broadcom.com/a": "2"}))
 	require.False(t, FVSAnnotationsEqual(m{"fvs.vcf.broadcom.com/a": "1"}, nil))
+}
+
+// TestPropagateFVSAnnotationsToFileVolume_ConcurrentPropagation verifies that a propagation that was computed
+// from an older PVC does not overwrite a newer one: the record would lose key b, which could then never be
+// changed or removed again.
+func TestPropagateFVSAnnotationsToFileVolume_ConcurrentPropagation(t *testing.T) {
+	type m = map[string]string
+	const keyA, keyB = "fvs.vcf.broadcom.com/a", "fvs.vcf.broadcom.com/b"
+	ctx := context.Background()
+	key := ctrlclient.ObjectKey{Namespace: "inst-ns", Name: "fv"}
+	pvc := &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: m{keyA: "1"}}}
+	source := func(context.Context) (*v1.PersistentVolumeClaim, error) { return pvc.DeepCopy(), nil }
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, fvsapis.AddToScheme(scheme))
+	base := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&fvv1alpha1.FileVolume{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}).Build()
+	patches := 0
+	client := interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object, patch ctrlclient.Patch,
+			opts ...ctrlclient.PatchOption) error {
+			patches++
+			if patches == 1 {
+				pvc.Annotations = m{keyA: "1", keyB: "2"}
+				require.NoError(t, PropagateFVSAnnotationsToFileVolume(ctx, base, key.Namespace, key.Name, source))
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	require.NoError(t, PropagateFVSAnnotationsToFileVolume(ctx, client, key.Namespace, key.Name, source))
+	fv := &fvv1alpha1.FileVolume{}
+	require.NoError(t, base.Get(ctx, key, fv))
+	require.Equal(t, m{keyA: "1", keyB: "2", AnnKeyPropagatedFVSAnnotations: keyA + "," + keyB}, fv.Annotations)
+}
+
+// TestPropagateFVSAnnotationsToPVC_Conflict verifies that the patch is conditional on the resourceVersion that
+// was read, and that a conflict is retried.
+func TestPropagateFVSAnnotationsToPVC_Conflict(t *testing.T) {
+	const keyA = "fvs.vcf.broadcom.com/a"
+	ctx := context.Background()
+	client := k8sfake.NewClientset(&v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "sv-ns", Name: "sv-pvc", ResourceVersion: "7"}})
+	patches := 0
+	client.PrependReactor("patch", "persistentvolumeclaims",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			patches++
+			require.Contains(t, string(action.(k8stesting.PatchAction).GetPatch()), `"resourceVersion":"7"`)
+			if patches == 1 {
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"},
+					"sv-pvc", nil)
+			}
+			return false, nil, nil
+		})
+
+	require.NoError(t, PropagateFVSAnnotationsToPVC(ctx, client, "sv-ns", "sv-pvc",
+		func(context.Context) (*v1.PersistentVolumeClaim, error) {
+			return &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{keyA: "1"}}}, nil
+		}))
+	require.Equal(t, 2, patches)
+	pvc, err := client.CoreV1().PersistentVolumeClaims("sv-ns").Get(ctx, "sv-pvc", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{keyA: "1", AnnKeyPropagatedFVSAnnotations: keyA}, pvc.Annotations)
 }

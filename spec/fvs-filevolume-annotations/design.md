@@ -139,8 +139,9 @@ sequenceDiagram
 - **Remove.** The key is in the target's record but no longer on the source, so it is removed from the
   target and from the record.
 - **Edit during provisioning.** `CreateVolume` may already have read the PVC, and update events of an
-  unbound PVC are ignored. The syncer therefore also compares the annotations when the PVC becomes
-  Bound.
+  unbound PVC are ignored. A retried `CreateVolume` therefore updates the annotations of a Supervisor
+  PVC or FileVolume that an earlier call created. This lets a user correct an annotation that keeps the
+  volume from becoming ready. The syncer also compares the annotations when the PVC becomes Bound.
 
 ## 7. Implementation
 
@@ -148,14 +149,19 @@ sequenceDiagram
 |---|---|---|
 | Creation | `CreateVolume` in `pkg/csi/service/wcpguest/controller.go` | `createFileVolumeViaFVS` in `pkg/csi/service/wcp/fvs_filevolume.go` |
 | Update event | `pvcUpdated`, which calls `syncFVSAnnotationsOnPVCUpdate` in `pkg/syncer/fvs_annotations.go` | Same |
-| Full sync | `setGuestClusterDetailsOnSupervisorPVC` in `pkg/syncer/pvcsi_fullsync.go` | `reconcileFVSAnnotations`, called from `CsiFullSync` |
+| Full sync | `reconcileGuestFVSAnnotations`, called from `setGuestClusterDetailsOnSupervisorPVC` | `reconcileFVSAnnotations`, called from `CsiFullSync` |
+
+All writes to an existing object go through `common.PropagateFVSAnnotationsToPVC` or
+`common.PropagateFVSAnnotationsToFileVolume`.
 
 - `pvcUpdated` returns early when the labels are unchanged. The annotation step runs before that check,
   because an annotation edit does not change labels.
 - The syncer makes no API call for an update that leaves the propagated annotations unchanged, unless
   the PVC has just become Bound.
-- All later writes are merge patches that contain only the changed annotations. Nothing is written when
-  the target already matches.
+- All later writes are merge patches that contain only the changed annotations and the resource version
+  that was read. On a conflict, the target and the PVC are read again. Without this, full sync and an
+  update event could overwrite each other's record of propagated keys, and a key missing from the record
+  can no longer be changed or removed. Nothing is written when the target already matches.
 
 ## 8. Failure handling
 
@@ -163,6 +169,7 @@ sequenceDiagram
 |---|---|
 | `CreateVolume` cannot read the PVC | The call fails before the target object is created, and the provisioner retries |
 | The Supervisor PVC was deleted and recreated with the same name | Its UID differs from the one in the request, so `CreateVolume` fails and no FileVolume is created |
+| A retried `CreateVolume` cannot update the annotations of an existing target | It is logged and the call continues. The next retry, or the syncer once the PVC is Bound, tries again |
 | A patch fails, or an update event is missed | The error is logged where there is one, and the next full sync repairs the target |
 | One volume fails in full sync | It is logged, and full sync continues with the others |
 | The PVC of a PV was recreated | The UID in the PV's `claimRef` differs, so full sync skips it |
@@ -197,6 +204,8 @@ Unit tests cover:
 - `CreateVolume` on both hops: which annotations are copied, that created-by cannot be overridden, and
   that no FileVolume is created when the PVC is missing or was recreated.
 - Volume expansion keeping the annotations.
+- A retried `CreateVolume` on both hops picking up a changed annotation.
+- Concurrent propagation to the same target.
 - Update events on both hops: add, remove, the change to Bound, feature disabled, and other volumes.
 - Full sync: repairing a missed update, continuing after a failure, and skipping recreated PVCs.
 

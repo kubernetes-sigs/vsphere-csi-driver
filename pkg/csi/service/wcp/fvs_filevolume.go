@@ -365,17 +365,27 @@ func summarizeFileVolumeConditions(fv *fvv1alpha1.FileVolume) string {
 	return strings.Join(parts, "; ")
 }
 
-// fileVolumeAnnotations returns the annotations for the FileVolume CR of a Supervisor PVC: created-by, which
-// must be part of the initial Create because it is immutable, and the File Volume Service annotations of the
-// PVC. The syncer propagates later changes to the PVC annotations.
-func (c *controller) fileVolumeAnnotations(ctx context.Context, pvcNamespace, pvcName, pvcUID string) (
-	map[string]string, error) {
+// getFVSRequestPVC reads the Supervisor PVC of a CreateVolume request. It fails if the PVC was recreated.
+func (c *controller) getFVSRequestPVC(ctx context.Context, pvcNamespace, pvcName, pvcUID string) (
+	*v1.PersistentVolumeClaim, error) {
 	pvc, err := c.k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
 	if string(pvc.UID) != pvcUID {
 		return nil, fmt.Errorf("the PVC was recreated: its UID is %q, the request is for UID %q", pvc.UID, pvcUID)
+	}
+	return pvc, nil
+}
+
+// fileVolumeAnnotations returns the annotations for the FileVolume CR of a Supervisor PVC: created-by, which
+// must be part of the initial Create because it is immutable, and the File Volume Service annotations of the
+// PVC. The syncer propagates later changes to the PVC annotations.
+func (c *controller) fileVolumeAnnotations(ctx context.Context, pvcNamespace, pvcName, pvcUID string) (
+	map[string]string, error) {
+	pvc, err := c.getFVSRequestPVC(ctx, pvcNamespace, pvcName, pvcUID)
+	if err != nil {
+		return nil, err
 	}
 	annotations, _, _ := common.SyncFVSAnnotations(pvc.Annotations, map[string]string{
 		fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI,
@@ -432,6 +442,15 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 		if getErr == nil {
 			instanceNS = ns
 			log.Infof("reusing existing FileVolume %s/%s for PVC %s/%s", ns, fvName, pvcNamespace, pvcName)
+			// The syncer ignores a PVC until it is Bound. Without this, correcting an annotation that keeps
+			// the FileVolume from becoming Ready would have no effect. A failure must not stop the request,
+			// for example when the PVC is already gone and the provisioner only needs the volume to delete it.
+			if err := common.PropagateFVSAnnotationsToFileVolume(ctx, c.fileVolumeClient, ns, fvName,
+				func(ctx context.Context) (*v1.PersistentVolumeClaim, error) {
+					return c.getFVSRequestPVC(ctx, pvcNamespace, pvcName, pvcUID)
+				}); err != nil {
+				log.Warnf("PVC %s/%s: %v", pvcNamespace, pvcName, err)
+			}
 			break
 		}
 		if apierrors.IsNotFound(getErr) {

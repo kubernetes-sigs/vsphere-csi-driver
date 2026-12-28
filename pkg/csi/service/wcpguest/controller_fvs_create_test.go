@@ -27,7 +27,10 @@ import (
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
@@ -583,6 +586,66 @@ func TestCreateVolume_FVSAnnotationPropagation(t *testing.T) {
 					t.Errorf("Supervisor PVC annotation %s = %q (set: %t), want %q (set: %t)",
 						k, got, ok, wantValue, wantOK)
 				}
+			}
+		})
+	}
+}
+
+// TestCreateVolume_FVSAnnotationRefreshOnRetry verifies that a retried CreateVolume updates the annotations of the
+// Supervisor PVC made by an earlier call, because the syncer does not handle PVCs that are not Bound yet.
+func TestCreateVolume_FVSAnnotationRefreshOnRetry(t *testing.T) {
+	const (
+		key    = "fvs.vcf.broadcom.com/test"
+		record = "csi.vsphere.volume/propagated-fvs-annotations"
+	)
+	for _, tc := range []struct {
+		name, storageClass, guestUID, want string
+	}{
+		{"FVS PVC", common.StorageClassVsanFileServicePolicy, "12345", "right"},
+		{"other storage class", fvsCreateNonFVSStorageSC, "12345", "wrong"},
+		{"recreated guest PVC", common.StorageClassVsanFileServicePolicy, "67890", "wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setVsanFileVolumeServiceEnabledForTest(t, true)
+			guestPVC := makeGuestPVC(fvsCreateGuestPVCName, fvsCreateGuestPVCNamespace, tc.storageClass, "")
+			guestPVC.UID = types.UID(tc.guestUID)
+			guestPVC.Annotations = map[string]string{key: "right"}
+			c := newFVSCreateController(t, guestPVC)
+			svPVCs := c.supervisorClient.CoreV1().PersistentVolumeClaims(c.supervisorNamespace)
+			if _, err := svPVCs.Create(context.Background(), &v1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: fvsCreateSupervisorPVCName, Namespace: c.supervisorNamespace, ResourceVersion: "1",
+					Annotations: map[string]string{key: "wrong", record: key,
+						common.AnnVolumeAccessibleTopology: `[{"topology.kubernetes.io/zone":"zone-1"}]`},
+				}}, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("failed to seed supervisor PVC: %v", err)
+			}
+			// Report the Supervisor PVC as Bound as soon as CreateVolume waits for it.
+			fakeClient := c.supervisorClient.(*testclient.Clientset)
+			fakeClient.PrependWatchReactor("persistentvolumeclaims",
+				func(k8stesting.Action) (bool, watch.Interface, error) {
+					obj, err := fakeClient.Tracker().Get(v1.SchemeGroupVersion.WithResource("persistentvolumeclaims"),
+						c.supervisorNamespace, fvsCreateSupervisorPVCName)
+					if err != nil {
+						return true, nil, err
+					}
+					bound := obj.(*v1.PersistentVolumeClaim).DeepCopy()
+					bound.Status.Phase = v1.ClaimBound
+					w := watch.NewFakeWithChanSize(1, false)
+					w.Modify(bound)
+					return true, w, nil
+				})
+
+			if _, err := c.CreateVolume(context.Background(),
+				fvsCreateRequest(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER, "")); err != nil {
+				t.Fatalf("CreateVolume failed: %v", err)
+			}
+			pvc, err := svPVCs.Get(context.Background(), fvsCreateSupervisorPVCName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to read back supervisor PVC: %v", err)
+			}
+			if got := pvc.Annotations[key]; got != tc.want {
+				t.Errorf("Supervisor PVC annotation %s = %q, want %q", key, got, tc.want)
 			}
 		})
 	}
