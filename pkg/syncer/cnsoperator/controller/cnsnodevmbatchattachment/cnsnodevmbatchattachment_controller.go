@@ -37,6 +37,8 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/conditions"
 
 	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
+	// vmopv1a2 is the version the VM CR of an instance is read at (see getVmInSameNamespace).
+	vmopv1a2 "github.com/vmware-tanzu/vm-operator/api/v1alpha2"
 	vmoperatortypes "github.com/vmware-tanzu/vm-operator/api/v1alpha5"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
@@ -48,9 +50,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
@@ -228,17 +233,29 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 
 	maxWorkerThreads := util.GetMaxWorkerThreads(ctx,
 		workerThreadsEnvVar, defaultMaxWorkerThreads)
+
+	// The sweeper requeues instances whose retry was lost, through this channel. It is watched as a
+	// raw source, which the builder does not apply WithEventFilter to, so the sweep is not filtered
+	// by the generation predicate below. See the comment on retrySweeper for why it is needed.
+	sweepEvents := make(chan event.TypedGenericEvent[client.Object])
+
 	// Create a new controller.
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("cnsnodevmbatchattachment-controller").
 		For(&v1alpha1.CnsNodeVMBatchAttachment{}).
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
+		WatchesRawSource(source.Channel(sweepEvents, &handler.EnqueueRequestForObject{})).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: maxWorkerThreads,
 		}).
 		Complete(r)
 	if err != nil {
 		log.Errorf("Failed to build application controller. Err: %v", err)
+		return err
+	}
+
+	if err := mgr.Add(newRetrySweeper(mgr.GetCache(), sweepEvents)); err != nil {
+		log.Errorf("Failed to add the CnsNodeVMBatchAttachment retry sweeper. Err: %v", err)
 		return err
 	}
 
@@ -348,6 +365,25 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 	}
 
+	// Read the VM CR of this instance once, before anything is planned or written. The detach and
+	// the attach phase both need it to check that the VM is in the instance's namespace, which is
+	// what prevents a cross namespace attach. It is read here, rather than in each phase, because:
+	//   - The read goes to the API server uncached, and the VirtualMachine CR is served through VM
+	//     Operator's conversion webhook. While that webhook is down every read fails. Failing the
+	//     reconcile here means it fails before getVolumesToAttachAndDetach has renamed any status
+	//     entry to ":detaching" and before any volume is marked as failed, so an outage of the
+	//     webhook can no longer leave the instance reporting a detach that was never attempted.
+	//   - One read per reconcile instead of one per phase. At tens of thousands of instances that
+	//     is a large part of the load the conversion webhook has to serve.
+	// vmCR is nil, with no error, when the VM CR does not exist or its instance UUID does not match.
+	// That is not decided here: each phase still decides what a missing VM CR means for it.
+	vmCR, err := getVmInSameNamespace(batchAttachCtx, r.vmOperatorClient, instance.Name,
+		instance.Spec.InstanceUUID, instance.Namespace)
+	if err != nil {
+		log.Errorf("failed to read the VM CR of instance %s. Err: %s", request.NamespacedName.String(), err)
+		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
+	}
+
 	// Initializes kubernetes client.
 	k8sClient, err := newClientFunc(ctx)
 	if err != nil {
@@ -443,7 +479,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 
 		// Call reconcile when deletion timestamp is not set on the instance.
 		err := r.reconcileInstanceWithoutDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach,
-			volumesToAttach, attachedFCDs, vm)
+			volumesToAttach, attachedFCDs, vm, vmCR)
 		// Put volumeErr first. The condition message is trimmed when it is too long, and VM Operator
 		// looks for the "failed to find volumeID" errors in it, so they must not be cut off.
 		if err = errors.Join(volumeErr, err); err != nil {
@@ -466,14 +502,14 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		if volumeErr != nil {
 			// Some disks on the VM could not be checked (see isUnmappedVolumeOfInstance). Detach the
 			// others now, but keep the finalizer, so that the reconcile retries the rest.
-			_, detachErr := r.processDetach(batchAttachCtx, k8sClient, vm, instance, volumesToDetach)
+			_, detachErr := r.processDetach(batchAttachCtx, k8sClient, vm, vmCR, instance, volumesToDetach)
 			err := errors.Join(volumeErr, detachErr)
 			log.Errorf("failed to reconcile instance %s. Err: %s", request.NamespacedName.String(), err)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
 		}
 		// Call reconcile when deletion timestamp is set on the instance.
 		err := r.reconcileInstanceWithDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach,
-			disksOnVM, vm)
+			disksOnVM, vm, vmCR)
 		if err != nil {
 			log.Errorf("failed to reconcile instance %s. Err: %s", request.NamespacedName.String(), err)
 			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout, err)
@@ -498,10 +534,11 @@ func (r *Reconciler) reconcileInstanceWithDeletionTimestamp(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
 	volumesToDetach map[string]volumeToDetach,
 	disksOnVM map[string]bool,
-	vm *cnsvsphere.VirtualMachine) error {
+	vm *cnsvsphere.VirtualMachine,
+	vmCR *vmopv1a2.VirtualMachine) error {
 	log := logger.GetLogger(ctx)
 
-	_, err := r.processDetach(ctx, k8sClient, vm, instance, volumesToDetach)
+	_, err := r.processDetach(ctx, k8sClient, vm, vmCR, instance, volumesToDetach)
 	if err != nil {
 		log.Errorf("failed to detach all volumes. Err: %s", err)
 		return err
@@ -535,14 +572,15 @@ func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Conte
 	volumesToDetach map[string]volumeToDetach,
 	volumesToAttach map[string]string,
 	attachedFCDs map[string]FCDBackingDetails,
-	vm *cnsvsphere.VirtualMachine) error {
+	vm *cnsvsphere.VirtualMachine,
+	vmCR *vmopv1a2.VirtualMachine) error {
 	log := logger.GetLogger(ctx)
 
 	var detachErr error
 	// Call detach if there are some volumes which need to be detached.
 	if len(volumesToDetach) != 0 {
 		var failedDetaches map[string]error
-		failedDetaches, detachErr = r.processDetach(ctx, k8sClient, vm, instance, volumesToDetach)
+		failedDetaches, detachErr = r.processDetach(ctx, k8sClient, vm, vmCR, instance, volumesToDetach)
 		if detachErr != nil {
 			log.Errorf("failed to detach all volumes. Err: %s", detachErr)
 		} else {
@@ -567,14 +605,14 @@ func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Conte
 	}
 
 	// Call batch attach for volumes.
-	attachErr := r.processBatchAttach(ctx, k8sClient, vm, instance, volumesToAttach)
+	attachErr := r.processBatchAttach(ctx, k8sClient, vm, vmCR, instance, volumesToAttach)
 	if attachErr != nil {
 		log.Errorf("failed to attach all volumes. Err: %+v", attachErr)
 	}
 
 	var lowerErr error
 	if isAttachedDiskSnapshotProtectionEnabled {
-		lowerErr = r.lowerAttachIntentsOfAttachedDisks(ctx, k8sClient, instance, attachedFCDs)
+		lowerErr = r.lowerAttachIntentsOfAttachedDisks(ctx, k8sClient, instance, attachedFCDs, vmCR)
 	}
 
 	return errors.Join(attachErr, detachErr, lowerErr)
@@ -586,10 +624,12 @@ func (r *Reconciler) reconcileInstanceWithoutDeletionTimestamp(ctx context.Conte
 // normally lowered right after the attach. This pass lowers it when that failed, or when CSI stopped in
 // between. attachedFCDs are the disks on the VM when the reconcile started.
 //
-// The PVCs are read from the informer cache, so a PVC that needs no change costs no API call. The VM is
-// read only if a disk attached as dependent persistent may now belong to a VKS node.
+// The PVCs are read from the informer cache, so a PVC that needs no change costs no API call. vmCR is
+// the VM CR of the instance, read once by Reconcile, and nil when it does not exist. Its labels are
+// only looked at if a disk attached as dependent persistent may now belong to a VKS node.
 func (r *Reconciler) lowerAttachIntentsOfAttachedDisks(ctx context.Context, k8sClient kubernetes.Interface,
-	instance *v1alpha1.CnsNodeVMBatchAttachment, attachedFCDs map[string]FCDBackingDetails) error {
+	instance *v1alpha1.CnsNodeVMBatchAttachment, attachedFCDs map[string]FCDBackingDetails,
+	vmCR *vmopv1a2.VirtualMachine) error {
 	log := logger.GetLogger(ctx)
 
 	key, err := attachintent.UsedByVMKey(instance.Spec.InstanceUUID)
@@ -631,15 +671,8 @@ func (r *Reconciler) lowerAttachIntentsOfAttachedDisks(ctx context.Context, k8sC
 	}
 
 	var vmLabels map[string]string
-	if needLabels {
-		vmCR, err := getVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name, instance.Spec.InstanceUUID,
-			instance.Namespace)
-		if err != nil {
-			return fmt.Errorf("failed to read VM %s to check the used-by values of its PVCs: %w", instance.Name, err)
-		}
-		if vmCR != nil {
-			vmLabels = vmCR.Labels
-		}
+	if needLabels && vmCR != nil {
+		vmLabels = vmCR.Labels
 	}
 
 	var lowerErr error
@@ -772,6 +805,7 @@ func markAttachNotDone(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAtt
 func (r *Reconciler) processDetach(ctx context.Context,
 	k8sClient kubernetes.Interface,
 	vm *cnsvsphere.VirtualMachine,
+	vmCR *vmopv1a2.VirtualMachine,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
 	volumesToDetach map[string]volumeToDetach) (map[string]error, error) {
 	log := logger.GetLogger(ctx)
@@ -781,16 +815,12 @@ func (r *Reconciler) processDetach(ctx context.Context,
 		return nil, nil
 	}
 
-	// Validate if the VM is present in the same namespace as the batchattach instance/volumes.
-	// This is to prevent any cross namespace attacks.
-	isPresentInSameNamespace, err := isVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name,
-		instance.Spec.InstanceUUID, instance.Namespace)
-	if err != nil {
-		return volumeErrors(volumesToDetach, err), err
-	}
-
-	if !isPresentInSameNamespace {
-		err = fmt.Errorf("failed to find VM with instance UUID %s in namespace %s",
+	// The VM must be in the same namespace as the batchattach instance and its volumes, to prevent
+	// a cross namespace detach. vmCR was read by Reconcile, which already failed the reconcile if
+	// the read itself failed; nil here means the VM CR does not exist, or its instance UUID does
+	// not match, so this instance's volumes must not be touched.
+	if vmCR == nil {
+		err := fmt.Errorf("failed to find VM with instance UUID %s in namespace %s",
 			instance.Spec.InstanceUUID, instance.Namespace)
 		return volumeErrors(volumesToDetach, err), err
 	}
@@ -1008,6 +1038,7 @@ func removeFinalizerAndStatusEntry(ctx context.Context, k8sClient kubernetes.Int
 // and then calls CNS batch attach for them.
 func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernetes.Interface,
 	vm *cnsvsphere.VirtualMachine,
+	vmCR *vmopv1a2.VirtualMachine,
 	instance *v1alpha1.CnsNodeVMBatchAttachment,
 	volumesToAttach map[string]string) error {
 	log := logger.GetLogger(ctx)
@@ -1017,15 +1048,11 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return nil
 	}
 
-	// Validate if the VM is present in the same namespace as the batchattach instance/volumes.
-	// This is to prevent any cross namespace attacks. The VM's labels are also what tells whether it is
-	// a VKS node, and they are trusted only because its instance UUID matched.
-	vmCR, err := getVmInSameNamespace(ctx, r.vmOperatorClient, instance.Name,
-		instance.Spec.InstanceUUID, instance.Namespace)
-	if err != nil {
-		return err
-	}
-
+	// The VM must be in the same namespace as the batchattach instance and its volumes, to prevent a
+	// cross namespace attach. The VM's labels are also what tells whether it is a VKS node, and they
+	// are trusted only because its instance UUID matched. vmCR was read by Reconcile, which already
+	// failed the reconcile if the read itself failed; nil here means the VM CR does not exist, or
+	// its instance UUID does not match.
 	if vmCR == nil {
 		return fmt.Errorf("failed to find VM with instance UUID %s in namespace %s", instance.Spec.InstanceUUID,
 			instance.Namespace)

@@ -396,7 +396,7 @@ func TestReconcileWithDeletionTimestamp(t *testing.T) {
 		vm := &cnsvsphere.VirtualMachine{}
 		err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(),
 			clientset,
-			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), nil, vm)
+			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), nil, vm, testVMCR())
 		assert.NoError(t, err)
 	})
 }
@@ -423,7 +423,7 @@ func TestReconcileWithDeletionTimestampWhenDetachFails(t *testing.T) {
 		commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 		err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(),
 			clientset,
-			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), nil, vm)
+			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), nil, vm, testVMCR())
 		if err == nil {
 			t.Fatal("Expected reconcile error")
 		}
@@ -482,7 +482,8 @@ func TestProcessDetachRejectsVmNotInSameNamespace(t *testing.T) {
 			vm := &cnsvsphere.VirtualMachine{}
 			clientset := getClientSetWithPvc()
 
-			failed, err := r.processDetach(context.TODO(), clientset, vm, &testCnsNodeVMBatchAttachment,
+			// nil: Reconcile found no VM CR for this instance, or its instance UUID did not match.
+			failed, err := r.processDetach(context.TODO(), clientset, vm, nil, &testCnsNodeVMBatchAttachment,
 				detachPVCs(volumesToDetach))
 			expectedError := fmt.Errorf("failed to find VM with instance UUID %s in namespace %s",
 				tt.instanceUUID, testNamespace)
@@ -502,7 +503,7 @@ func TestProcessDetachWithNoVolumesSkipsNamespaceCheck(t *testing.T) {
 	mockVolumeManager := &detachTrackingMockVolumeManager{}
 	r.volumeManager = mockVolumeManager
 
-	_, err := r.processDetach(context.TODO(), getClientSetWithPvc(), &cnsvsphere.VirtualMachine{},
+	_, err := r.processDetach(context.TODO(), getClientSetWithPvc(), &cnsvsphere.VirtualMachine{}, nil,
 		&testCnsNodeVMBatchAttachment, map[string]volumeToDetach{})
 	assert.NoError(t, err)
 	assert.Empty(t, mockVolumeManager.detachedIDs)
@@ -528,7 +529,7 @@ func TestReconcileWithoutDeletionTimestamp(t *testing.T) {
 
 		err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(),
 			clientset,
-			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm)
+			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm, testVMCR())
 		assert.NoError(t, err)
 	})
 }
@@ -549,7 +550,7 @@ func TestReconcileWithoutDeletionTimestampWithNoVolumestoAttach(t *testing.T) {
 
 		err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(),
 			clientset,
-			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm)
+			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm, testVMCR())
 		assert.NoError(t, err)
 	})
 }
@@ -599,7 +600,7 @@ func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
 
 		err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(),
 			clientset,
-			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm)
+			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm, testVMCR())
 		if err == nil {
 			t.Fatal("Expected reconcile error")
 		}
@@ -2589,7 +2590,7 @@ func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
 					cbtClient: newBatchCBTTestClient(t,
 						batchCBTConfigObject("default", instance.Namespace, &state)),
 				}
-				require.NoError(t, r.processBatchAttach(ctx, k8sFake.NewSimpleClientset(), nil, &instance, toAttach))
+				require.NoError(t, r.processBatchAttach(ctx, k8sFake.NewSimpleClientset(), nil, testVMCR(), &instance, toAttach))
 				assert.ElementsMatch(t, expectedAttachIDs, manager.attachedIDs)
 				if state == cbtconfigv1alpha1.CBTStateActive {
 					assert.ElementsMatch(t, expectedCBTIDs, manager.enabledIDs)
@@ -2709,6 +2710,22 @@ func testVM() *cnsvsphere.VirtualMachine {
 	return &cnsvsphere.VirtualMachine{VirtualMachine: &object.VirtualMachine{}}
 }
 
+// testVMCR is the VM CR of the test instance, as Reconcile reads it once and hands it to the
+// detach and the attach phase. It matches the object setTestEnvironment puts in the fake
+// vmOperatorClient, so a phase called directly with it behaves as it would under Reconcile.
+// Pass nil instead to exercise a VM CR that does not exist or whose instance UUID does not match.
+func testVMCR() *vmoperatortypes.VirtualMachine {
+	return &vmoperatortypes.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testCnsNodeVMBatchAttachmentName,
+			Namespace: testNamespace,
+		},
+		Status: vmoperatortypes.VirtualMachineStatus{
+			InstanceUUID: "test-uuid",
+		},
+	}
+}
+
 func TestProcessDetachWhenAllDetachesFailWithTerminalFaults(t *testing.T) {
 	testCnsNodeVMBatchAttachment := setupTestCnsNodeVMBatchAttachment()
 	r := setTestEnvironment(&testCnsNodeVMBatchAttachment, false)
@@ -2717,7 +2734,7 @@ func TestProcessDetachWhenAllDetachesFailWithTerminalFaults(t *testing.T) {
 	// The status entry of pvc-1 is for the disk being detached.
 	testCnsNodeVMBatchAttachment.Status.VolumeStatus[0].PersistentVolumeClaim.CnsVolumeID = "123-456"
 
-	failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+	failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(), testVMCR(),
 		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}))
 	require.Error(t, err)
 	assert.True(t, volumes.IsTerminalError(err))
@@ -2742,7 +2759,7 @@ func TestProcessDetachWhenOnlySomeDetachesFailWithTerminalFaults(t *testing.T) {
 	}
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
-	failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(),
+	failed, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(), testVMCR(),
 		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456", "pvc-2": "789-012"}))
 	require.Error(t, err)
 	assert.False(t, volumes.IsTerminalError(err),
@@ -2762,7 +2779,8 @@ func TestReconcileWithoutDeletionTimestampSkipsAttachAfterTerminalDetachFailure(
 
 	volumesToAttach := map[string]string{"pvc-1": "123-456"}
 	err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(),
-		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil, testVM())
+		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil,
+		testVM(), testVMCR())
 	require.Error(t, err)
 	assert.True(t, volumes.IsTerminalError(err), "a skipped attach must not make the error non-terminal")
 	assert.Empty(t, volumesToAttach, "attach must be skipped for a PVC whose detach failed with a terminal fault")
@@ -2870,8 +2888,9 @@ func TestReconcileWithoutDeletionTimestampSkipsAttachWhenDetachFailsEarly(t *tes
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
 	volumesToAttach := map[string]string{"pvc-1": "123-456"}
+	// nil VM CR: Reconcile found no VM with this instance UUID in the namespace.
 	err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(),
-		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil, testVM())
+		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil, testVM(), nil)
 	require.Error(t, err)
 	assert.False(t, volumes.IsTerminalError(err))
 	assert.Empty(t, mockVolumeManager.detachedIDs, "DetachVolume must not be called")
@@ -2886,7 +2905,8 @@ func TestReconcileWithoutDeletionTimestampSkipsAttachAfterTransientDetachFailure
 
 	volumesToAttach := map[string]string{"pvc-1": "123-456"}
 	err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(),
-		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil, testVM())
+		&testCnsNodeVMBatchAttachment, detachPVCs(map[string]string{"pvc-1": "123-456"}), volumesToAttach, nil,
+		testVM(), testVMCR())
 	require.Error(t, err)
 	assert.False(t, volumes.IsTerminalError(err))
 	assert.Empty(t, volumesToAttach, "attach must be skipped for a PVC whose detach failed")
@@ -3712,7 +3732,7 @@ func TestProcessBatchAttachSkipsPVCWhoseObjectIsNotFound(t *testing.T) {
 	clientset := k8sFake.NewClientset(bindPVCs(t, map[string]string{"pvc-1": "vol-1"},
 		batchTestPVC("pvc-1", false, cnsoperatortypes.CNSPvcFinalizer))...)
 
-	err := r.processBatchAttach(ctx, clientset, testVM(), &instance,
+	err := r.processBatchAttach(ctx, clientset, testVM(), testVMCR(), &instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `failed to find the PVC object "pvc-2"`)
@@ -3723,7 +3743,7 @@ func TestProcessBatchAttachSkipsPVCWhoseObjectIsNotFound(t *testing.T) {
 
 	// When no PVC object is found, CNS is not called at all.
 	volumeManager.attachedIDs = nil
-	err = r.processBatchAttach(ctx, clientset, testVM(), &instance, map[string]string{"pvc-2": "vol-2"})
+	err = r.processBatchAttach(ctx, clientset, testVM(), testVMCR(), &instance, map[string]string{"pvc-2": "vol-2"})
 	require.Error(t, err)
 	assert.Empty(t, volumeManager.attachedIDs)
 }
@@ -3954,7 +3974,7 @@ func TestReconcileWithDeletionTimestampKeepsProtectionOfPVCOfTwoVolumes(t *testi
 	volumesToDetach := getAllPvcsAttachedToVM(ctx,
 		map[string]FCDBackingDetails{"aaa-old": {}, "zzz-new": {}}, testNamespace)
 
-	err := r.reconcileInstanceWithDeletionTimestamp(ctx, clientset, &instance, volumesToDetach, nil, testVM())
+	err := r.reconcileInstanceWithDeletionTimestamp(ctx, clientset, &instance, volumesToDetach, nil, testVM(), testVMCR())
 	require.Error(t, err)
 	assert.Contains(t, instance.Finalizers, cnsoperatortypes.CNSFinalizer)
 	data, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Get(ctx, "data", metav1.GetOptions{})
@@ -4004,7 +4024,8 @@ func TestDetachOfVolumeOfPreviousPVCWithSameNameKeepsNewPVC(t *testing.T) {
 	require.NotNil(t, detaching, "vol-old must get its own detaching entry")
 	assert.Equal(t, "vol-old", detaching.PersistentVolumeClaim.CnsVolumeID)
 
-	err = r.reconcileInstanceWithoutDeletionTimestamp(ctx, clientset, &instance, pvcsToDetach, pvcsToAttach, nil, testVM())
+	err = r.reconcileInstanceWithoutDeletionTimestamp(ctx, clientset, &instance, pvcsToDetach, pvcsToAttach, nil,
+		testVM(), testVMCR())
 	require.NoError(t, err)
 	assert.Nil(t, findVolumeStatus(&instance, "disk-1"+detachSuffix), "the entry of vol-old must be removed")
 	assertVolumeCondition(t, &instance, "disk-1", "data", v1alpha1.ConditionAttached, metav1.ConditionTrue, "", "")
@@ -4225,7 +4246,7 @@ func TestReconcileWithDeletionTimestampDetachesUnmappedVolumes(t *testing.T) {
 			commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
 			err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(), getClientSetWithPvc(), &instance,
-				map[string]volumeToDetach{"vol-unmapped": {}}, nil, testVM())
+				map[string]volumeToDetach{"vol-unmapped": {}}, nil, testVM(), testVMCR())
 			if tc.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "vol-unmapped")
@@ -4534,7 +4555,7 @@ func TestReconcileWithoutDeletionTimestampDetachesUnmappedVolumeOfDeletedPVC(t *
 			commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
 			err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(), &instance,
-				map[string]volumeToDetach{"vol-old": {pvc: "data"}}, map[string]string{}, nil, testVM())
+				map[string]volumeToDetach{"vol-old": {pvc: "data"}}, map[string]string{}, nil, testVM(), testVMCR())
 			if tc.failedIDs != nil {
 				require.Error(t, err)
 				assertVolumeCondition(t, &instance, "disk-2", "data", v1alpha1.ConditionDetached,
@@ -4589,7 +4610,7 @@ func TestFailedDetachOfVolumeOfPreviousPVCDoesNotSkipAttachOfNewPVC(t *testing.T
 
 	volumesToAttach := map[string]string{"pvc-1": "vol-new"}
 	err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(), &instance,
-		map[string]volumeToDetach{"vol-old": {pvc: "pvc-1"}}, volumesToAttach, nil, testVM())
+		map[string]volumeToDetach{"vol-old": {pvc: "pvc-1"}}, volumesToAttach, nil, testVM(), testVMCR())
 	require.Error(t, err)
 	assert.Equal(t, map[string]string{"pvc-1": "vol-new"}, volumesToAttach,
 		"the attach of the new PVC must not be skipped")
@@ -4635,7 +4656,7 @@ func TestProcessDetachErrorNamesPVCAndVolumeID(t *testing.T) {
 	r.volumeManager = &terminalFaultMockVolumeManager{failedIDs: map[string]bool{"vol-1": true, "vol-2": true}}
 	commonco.ContainerOrchestratorUtility = &unittestcommon.FakeK8SOrchestrator{}
 
-	_, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(), &instance,
+	_, err := r.processDetach(context.TODO(), getClientSetWithPvc(), testVM(), testVMCR(), &instance,
 		map[string]volumeToDetach{"vol-1": {pvc: "data", cleanUpPVC: true}, "vol-2": {}})
 	require.EqualError(t, err, "failed to detach volumes: data (vol-1), vol-2")
 }
@@ -5090,7 +5111,7 @@ func TestFailedDetachOfDiskInSameSlotSkipsAttachOfNewDisk(t *testing.T) {
 
 			volumesToAttach := map[string]string{"data": "vol-new"}
 			err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), getClientSetWithPvc(), &instance,
-				map[string]volumeToDetach{"vol-old": {pvc: "data"}}, volumesToAttach, attached, testVM())
+				map[string]volumeToDetach{"vol-old": {pvc: "data"}}, volumesToAttach, attached, testVM(), testVMCR())
 			require.Error(t, err)
 			if !tc.wantSkip {
 				assert.Equal(t, map[string]string{"data": "vol-new"}, volumesToAttach)
