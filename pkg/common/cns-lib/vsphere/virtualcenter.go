@@ -1193,6 +1193,20 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	return vc.disconnectLocked(ctx)
 }
 
+// IsReplaced reports whether a configuration reload replaced vc. From then on Connect on vc fails with
+// ErrVirtualCenterReplaced, so a caller that sees a failure it cannot tell from "not found" or "not accessible"
+// can use this to tell it was caused by the replacement, and retry on the registered instance instead of
+// concluding anything about vCenter. It waits for a retire that is logging vc out, so a Connect that failed
+// because of that retire is always seen as replaced.
+func (vc *VirtualCenter) IsReplaced() bool {
+	if vc == nil || vc.ClientMutex == nil {
+		return false
+	}
+	vc.ClientMutex.Lock()
+	defer vc.ClientMutex.Unlock()
+	return vc.sessionTrustLocked().isReplaced()
+}
+
 // disconnectReplaced marks vc as replaced and logs it out in one ClientMutex hold, so that no Connect can
 // log in between the two. Connect refuses from then on.
 func (vc *VirtualCenter) disconnectReplaced(ctx context.Context) error {

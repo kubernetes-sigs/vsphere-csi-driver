@@ -187,3 +187,47 @@ func TestRetireMarksOnlyTheInstancesItReplaces(t *testing.T) {
 	current.ClientMutex.Unlock()
 	require.NoError(t, current.Connect(ctx))
 }
+
+// TestIsReplaced checks the flag callers use to tell a refusal caused by a reload from a real answer.
+func TestIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	replaced, current := reloadInstance(ctx, t, vcconfig)
+
+	require.True(t, replaced.IsReplaced())
+	require.False(t, current.IsReplaced())
+	require.False(t, (*VirtualCenter)(nil).IsReplaced())
+	require.False(t, (&VirtualCenter{}).IsReplaced(), "an instance without a ClientMutex was never connected")
+	snapshot := replaced.Snapshot()
+	require.True(t, snapshot.IsReplaced(), "a copy shares the replaced state")
+}
+
+// TestGetCandidateDatastoresInClustersFailsOnAReplacedInstance covers a reload that lands in the middle of a
+// storage pool reconcile. The snapshot shares the replaced state, so every cluster fails to connect. Leaving them
+// out of the returned map, as for a cluster that cannot be read, would make the caller delete the StoragePools
+// that are still valid.
+func TestGetCandidateDatastoresInClustersFailsOnAReplacedInstance(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	replaced, _ := reloadInstance(ctx, t, vcconfig)
+	snapshot := replaced.Snapshot()
+
+	got, err := GetCandidateDatastoresInClusters(ctx, &snapshot, []string{"domain-c1", "domain-c2"}, true)
+
+	require.ErrorIs(t, err, ErrVirtualCenterReplaced)
+	require.Nil(t, got)
+}
+
+// TestGetCandidateDatastoresInClustersSkipsAClusterThatCannotBeRead keeps the behaviour for every other failure:
+// the cluster is left out and the rest are returned.
+func TestGetCandidateDatastoresInClustersSkipsAClusterThatCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	vc, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+
+	got, err := GetCandidateDatastoresInClusters(ctx, vc, []string{"domain-c-does-not-exist"}, true)
+
+	require.NoError(t, err)
+	require.Empty(t, got)
+}

@@ -332,15 +332,20 @@ func CompareKubernetesMetadata(ctx context.Context, k8sMetaData *cnstypes.CnsKub
 
 // GetCandidateDatastoresInClusters gets the shared datastores and vSAN-direct
 // managed datastores of given VC clusters from GetCandidateDatastoresInCluster and
-// returns a map of clusterID -> array of datastores
+// returns a map of clusterID -> array of datastores. A cluster that cannot be read is logged and left out of the
+// map, except when vc was replaced by a configuration reload: then no cluster can be read, and the call fails with
+// ErrVirtualCenterReplaced instead of returning a map that is missing every datastore.
 func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, clusterIDs []string,
-	includevSANDirectDatastores bool) map[string][]*DatastoreInfo {
+	includevSANDirectDatastores bool) (map[string][]*DatastoreInfo, error) {
 	log := logger.GetLogger(ctx)
 
 	clusterIDToDSs := make(map[string][]*DatastoreInfo)
 	for _, clusterID := range clusterIDs {
 		sharedDSs, vsanDirectDSs, err := GetCandidateDatastoresInCluster(ctx, vc, clusterID, includevSANDirectDatastores)
 		if err != nil {
+			if errors.Is(err, ErrVirtualCenterReplaced) {
+				return nil, err
+			}
 			log.Warnf("Getting datastores for the cluster %s failed - err: %s", clusterID, err)
 			continue
 		}
@@ -348,7 +353,7 @@ func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, cl
 		clusterIDToDSs[clusterID] = append(sharedDSs, vsanDirectDSs...)
 	}
 
-	return clusterIDToDSs
+	return clusterIDToDSs, nil
 }
 
 // GetCandidateDatastoresInCluster gets the shared datastores and vSAN-direct
@@ -363,7 +368,7 @@ func GetCandidateDatastoresInCluster(ctx context.Context, vc *VirtualCenter, clu
 	// Find datastores shared across all hosts in given cluster.
 	hosts, err := vc.GetHostsByCluster(ctx, clusterID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get hosts from VC. Err: %+v", err)
+		return nil, nil, fmt.Errorf("failed to get hosts from VC. Err: %w", err)
 	}
 	if len(hosts) == 0 {
 		return nil, nil, fmt.Errorf("empty List of hosts returned from VC")

@@ -19,6 +19,7 @@ package cnsregistervolume
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ import (
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/conditions"
 	commonconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 )
 
@@ -869,4 +871,50 @@ func TestRestartAccountingFailureBlocksAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, retry)
 	require.Equal(t, 1, submitted)
+}
+
+// A reload that replaces the vCenter instance while a registration runs makes the datastore checks fail to connect,
+// and they report that as "not accessible". That is not an answer about the volume: the registration must be
+// retried on the registered instance, and the volume it created must stay.
+func TestFailVolumeNotAccessibleOnVCRequeuesWhenTheInstanceWasReplaced(t *testing.T) {
+	ctx := context.Background()
+	cr := newCondTestInstance(cnsregistervolumev1alpha1.CnsRegisterVolumeStatus{CnsVolumeID: "vol-1"})
+	cr.Generation = 1
+	r, _, _ := newAsyncTestReconciler(t, cr, 40)
+	deleted := false
+	patches := gomonkey.ApplyFunc(common.DeleteVolumeUtil,
+		func(_ context.Context, _ volumes.Manager, _ string, _ bool) (string, error) {
+			deleted = true
+			return "", nil
+		})
+	defer patches.Reset()
+
+	host := commontypes.NewFQDN("replaced-registration-test")
+	vcconfig := &cnsvsphere.VirtualCenterConfig{Host: host}
+	replaced, err := cnsvsphere.GetVirtualCenterManager(ctx).RegisterVirtualCenter(ctx, vcconfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cnsvsphere.UnregisterVirtualCenterForHost(ctx, host) })
+	current := &cnsvsphere.VirtualCenter{Config: vcconfig, ClientMutex: &sync.Mutex{}}
+
+	// Not replaced: the outcome is final, as before.
+	result := r.failVolumeNotAccessibleOnVC(ctx, replaced, cr, "vol-1",
+		cnsregistervolumev1alpha1.ReasonDatastoreNotAccessibleToCluster, "not accessible", "not accessible",
+		time.Second)
+	require.Zero(t, result)
+	require.True(t, deleted, "a real failure undoes the registration")
+	_, held := r.terminalFailures.Load(instanceKey(cr))
+	require.True(t, held)
+
+	// Replaced: retry, and leave the volume alone.
+	r.terminalFailures.Delete(instanceKey(cr))
+	deleted = false
+	cnsvsphere.ReplaceVirtualCenterInstance(ctx, current, host)(ctx)
+	require.True(t, replaced.IsReplaced())
+	result = r.failVolumeNotAccessibleOnVC(ctx, replaced, cr, "vol-1",
+		cnsregistervolumev1alpha1.ReasonDatastoreNotAccessibleToCluster, "not accessible", "not accessible",
+		time.Second)
+	require.Equal(t, time.Second, result.RequeueAfter)
+	require.False(t, deleted, "the CNS volume must not be deleted because the instance was replaced")
+	_, held = r.terminalFailures.Load(instanceKey(cr))
+	require.False(t, held, "the failure must not be recorded as final")
 }

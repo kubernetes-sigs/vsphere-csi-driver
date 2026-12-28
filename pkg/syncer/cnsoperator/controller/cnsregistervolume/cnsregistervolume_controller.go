@@ -731,7 +731,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		if dsErr != nil || dsInfo == nil {
 			log.Errorf("failed to resolve datastore %s for host-local volume %s: %+v",
 				volume.DatastoreUrl, volumeID, dsErr)
-			return r.failVolumeNotAccessible(ctx, instance, volumeID,
+			return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 				cnsregistervolumev1alpha1.ReasonDatastoreNotFound,
 				"host-local volume in the spec is on a datastore not found in the namespace's clusters",
 				"The host-local volume's datastore is not present in the namespace's clusters", timeout), nil
@@ -752,7 +752,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		if !compatible {
 			log.Errorf("host-local policy %s is not PBM-compatible with datastore %s for volume %s",
 				volume.StoragePolicyId, volume.DatastoreUrl, volumeID)
-			return r.failVolumeNotAccessible(ctx, instance, volumeID,
+			return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 				cnsregistervolumev1alpha1.ReasonHostLocalPolicyIncompatible,
 				"host-local storage policy is not compatible with the datastore the disk lives on",
 				"The host-local storage policy is not compatible with the datastore the disk lives on", timeout), nil
@@ -765,7 +765,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		if err != nil {
 			log.Errorf("failed to resolve host-local topology for volume %s on datastore %s: %+v",
 				volumeID, volume.DatastoreUrl, err)
-			return r.failVolumeNotAccessible(ctx, instance, volumeID,
+			return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 				cnsregistervolumev1alpha1.ReasonTopologyUnresolved,
 				fmt.Sprintf("failed to resolve host-local topology for volume %s: %+v", volumeID, err),
 				"The accessible topology for the host-local volume could not be resolved", timeout), nil
@@ -795,7 +795,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 					map[string][]string{"dummy-zone-key": activeClusters}, volume.DatastoreUrl) {
 					log.Errorf("Volume: %s present on datastore: %s is not accessible to any of the active "+
 						"cluster on the namespace: %v", volumeID, volume.DatastoreUrl, activeClusters)
-					return r.failVolumeNotAccessible(ctx, instance, volumeID,
+					return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 						cnsregistervolumev1alpha1.ReasonDatastoreNotAccessibleToAZClusters,
 						"Volume in the spec is not accessible to any of "+
 							"the active cluster on the namespace",
@@ -808,7 +808,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 				if !isAccessible {
 					log.Errorf("Volume: %s present on datastore: %s is not accessible to any of the AZ clusters: %v",
 						volumeID, volume.DatastoreUrl, azClustersMap)
-					return r.failVolumeNotAccessible(ctx, instance, volumeID,
+					return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 						cnsregistervolumev1alpha1.ReasonDatastoreNotAccessibleToAZClusters,
 						"Volume in the spec is not accessible to any of the AZ clusters",
 						"The volume's datastore is not accessible to any active AZ cluster", timeout), nil
@@ -820,7 +820,7 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 		// Verify if the volume is accessible to Supervisor cluster.
 		log.Errorf("Volume: %s present on datastore: %s is not accessible to all nodes in the cluster: %s",
 			volumeID, volume.DatastoreUrl, r.configInfo.GetCfg().Global.ClusterID)
-		return r.failVolumeNotAccessible(ctx, instance, volumeID,
+		return r.failVolumeNotAccessibleOnVC(ctx, vc, instance, volumeID,
 			cnsregistervolumev1alpha1.ReasonDatastoreNotAccessibleToCluster,
 			"Volume in the spec is not accessible to all nodes in the cluster",
 			"The volume's datastore is not accessible to all nodes in the cluster", timeout), nil
@@ -1961,6 +1961,26 @@ func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessible(ctx context.Context
 	r.terminalFailures.Store(instanceKey(instance),
 		terminalFailure{uid: instance.UID, generation: instance.Generation})
 	return reconcile.Result{}
+}
+
+// failVolumeNotAccessibleOnVC is failVolumeNotAccessible for an outcome that was worked out through vc. The
+// reconciler holds vc across the registration, and a configuration reload can replace it in between. Connect then
+// fails on vc, and the helpers that check the datastore report that as "not accessible" or "not found". That is
+// not an answer about the volume, and acting on it would delete the volume registered so far and record a failure
+// that is not retried until the spec changes. If vc was replaced, requeue instead, and let the retry load the
+// registered instance.
+func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessibleOnVC(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, volumeID, reason, errMsg,
+	message string, timeout time.Duration) reconcile.Result {
+	if vc.IsReplaced() {
+		log := logger.GetLogger(ctx)
+		log.Warnf("The vCenter connection was replaced by a configuration reload while registering volume %s. "+
+			"Retrying instead of recording %q: %s", volumeID, reason, errMsg)
+		setInstanceError(ctx, r, instance,
+			"The vCenter connection was replaced by a configuration reload; retrying the registration")
+		return reconcile.Result{RequeueAfter: timeout}
+	}
+	return r.failVolumeNotAccessible(ctx, instance, volumeID, reason, errMsg, message, timeout)
 }
 
 // setInstanceConditions publishes one or more conditions on the
