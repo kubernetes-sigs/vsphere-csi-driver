@@ -183,10 +183,13 @@ func ResetVC(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		log.Errorf("VirtualCenter not given to Reset")
 		return
 	}
-	err := vc.ConnectPbm(ctx)
-	if err != nil {
-		log.Errorf("Failed to connect to SPBM service. Err: %+v", err)
-		return
+	// SPBM is best effort here. The controllers must switch to vc even when SPBM cannot be reached now: the
+	// reload logs the previous instance out, and a controller left on it would log in on it again, with
+	// nothing to log that session out. The storage pool code reaches SPBM only through PbmRetrieveContent and
+	// PbmCheckCompatibility, and both connect SPBM themselves.
+	if err := vc.ConnectPbm(ctx); err != nil {
+		log.Warnf("Failed to connect to SPBM service on the new vCenter connection, the storage pool service "+
+			"connects it when it needs it. Err: %+v", err)
 	}
 	log.Info("Resetting VC connection in StoragePool service")
 	defaultStoragePoolServiceLock.Lock()
