@@ -208,6 +208,30 @@ func TestVolumeHealthStatusUpdate_ExistingAnnotations(t *testing.T) {
 	assert.NotEmpty(t, updatedPVC.Annotations[annVolumeHealthTS])
 }
 
+// TestVolumeHealthStatusUpdate_DoesNotModifyCachedPVC verifies that the PVC passed in, which comes from the
+// informer cache and is read by other goroutines, is left unchanged while the update reaches the API server.
+func TestVolumeHealthStatusUpdate_DoesNotModifyCachedPVC(t *testing.T) {
+	ctx := context.Background()
+	cached := &v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-pvc-cached",
+			Namespace:   "default",
+			Annotations: map[string]string{annVolumeHealth: "inaccessible"},
+		},
+	}
+	want := cached.DeepCopy()
+	k8sclient := testclient.NewClientset(cached.DeepCopy())
+
+	updateVolumeHealthStatus(ctx, k8sclient, cached, "accessible")
+
+	require.Equal(t, want, cached, "the cached PVC must not be modified")
+	updated, err := k8sclient.CoreV1().PersistentVolumeClaims(cached.Namespace).Get(
+		ctx, cached.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "accessible", updated.Annotations[annVolumeHealth])
+	require.NotEmpty(t, updated.Annotations[annVolumeHealthTS])
+}
+
 func TestVolumeHealthStatusUpdate_EmptyStatus(t *testing.T) {
 	ctx := context.Background()
 
