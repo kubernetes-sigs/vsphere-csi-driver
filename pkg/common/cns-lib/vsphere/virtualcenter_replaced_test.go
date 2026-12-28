@@ -218,9 +218,10 @@ func TestGetCandidateDatastoresInClustersFailsOnAReplacedInstance(t *testing.T) 
 	require.Nil(t, got)
 }
 
-// TestGetCandidateDatastoresInClustersSkipsAClusterThatCannotBeRead keeps the behaviour for every other failure:
-// the cluster is left out and the rest are returned.
-func TestGetCandidateDatastoresInClustersSkipsAClusterThatCannotBeRead(t *testing.T) {
+// TestGetCandidateDatastoresInClustersFailsWhenAClusterCannotBeRead covers every other failure to read a cluster,
+// such as the session in use having been logged out (NotAuthenticated) or the cluster not being found. Returning
+// the clusters that could be read would make the caller delete the StoragePools of the others.
+func TestGetCandidateDatastoresInClustersFailsWhenAClusterCannotBeRead(t *testing.T) {
 	ctx := context.Background()
 	vcconfig := newInstanceTestVCConfig(t)
 	vc, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
@@ -228,6 +229,7 @@ func TestGetCandidateDatastoresInClustersSkipsAClusterThatCannotBeRead(t *testin
 
 	got, err := GetCandidateDatastoresInClusters(ctx, vc, []string{"domain-c-does-not-exist"}, true)
 
-	require.NoError(t, err)
-	require.Empty(t, got)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoCandidateDatastores)
+	require.Nil(t, got)
 }

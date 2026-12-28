@@ -241,9 +241,9 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 	}
 
 	// Get datastores from VC.
-	// A reload that replaced the instance since the snapshot leaves every cluster unreadable. Stop here: a map
-	// that is missing the datastores would make deleteStoragePools delete the StoragePools that are still valid.
-	// The next reconcile runs on the instance the reload switched the controllers to.
+	// If a cluster cannot be read, for example because a reload replaced the instance and logged out the session
+	// this snapshot uses, stop here: a map that is missing the cluster would make deleteStoragePools delete the
+	// StoragePools that are still valid. The next reconcile runs on the instance the controllers use.
 	clusterIDToDSs, err := cnsvsphere.GetCandidateDatastoresInClusters(ctx, &vc,
 		spCtl.clusterIDs, true)
 	if err != nil {
