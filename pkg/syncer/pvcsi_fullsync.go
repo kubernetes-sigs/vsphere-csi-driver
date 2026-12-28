@@ -660,6 +660,11 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				}
 			}
 
+			// Propagate the File Volume Service annotations of the guest PVC, for changes missed by pvcUpdated.
+			if applyGuestFVSAnnotations(ctx, metadataSyncer, pv, svPVC) {
+				patchNeeded = true
+			}
+
 			if patchNeeded {
 				err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
 				if err != nil {

@@ -3576,6 +3576,9 @@ func pvcUpdated(oldObj, newObj interface{}, metadataSyncer *metadataSyncInformer
 				metadataSyncer.volumeManager, metadataSyncer.supervisorClient)
 		}
 
+		// Must run before the label check below, which skips annotation-only updates.
+		syncFVSAnnotationsOnPVCUpdate(ctx, oldPvc, newPvc, pv, metadataSyncer)
+
 		// For volumes provisioned by CSI driver, verify if old and new labels are not equal.
 		if oldPvc.Status.Phase == v1.ClaimBound && reflect.DeepEqual(newPvc.Labels, oldPvc.Labels) {
 			log.Debugf("PVCUpdated: Old PVC and New PVC labels equal")

@@ -198,6 +198,14 @@ const (
 	// label themselves on a dynamically provisioned PVC; that is enforced by a supervisor webhook.
 	FileStoreLabelKey = "fvs.vcf.broadcom.com/file-store"
 
+	// FVSAnnotationPrefix is the prefix of the annotations that are copied from a guest PVC to its
+	// Supervisor PVC, and from a Supervisor PVC to its FileVolume CR. See SyncFVSAnnotations.
+	FVSAnnotationPrefix = "fvs.vcf.broadcom.com/"
+
+	// AnnKeyPropagatedFVSAnnotations is set on a Supervisor PVC or FileVolume CR and lists, sorted and
+	// separated by commas, the annotation keys with FVSAnnotationPrefix that the driver copied to it.
+	AnnKeyPropagatedFVSAnnotations = "csi.vsphere.volume/propagated-fvs-annotations"
+
 	// Nfsv4AccessPoint is the access point of file volume.
 	Nfsv4AccessPoint = "Nfsv4AccessPoint"
 

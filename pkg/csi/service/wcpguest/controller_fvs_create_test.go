@@ -541,3 +541,49 @@ func TestCreateVolume_FVS_MissingPVCMetadata_Errors(t *testing.T) {
 		t.Fatalf("expected codes.Internal, got %s: %v", st.Code(), err)
 	}
 }
+
+// TestCreateVolume_FVSAnnotationPropagation verifies which guest PVC annotations CreateVolume copies to the
+// Supervisor PVC: the fvs.vcf.broadcom.com/ ones except created-by, and only for FVS storage classes.
+func TestCreateVolume_FVSAnnotationPropagation(t *testing.T) {
+	const (
+		key    = "fvs.vcf.broadcom.com/test"
+		record = "csi.vsphere.volume/propagated-fvs-annotations"
+	)
+	for _, tc := range []struct {
+		name         string
+		storageClass string
+		propagated   bool
+	}{
+		{"FVS storage class", common.StorageClassVsanFileServicePolicy, true},
+		{"other storage class", fvsCreateNonFVSStorageSC, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setVsanFileVolumeServiceEnabledForTest(t, true)
+			guestPVC := makeGuestPVC(fvsCreateGuestPVCName, fvsCreateGuestPVCNamespace, tc.storageClass, "")
+			guestPVC.Annotations = map[string]string{
+				key:                               "a",
+				"fvs.vcf.broadcom.com/created-by": "user",
+				"example.com/other":               "x",
+			}
+			c := newFVSCreateController(t, guestPVC)
+			pvc, _, err := runCreateVolumeAndBindSupervisorPVC(t, c,
+				fvsCreateRequest(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER, "zone-3"))
+			if err != nil {
+				t.Fatalf("CreateVolume failed: %v", err)
+			}
+			// The requested topology must still be set next to the propagated annotations.
+			expectSupervisorAnnotation(t, pvc, `[{"topology.kubernetes.io/zone":"zone-3"}]`)
+			want := map[string]string{}
+			if tc.propagated {
+				want = map[string]string{key: "a", record: key}
+			}
+			for _, k := range []string{key, record, "fvs.vcf.broadcom.com/created-by", "example.com/other"} {
+				got, ok := pvc.Annotations[k]
+				if wantValue, wantOK := want[k]; ok != wantOK || got != wantValue {
+					t.Errorf("Supervisor PVC annotation %s = %q (set: %t), want %q (set: %t)",
+						k, got, ok, wantValue, wantOK)
+				}
+			}
+		})
+	}
+}

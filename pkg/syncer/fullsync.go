@@ -156,6 +156,12 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 		reconcileKeepAfterDeleteVmFlags(ctx, metadataSyncer)
 	}
 
+	// On Supervisor cluster, propagate the File Volume Service annotations of PVCs to their FileVolume CRs,
+	// for changes missed by pvcUpdated.
+	if metadataSyncer.clusterFlavor == cnstypes.CnsClusterFlavorWorkload && IsVsanFileVolumeServiceEnabled {
+		reconcileFVSAnnotations(ctx, metadataSyncer)
+	}
+
 	defer func() {
 		fullSyncStatus := prometheus.PrometheusPassStatus
 		if err != nil {

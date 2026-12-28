@@ -365,6 +365,24 @@ func summarizeFileVolumeConditions(fv *fvv1alpha1.FileVolume) string {
 	return strings.Join(parts, "; ")
 }
 
+// fileVolumeAnnotations returns the annotations for the FileVolume CR of a Supervisor PVC: created-by, which
+// must be part of the initial Create because it is immutable, and the File Volume Service annotations of the
+// PVC. The syncer propagates later changes to the PVC annotations.
+func (c *controller) fileVolumeAnnotations(ctx context.Context, pvcNamespace, pvcName, pvcUID string) (
+	map[string]string, error) {
+	pvc, err := c.k8sClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if string(pvc.UID) != pvcUID {
+		return nil, fmt.Errorf("the PVC was recreated: its UID is %q, the request is for UID %q", pvc.UID, pvcUID)
+	}
+	annotations, _, _ := common.SyncFVSAnnotations(pvc.Annotations, map[string]string{
+		fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI,
+	})
+	return annotations, nil
+}
+
 // createFileVolumeViaFVS provisions a file volume by creating a FileVolume CR in the FVS instance namespace.
 func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.CreateVolumeRequest) (
 	*csi.CreateVolumeResponse, string, error) {
@@ -450,18 +468,20 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 		log.Infof("selected FVS instance namespace %q for PVC %s/%s from candidates %v",
 			targetNS, pvcNamespace, pvcName, candidateNamespaces)
 
+		annotations, err := c.fileVolumeAnnotations(ctx, pvcNamespace, pvcName, pvcUID)
+		if err != nil {
+			return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,
+				"failed to get the FileVolume annotations for PVC %s/%s: %v", pvcNamespace, pvcName, err)
+		}
 		fvTyped := &fvv1alpha1.FileVolume{
 			TypeMeta: metav1.TypeMeta{
 				APIVersion: schema.GroupVersion{Group: fvsGroup, Version: fvsVersion}.String(),
 				Kind:       "FileVolume",
 			},
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      fvName,
-				Namespace: targetNS,
-				Annotations: map[string]string{
-					// Must be part of the initial Create: it is immutable once the CR exists.
-					fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI,
-				},
+				Name:        fvName,
+				Namespace:   targetNS,
+				Annotations: annotations,
 			},
 			Spec: fvv1alpha1.FileVolumeSpec{
 				PvcUID:    pvcUID,
