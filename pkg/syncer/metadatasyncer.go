@@ -700,6 +700,10 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 		}
 		vCenter.Config.ReloadVCConfigForNewClient = true
 		metadataSyncer.host = vCenter.Config.Host
+		if svParams, ok := COInitParams.(k8sorchestrator.K8sSupervisorInitParams); ok {
+			startLegacyFileExpansionGuard(ctx, k8sClient, vCenter.Client.ServiceContent.About,
+				svParams.SupervisorFeatureStatesConfigInfo)
+		}
 
 		initFullSyncStateForHost(metadataSyncer.host)
 
@@ -1006,6 +1010,15 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 			})
 		if err != nil {
 			return logger.LogNewErrorf(log, "failed to listen on snapshot delete events. Error: %v", err)
+		}
+	}
+
+	if gcParams, ok := COInitParams.(k8sorchestrator.K8sGuestInitParams); metadataSyncer.clusterFlavor ==
+		cnstypes.CnsClusterFlavorGuest && ok {
+		err = startLegacyFileExpansionParams(ctx, metadataSyncer.k8sInformerManager, k8sClient,
+			gcParams.InternalFeatureStatesConfigInfo, gcParams.SupervisorFeatureStatesConfigInfo)
+		if err != nil {
+			return logger.LogNewErrorf(log, "failed to start legacy file expansion params. Error: %v", err)
 		}
 	}
 

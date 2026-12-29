@@ -230,6 +230,22 @@ func (im *InformerManager) AddNamespaceListener(ctx context.Context, add func(ob
 	return nil
 }
 
+// AddStorageClassListener hooks up add, update, delete callbacks.
+func (im *InformerManager) AddStorageClassListener(ctx context.Context, add func(obj interface{}),
+	update func(oldObj, newObj interface{}), remove func(obj interface{})) error {
+	log := logger.GetLogger(ctx)
+	_, err := im.informerFactory.Storage().V1().StorageClasses().Informer().AddEventHandler(
+		cache.ResourceEventHandlerFuncs{
+			AddFunc:    add,
+			UpdateFunc: update,
+			DeleteFunc: remove,
+		})
+	if err != nil {
+		return logger.LogNewErrorf(log, "failed to add event handler on storageclass listener. Error: %v", err)
+	}
+	return nil
+}
+
 // AddConfigMapListener hooks up add, update, delete callbacks.
 func (im *InformerManager) AddConfigMapListener(ctx context.Context, client clientset.Interface, namespace string,
 	add func(obj interface{}), update func(oldObj, newObj interface{}), remove func(obj interface{})) error {

@@ -853,6 +853,7 @@ data:
   "podvm-v2-support": "false" # effective only with host-local-storage-support and supervisor capabilities supports_host_local_storage + supports_podvm_v2
   "supports_exposing_storage_policy_attributes": "false" # same name as supervisor capability; effective only when supervisor capability is also enabled
   "vks-register-volume": "false"
+  "legacy-vsan-file-share-expansion": "false"
   "linked-clone-support": "true"
   "VM_PVC_STORAGE_POLICY_MUTABILITY": "false" # paired with the supports_VM_PVC_storage_policy_mutability supervisor capability; effective only when that capability is also enabled
   "list-volumes": "false"
@@ -860,6 +861,97 @@ kind: ConfigMap
 metadata:
   name: internal-feature-states.csi.vsphere.vmware.com
   namespace: {{ .PVCSINamespace }}
+---
+# Rejects expanding a legacy vSAN file share volume unless the feature is enabled here and on the Supervisor.
+# vsphere-syncer keeps the parameter ConfigMap. Ship this with the legacy-vsan-file-share-expansion flag.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vsphere-csi-legacy-file-volume-expansion
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["persistentvolumeclaims"]
+  matchConditions:
+    - name: size-increase
+      expression: >-
+        has(object.spec.resources) && has(object.spec.resources.requests) &&
+        'storage' in object.spec.resources.requests &&
+        has(oldObject.spec.resources) && has(oldObject.spec.resources.requests) &&
+        'storage' in oldObject.spec.resources.requests &&
+        quantity(object.spec.resources.requests['storage']).isGreaterThan(
+        quantity(oldObject.spec.resources.requests['storage']))
+    - name: file-volume
+      expression: >-
+        (!has(object.spec.volumeMode) || object.spec.volumeMode != 'Block') &&
+        has(object.spec.accessModes) &&
+        object.spec.accessModes.exists(m, m == 'ReadWriteMany' || m == 'ReadOnlyMany')
+  variables:
+    - name: legacyClasses
+      expression: >-
+        has(params.data) && 'storageClasses' in params.data && params.data['storageClasses'] != '' ?
+        params.data['storageClasses'].split(',') : []
+    - name: isLegacyFileVolume
+      expression: >-
+        has(object.spec.storageClassName) && object.spec.storageClassName in variables.legacyClasses
+  validations:
+    - expression: >-
+        !variables.isLegacyFileVolume ||
+        (has(params.data) && 'expansionAllowed' in params.data && params.data['expansionAllowed'] == 'true')
+      reason: Forbidden
+      messageExpression: >-
+        'Expanding this vSAN file share volume is not supported: ' +
+        (has(params.data) && 'reason' in params.data && params.data['reason'] != '' ?
+        params.data['reason'] : 'the feature is not enabled') +
+        '. Contact your vSphere administrator.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vsphere-csi-legacy-file-volume-expansion
+spec:
+  policyName: vsphere-csi-legacy-file-volume-expansion
+  validationActions: [Deny]
+  paramRef:
+    name: vsphere-csi-legacy-file-expansion
+    namespace: {{ .PVCSINamespace }}
+    # Until vsphere-syncer creates the ConfigMap, pvCSI still rejects the expansion.
+    parameterNotFoundAction: Allow
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vsphere-csi-legacy-file-expansion-writer
+  namespace: {{ .PVCSINamespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["vsphere-csi-legacy-file-expansion"]
+    verbs: ["update"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vsphere-csi-legacy-file-expansion-writer
+  namespace: {{ .PVCSINamespace }}
+subjects:
+  - kind: ServiceAccount
+    name: vsphere-csi-controller
+    namespace: {{ .PVCSINamespace }}
+roleRef:
+  kind: Role
+  name: vsphere-csi-legacy-file-expansion-writer
+  apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: v1
 kind: Service
