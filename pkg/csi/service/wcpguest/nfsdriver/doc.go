@@ -38,6 +38,9 @@ limitations under the License.
 //     internal scratch mount of the root export, so it is never chmod'd. Required because
 //     glue.go sets a non-zero driver-level mountPermissions default, which upstream leaves at
 //     0; without this, the export root gets chmod'd and the mount fails under root_squash.
+//   - TarUnpack (snapshot restore) restores the archived owner of every entry. Under an export with root_squash
+//     the controller's root cannot chown: that is logged and the entry keeps the squashed owner, as restores did
+//     before ownership was restored, so only an export with no_root_squash gets the original owners back.
 //   - Hardening against deleting or mis-decoding the wrong data (utils.go validateSubDir /
 //     validateIDComponent, controllerserver.go newNFSVolume / getNfsVolFromID): a subDir,
 //     volume name or decoded ID that resolves to the share root is rejected, as is a '#' in any

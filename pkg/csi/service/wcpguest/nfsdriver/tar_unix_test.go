@@ -105,6 +105,61 @@ func TestTarUnpackRestoresForeignOwnerWhenRoot(t *testing.T) {
 	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
 }
 
+// A restore on an export with root_squash cannot chown. It must keep working, as it did before ownership was
+// restored, instead of failing the whole unpack. The archive names owner 0, which an unprivileged process cannot give.
+func TestTarUnpackToleratesOwnerItCannotRestore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can restore any owner")
+	}
+	archive := filepath.Join(t.TempDir(), "snap.tar")
+	f, err := os.Create(archive)
+	require.NoError(t, err)
+	tw := tar.NewWriter(f)
+	body := []byte("data")
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "dir/", Typeflag: tar.TypeDir, Mode: 0755, Uid: 0, Gid: 0}))
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "dir/file", Typeflag: tar.TypeReg, Mode: 0600,
+		Size: int64(len(body)), Uid: 0, Gid: 0}))
+	_, err = tw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "dir/link", Typeflag: tar.TypeSymlink, Linkname: "file",
+		Uid: 0, Gid: 0}))
+	require.NoError(t, tw.Close())
+	require.NoError(t, f.Close())
+
+	dst := filepath.Join(t.TempDir(), "restored")
+	require.NoError(t, TarUnpack(archive, dst, false))
+
+	info, err := os.Stat(filepath.Join(dst, "dir", "file"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm(), "the mode is still restored")
+}
+
+// chown clears the setuid and setgid bits of a regular file, so the owner has to be restored before the mode.
+func TestTarUnpackKeepsSetuidAndSetgidBits(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("setuid and setgid survive only when the file is chowned by root to another owner")
+	}
+	src := t.TempDir()
+	path := filepath.Join(src, "suid")
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0755))
+	require.NoError(t, os.Chown(path, 1000, 2000))
+	require.NoError(t, os.Chmod(path, 0755|os.ModeSetuid|os.ModeSetgid))
+
+	archive := filepath.Join(t.TempDir(), "snap.tar")
+	require.NoError(t, TarPack(src, archive, false))
+	dst := filepath.Join(t.TempDir(), "restored")
+	require.NoError(t, TarUnpack(archive, dst, false))
+
+	info, err := os.Stat(filepath.Join(dst, "suid"))
+	require.NoError(t, err)
+	require.Equal(t, os.ModeSetuid|os.ModeSetgid, info.Mode()&(os.ModeSetuid|os.ModeSetgid),
+		"the setuid and setgid bits must survive the restore")
+	st, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	require.Equal(t, uint32(1000), st.Uid)
+	require.Equal(t, uint32(2000), st.Gid)
+}
+
 func archivedOwners(t *testing.T, archive string) map[string]struct{ uid, gid int } {
 	t.Helper()
 	f, err := os.Open(archive)

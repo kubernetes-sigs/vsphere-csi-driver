@@ -29,6 +29,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"k8s.io/klog/v2"
 )
 
 // lchown restores the archived owner of a file, directory, or symlink. Tests replace it
@@ -342,13 +344,14 @@ func tarUnpackFile(dstFileName string, src io.Reader, header *tar.Header) (err e
 		return err
 	}
 
-	// OpenFile applies the process umask, so set the archived mode explicitly.
-	// Restore ownership before timestamps: the controller unpacks as root, and a
-	// 0600 file left owned by root is unreadable to the pod user that wrote it.
-	if err = restoreTarMode(dstFileName, header); err != nil {
+	// Restore ownership before the mode. chown clears the setuid and setgid bits (and file capabilities) of a regular
+	// file, even for root, so a mode restored first would lose them. The controller unpacks as root, and a 0600 file
+	// left owned by root is unreadable to the pod user that wrote it. OpenFile applies the process umask, so the
+	// archived mode is set explicitly.
+	if err = restoreTarOwnership(dstFileName, header); err != nil {
 		return err
 	}
-	if err = restoreTarOwnership(dstFileName, header); err != nil {
+	if err = restoreTarMode(dstFileName, header); err != nil {
 		return err
 	}
 
@@ -406,6 +409,13 @@ func restoreTarOwner(path string, uid, gid int) error {
 		return nil
 	}
 	if err := lchown(path, uid, gid); err != nil {
+		// An NFS export with root_squash maps the controller's root to an unprivileged user, which may not chown.
+		// A restore that worked before ownership was restored must not start failing there: keep the files as the
+		// squashed user owns them, and say so.
+		if errors.Is(err, fs.ErrPermission) {
+			klog.Warningf("cannot restore owner %d:%d on %s, leaving it as is: %v", uid, gid, path, err)
+			return nil
+		}
 		return fmt.Errorf("restoring ownership for %s: %w", path, err)
 	}
 	return nil
