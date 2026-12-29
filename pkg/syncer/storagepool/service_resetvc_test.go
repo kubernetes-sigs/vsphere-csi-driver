@@ -19,11 +19,13 @@ package storagepool
 import (
 	"context"
 	"crypto/tls"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	pbmsim "github.com/vmware/govmomi/pbm/simulator"
@@ -35,6 +37,12 @@ import (
 
 // simulatedVC starts a vCenter simulator, with or without the SPBM endpoint, and returns a VirtualCenter for it.
 func simulatedVC(t *testing.T, withPbm bool) *cnsvsphere.VirtualCenter {
+	t.Helper()
+	return simulatedVCWithPbm(t, withPbm, false)
+}
+
+// simulatedVCWithPbm is simulatedVC that can also make the SPBM endpoint accept requests and never answer.
+func simulatedVCWithPbm(t *testing.T, withPbm, hangPbm bool) *cnsvsphere.VirtualCenter {
 	t.Helper()
 	// Connect reads the config file, which the driver sets in VSPHERE_CSI_CONFIG, for the session's user agent.
 	confPath := filepath.Join(t.TempDir(), "csi-vsphere.conf")
@@ -53,6 +61,16 @@ func simulatedVC(t *testing.T, withPbm bool) *cnsvsphere.VirtualCenter {
 	}
 	server := model.Service.NewServer()
 	t.Cleanup(server.Close)
+	if hangPbm {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		model.Service.ServeMux.HandleFunc("/pbm", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+	}
 
 	port, err := strconv.Atoi(server.URL.Port())
 	require.NoError(t, err)
@@ -121,4 +139,37 @@ func TestResetVCIgnoresNil(t *testing.T) {
 	svc := withStoragePoolService(t, current)
 	ResetVC(context.Background(), nil)
 	require.Same(t, current, svc.spController.vc)
+}
+
+// TestResetVCDoesNotHangOnAnSPBMThatNeverAnswers covers an SPBM endpoint that accepts the request and never answers.
+// The reload holds the reload lock around ResetVC, so a ResetVC that waits for it blocks every later reload, and the
+// reload never reaches retire. The controllers must already be on the new instance, and ResetVC must return once
+// the bound passes.
+func TestResetVCDoesNotHangOnAnSPBMThatNeverAnswers(t *testing.T) {
+	ctx := context.Background()
+	saved := pbmConnectTimeout
+	pbmConnectTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { pbmConnectTimeout = saved })
+	current := &cnsvsphere.VirtualCenter{Config: &cnsvsphere.VirtualCenterConfig{}, ClientMutex: &sync.Mutex{}}
+	svc := withStoragePoolService(t, current)
+	next := simulatedVCWithPbm(t, false, true)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ResetVC(ctx, next)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("ResetVC is still blocked on an SPBM endpoint that never answers")
+	}
+
+	require.Same(t, next, svc.spController.vc)
+	require.Same(t, next, svc.scWatchCntlr.vc)
+	require.Same(t, next, svc.migrationCntlr.vc)
+	// The service lock is free: ResetVC does not hold it across the SPBM call.
+	require.True(t, defaultStoragePoolServiceLock.TryLock(), "the service lock must be free")
+	defaultStoragePoolServiceLock.Unlock()
+	require.NoError(t, next.Disconnect(ctx))
 }
