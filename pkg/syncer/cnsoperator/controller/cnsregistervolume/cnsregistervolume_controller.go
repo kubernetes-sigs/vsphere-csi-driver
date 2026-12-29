@@ -1048,6 +1048,12 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			err = validatePVCTopologyCompatibility(ctx, k8sclient, pvc, volume.DatastoreUrl, topologyMgr, vc,
 				datastoreAccessibleTopology, isHostLocal, hostLocalHostMoID)
 			if err != nil {
+				// The validation reads the topology through the held vc. If a reload replaced it, the
+				// error is not about the PVC and the registration must not be undone.
+				if result, replaced := r.requeueIfReplaced(ctx, vc, instance, volumeID,
+					"cleaning up after a PVC topology validation error: "+err.Error(), timeout); replaced {
+					return result, nil
+				}
 				msg := fmt.Sprintf("PVC topology validation failed: %v", err)
 				log.Error(msg)
 				setInstanceError(ctx, r, instance, msg)
@@ -1963,6 +1969,24 @@ func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessible(ctx context.Context
 	return reconcile.Result{}
 }
 
+// requeueIfReplaced reports whether a configuration reload replaced vc and, if so, requeues the registration
+// without touching the CNS volume. It is for an error that came from a call made through vc: Connect on a replaced
+// instance fails, so the error says nothing about the volume, and the retry loads the registered instance. action
+// says what the caller would have done otherwise.
+func (r *ReconcileCnsRegisterVolume) requeueIfReplaced(ctx context.Context, vc *cnsvsphere.VirtualCenter,
+	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, volumeID, action string,
+	timeout time.Duration) (reconcile.Result, bool) {
+	if !vc.IsReplaced() {
+		return reconcile.Result{}, false
+	}
+	log := logger.GetLogger(ctx)
+	log.Warnf("The vCenter connection was replaced by a configuration reload while registering volume %s. "+
+		"Retrying instead of %s", volumeID, action)
+	setInstanceError(ctx, r, instance,
+		"The vCenter connection was replaced by a configuration reload; retrying the registration")
+	return reconcile.Result{RequeueAfter: timeout}, true
+}
+
 // failVolumeNotAccessibleOnVC is failVolumeNotAccessible for an outcome that was worked out through vc. The
 // reconciler holds vc across the registration, and a configuration reload can replace it in between. Connect then
 // fails on vc, and the helpers that check the datastore report that as "not accessible" or "not found". That is
@@ -1972,13 +1996,9 @@ func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessible(ctx context.Context
 func (r *ReconcileCnsRegisterVolume) failVolumeNotAccessibleOnVC(ctx context.Context, vc *cnsvsphere.VirtualCenter,
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, volumeID, reason, errMsg,
 	message string, timeout time.Duration) reconcile.Result {
-	if vc.IsReplaced() {
-		log := logger.GetLogger(ctx)
-		log.Warnf("The vCenter connection was replaced by a configuration reload while registering volume %s. "+
-			"Retrying instead of recording %q: %s", volumeID, reason, errMsg)
-		setInstanceError(ctx, r, instance,
-			"The vCenter connection was replaced by a configuration reload; retrying the registration")
-		return reconcile.Result{RequeueAfter: timeout}
+	if result, replaced := r.requeueIfReplaced(ctx, vc, instance, volumeID,
+		fmt.Sprintf("recording %q: %s", reason, errMsg), timeout); replaced {
+		return result
 	}
 	return r.failVolumeNotAccessible(ctx, instance, volumeID, reason, errMsg, message, timeout)
 }

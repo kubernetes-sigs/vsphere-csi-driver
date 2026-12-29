@@ -339,20 +339,24 @@ var ErrNoCandidateDatastores = errors.New("no candidate datastores were found")
 // returns a map of clusterID -> array of datastores.
 //
 // A cluster that has no candidate datastores is logged and left out of the map. Any other failure to read a
-// cluster fails the call: a map that is missing a cluster because it could not be read, for example after a
-// reload replaced the instance and logged out the session in use (ErrVirtualCenterReplaced, NotAuthenticated),
-// would make the caller delete the StoragePools of that cluster.
+// cluster is returned, joined across clusters, together with the map of the clusters that could be read. Callers
+// must not treat the map as complete when the error is set: a cluster that is missing because it could not be read,
+// for example after a reload replaced the instance and logged out the session in use (ErrVirtualCenterReplaced,
+// NotAuthenticated), would make a caller that deletes what it did not find delete the StoragePools of that cluster.
 func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, clusterIDs []string,
 	includevSANDirectDatastores bool) (map[string][]*DatastoreInfo, error) {
 	log := logger.GetLogger(ctx)
 
 	clusterIDToDSs := make(map[string][]*DatastoreInfo)
+	var readErrs []error
 	for _, clusterID := range clusterIDs {
 		sharedDSs, vsanDirectDSs, err := GetCandidateDatastoresInCluster(ctx, vc, clusterID, includevSANDirectDatastores)
 		if err != nil {
 			if !errors.Is(err, ErrNoCandidateDatastores) {
 				log.Errorf("Getting datastores for the cluster %s failed - err: %v", clusterID, err)
-				return nil, fmt.Errorf("failed to read the datastores of the cluster %s: %w", clusterID, err)
+				readErrs = append(readErrs, fmt.Errorf("failed to read the datastores of the cluster %s: %w",
+					clusterID, err))
+				continue
 			}
 			log.Warnf("Getting datastores for the cluster %s failed - err: %s", clusterID, err)
 			continue
@@ -361,7 +365,7 @@ func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, cl
 		clusterIDToDSs[clusterID] = append(sharedDSs, vsanDirectDSs...)
 	}
 
-	return clusterIDToDSs, nil
+	return clusterIDToDSs, errors.Join(readErrs...)
 }
 
 // GetCandidateDatastoresInCluster gets the shared datastores and vSAN-direct

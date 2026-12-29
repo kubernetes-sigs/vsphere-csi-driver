@@ -918,3 +918,25 @@ func TestFailVolumeNotAccessibleOnVCRequeuesWhenTheInstanceWasReplaced(t *testin
 	_, held = r.terminalFailures.Load(instanceKey(cr))
 	require.False(t, held, "the failure must not be recorded as final")
 }
+
+// requeueIfReplaced is what the PVC topology validation error path uses before it cleans up the CNS volume.
+func TestRequeueIfReplacedOnlyActsOnAReplacedInstance(t *testing.T) {
+	ctx := context.Background()
+	cr := newCondTestInstance(cnsregistervolumev1alpha1.CnsRegisterVolumeStatus{CnsVolumeID: "vol-1"})
+	r, _, _ := newAsyncTestReconciler(t, cr, 40)
+
+	host := commontypes.NewFQDN("replaced-topology-test")
+	vcconfig := &cnsvsphere.VirtualCenterConfig{Host: host}
+	registered, err := cnsvsphere.GetVirtualCenterManager(ctx).RegisterVirtualCenter(ctx, vcconfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cnsvsphere.UnregisterVirtualCenterForHost(ctx, host) })
+
+	_, replaced := r.requeueIfReplaced(ctx, registered, cr, "vol-1", "cleaning up", time.Second)
+	require.False(t, replaced, "an instance that is still registered is not a reason to skip the cleanup")
+
+	current := &cnsvsphere.VirtualCenter{Config: vcconfig, ClientMutex: &sync.Mutex{}}
+	cnsvsphere.ReplaceVirtualCenterInstance(ctx, current, host)(ctx)
+	result, replaced := r.requeueIfReplaced(ctx, registered, cr, "vol-1", "cleaning up", time.Second)
+	require.True(t, replaced)
+	require.Equal(t, time.Second, result.RequeueAfter)
+}

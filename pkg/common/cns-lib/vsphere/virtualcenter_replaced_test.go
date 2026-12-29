@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/vmware/govmomi/find"
 
 	commontypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 )
@@ -215,7 +216,7 @@ func TestGetCandidateDatastoresInClustersFailsOnAReplacedInstance(t *testing.T) 
 	got, err := GetCandidateDatastoresInClusters(ctx, &snapshot, []string{"domain-c1", "domain-c2"}, true)
 
 	require.ErrorIs(t, err, ErrVirtualCenterReplaced)
-	require.Nil(t, got)
+	require.Empty(t, got)
 }
 
 // TestGetCandidateDatastoresInClustersFailsWhenAClusterCannotBeRead covers every other failure to read a cluster,
@@ -231,5 +232,34 @@ func TestGetCandidateDatastoresInClustersFailsWhenAClusterCannotBeRead(t *testin
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrNoCandidateDatastores)
-	require.Nil(t, got)
+	require.Empty(t, got)
+}
+
+// TestGetCandidateDatastoresInClustersKeepsTheClustersItCouldRead checks that one cluster that cannot be read does
+// not hide the others: the readable clusters come back with the error, so the caller can keep updating them and
+// only skip the deletion. A cluster the vCenter answered for but that has no shared datastore is not an error.
+func TestGetCandidateDatastoresInClustersKeepsTheClustersItCouldRead(t *testing.T) {
+	ctx := context.Background()
+	vcconfig := newInstanceTestVCConfig(t)
+	vc, err := GetVirtualCenterInstanceForVCenterConfig(ctx, vcconfig, false)
+	require.NoError(t, err)
+	require.NoError(t, vc.Connect(ctx))
+	finder := find.NewFinder(vc.Client.Client, false)
+	dc, err := finder.DefaultDatacenter(ctx)
+	require.NoError(t, err)
+	finder.SetDatacenter(dc)
+	clusters, err := finder.ClusterComputeResourceList(ctx, "*")
+	require.NoError(t, err)
+	require.NotEmpty(t, clusters)
+	real := clusters[0].Reference().Value
+
+	got, err := GetCandidateDatastoresInClusters(ctx, vc, []string{"domain-c-does-not-exist", real}, true)
+
+	require.Error(t, err, "the cluster that cannot be read must be reported")
+	require.Contains(t, err.Error(), "domain-c-does-not-exist")
+	require.NotNil(t, got, "the clusters that could be read are returned with the error")
+
+	got, err = GetCandidateDatastoresInClusters(ctx, vc, []string{real}, true)
+	require.NoError(t, err, "a cluster with no shared datastore is an answer, not a read failure")
+	require.NotNil(t, got)
 }
