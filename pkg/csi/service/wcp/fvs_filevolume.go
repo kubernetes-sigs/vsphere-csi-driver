@@ -387,9 +387,8 @@ func (c *controller) fileVolumeAnnotations(ctx context.Context, pvcNamespace, pv
 	if err != nil {
 		return nil, err
 	}
-	annotations, _, _ := common.SyncFVSAnnotations(pvc.Annotations, map[string]string{
-		fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI,
-	})
+	annotations := common.FVSAnnotations(pvc.Annotations)
+	annotations[fvv1alpha1.AnnotationCreatedBy] = fvv1alpha1.CreatedByCSI
 	return annotations, nil
 }
 
@@ -509,7 +508,8 @@ func (c *controller) createFileVolumeViaFVS(ctx context.Context, req *csi.Create
 			},
 		}
 		log.Infof("Creating FileVolume CR for PVC %s/%s: %+v", pvcNamespace, pvcName, fvTyped)
-		createErr := c.fileVolumeClient.Create(ctx, fvTyped)
+		// The field owner lets the driver recognize the annotations it set when it propagates later changes.
+		createErr := c.fileVolumeClient.Create(ctx, fvTyped, ctrlclient.FieldOwner(common.FileVolumeFieldOwner))
 		if createErr != nil {
 			if !apierrors.IsAlreadyExists(createErr) {
 				return nil, csifault.CSIInternalFault, logger.LogNewErrorCodef(log, codes.Internal,

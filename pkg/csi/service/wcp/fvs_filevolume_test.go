@@ -1817,7 +1817,7 @@ func newMultiInstanceTestController(t *testing.T, instances ...testInstanceNames
 		return map[string]struct{}{"zone-a": {}}
 	}
 
-	base := ctrlfake.NewClientBuilder().WithScheme(newFileVolumeSchemeForTest(t)).Build()
+	base := ctrlfake.NewClientBuilder().WithScheme(newFileVolumeSchemeForTest(t)).WithReturnManagedFields().Build()
 	fvClient := interceptor.NewClient(base, interceptor.Funcs{
 		Create: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object,
 			opts ...ctrlclient.CreateOption) error {
@@ -1975,9 +1975,8 @@ func TestCreateFileVolumeViaFVS_PropagatesPVCAnnotations(t *testing.T) {
 	require.NoError(t, c.fileVolumeClient.Get(ctx,
 		ctrlclient.ObjectKey{Namespace: multiFVSInstanceA, Name: pvcUID}, fv))
 	require.Equal(t, map[string]string{
-		"fvs.vcf.broadcom.com/test":                     "a",
-		"fvs.vcf.broadcom.com/created-by":               "csi",
-		"csi.vsphere.volume/propagated-fvs-annotations": "fvs.vcf.broadcom.com/test",
+		"fvs.vcf.broadcom.com/test":       "a",
+		"fvs.vcf.broadcom.com/created-by": "csi",
 	}, fv.Annotations)
 }
 
@@ -2022,9 +2021,8 @@ func TestCreateFileVolumeViaFVS_RetryRefreshesAnnotations(t *testing.T) {
 	createConsumerPVC(t, c, "rwx-pvc", pvcUID, map[string]string{"fvs.vcf.broadcom.com/test": "wrong"})
 	pvcs := c.k8sClient.CoreV1().PersistentVolumeClaims(multiFVSConsumerNS)
 	want := map[string]string{
-		"fvs.vcf.broadcom.com/test":                     "right",
-		"fvs.vcf.broadcom.com/created-by":               "csi",
-		"csi.vsphere.volume/propagated-fvs-annotations": "fvs.vcf.broadcom.com/test",
+		"fvs.vcf.broadcom.com/test":       "right",
+		"fvs.vcf.broadcom.com/created-by": "csi",
 	}
 	createAndGetAnnotations := func() map[string]string {
 		_, _, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest("rwx-pvc", pvcUID))

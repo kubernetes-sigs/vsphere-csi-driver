@@ -199,12 +199,14 @@ const (
 	FileStoreLabelKey = "fvs.vcf.broadcom.com/file-store"
 
 	// FVSAnnotationPrefix is the prefix of the annotations that are copied from a guest PVC to its
-	// Supervisor PVC, and from a Supervisor PVC to its FileVolume CR. See SyncFVSAnnotations.
+	// Supervisor PVC, and from there to its FileVolume CR. The Supervisor webhook does not let users set
+	// them on a Supervisor PVC.
 	FVSAnnotationPrefix = "fvs.vcf.broadcom.com/"
 
-	// AnnKeyPropagatedFVSAnnotations is set on a Supervisor PVC or FileVolume CR and lists, sorted and
-	// separated by commas, the annotation keys with FVSAnnotationPrefix that the driver copied to it.
-	AnnKeyPropagatedFVSAnnotations = "csi.vsphere.volume/propagated-fvs-annotations"
+	// FileVolumeFieldOwner is the field manager name that the driver uses when it creates a FileVolume CR
+	// and when it patches the annotations. It identifies the annotations that the driver set, see
+	// PropagateFVSAnnotationsToFileVolume.
+	FileVolumeFieldOwner = "vsphere-csi"
 
 	// Nfsv4AccessPoint is the access point of file volume.
 	Nfsv4AccessPoint = "Nfsv4AccessPoint"

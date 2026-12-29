@@ -548,10 +548,7 @@ func TestCreateVolume_FVS_MissingPVCMetadata_Errors(t *testing.T) {
 // TestCreateVolume_FVSAnnotationPropagation verifies which guest PVC annotations CreateVolume copies to the
 // Supervisor PVC: the fvs.vcf.broadcom.com/ ones except created-by, and only for FVS storage classes.
 func TestCreateVolume_FVSAnnotationPropagation(t *testing.T) {
-	const (
-		key    = "fvs.vcf.broadcom.com/test"
-		record = "csi.vsphere.volume/propagated-fvs-annotations"
-	)
+	const key = "fvs.vcf.broadcom.com/test"
 	for _, tc := range []struct {
 		name         string
 		storageClass string
@@ -578,9 +575,9 @@ func TestCreateVolume_FVSAnnotationPropagation(t *testing.T) {
 			expectSupervisorAnnotation(t, pvc, `[{"topology.kubernetes.io/zone":"zone-3"}]`)
 			want := map[string]string{}
 			if tc.propagated {
-				want = map[string]string{key: "a", record: key}
+				want = map[string]string{key: "a"}
 			}
-			for _, k := range []string{key, record, "fvs.vcf.broadcom.com/created-by", "example.com/other"} {
+			for _, k := range []string{key, "fvs.vcf.broadcom.com/created-by", "example.com/other"} {
 				got, ok := pvc.Annotations[k]
 				if wantValue, wantOK := want[k]; ok != wantOK || got != wantValue {
 					t.Errorf("Supervisor PVC annotation %s = %q (set: %t), want %q (set: %t)",
@@ -594,10 +591,7 @@ func TestCreateVolume_FVSAnnotationPropagation(t *testing.T) {
 // TestCreateVolume_FVSAnnotationRefreshOnRetry verifies that a retried CreateVolume updates the annotations of the
 // Supervisor PVC made by an earlier call, because the syncer does not handle PVCs that are not Bound yet.
 func TestCreateVolume_FVSAnnotationRefreshOnRetry(t *testing.T) {
-	const (
-		key    = "fvs.vcf.broadcom.com/test"
-		record = "csi.vsphere.volume/propagated-fvs-annotations"
-	)
+	const key = "fvs.vcf.broadcom.com/test"
 	for _, tc := range []struct {
 		name, storageClass, guestUID, want string
 	}{
@@ -615,7 +609,7 @@ func TestCreateVolume_FVSAnnotationRefreshOnRetry(t *testing.T) {
 			if _, err := svPVCs.Create(context.Background(), &v1.PersistentVolumeClaim{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: fvsCreateSupervisorPVCName, Namespace: c.supervisorNamespace, ResourceVersion: "1",
-					Annotations: map[string]string{key: "wrong", record: key,
+					Annotations: map[string]string{key: "wrong",
 						common.AnnVolumeAccessibleTopology: `[{"topology.kubernetes.io/zone":"zone-1"}]`},
 				}}, metav1.CreateOptions{}); err != nil {
 				t.Fatalf("failed to seed supervisor PVC: %v", err)

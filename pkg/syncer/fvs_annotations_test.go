@@ -42,7 +42,6 @@ const (
 	fvsAnnKeyA       = "fvs.vcf.broadcom.com/a"
 	fvsAnnKeyB       = "fvs.vcf.broadcom.com/b"
 	fvsAnnCreatedBy  = "fvs.vcf.broadcom.com/created-by"
-	fvsAnnRecord     = "csi.vsphere.volume/propagated-fvs-annotations"
 	fvsAnnPVCNS      = "app-ns"
 	fvsAnnPVCName    = "rwx-pvc"
 	fvsAnnPVCUID     = "cccccccc-cccc-cccc-cccc-cccccccccccc"
@@ -64,7 +63,7 @@ type fvsAnnFixture struct {
 }
 
 // newFVSAnnFixture returns a fixture whose PVC has the annotations source, and whose propagation target has
-// the annotations target.
+// the annotations target, set by the driver.
 func newFVSAnnFixture(t *testing.T, flavor cnstypes.CnsClusterFlavor, source, target annotations) *fvsAnnFixture {
 	t.Helper()
 	withFVSEnabled(t, true)
@@ -94,6 +93,10 @@ func newFVSAnnFixture(t *testing.T, flavor cnstypes.CnsClusterFlavor, source, ta
 
 	scheme := runtime.NewScheme()
 	require.NoError(t, fvsapis.AddToScheme(scheme))
+	fileVolumeClient := ctrlfake.NewClientBuilder().WithScheme(scheme).WithReturnManagedFields().Build()
+	require.NoError(t, fileVolumeClient.Create(context.Background(), &fvv1alpha1.FileVolume{
+		ObjectMeta: metav1.ObjectMeta{Namespace: fvsAnnInstanceNS, Name: fvsAnnPVCUID, Annotations: target},
+	}, client.FieldOwner(common.FileVolumeFieldOwner)))
 	return &fvsAnnFixture{
 		pvc:    pvc,
 		pv:     pv,
@@ -105,9 +108,7 @@ func newFVSAnnFixture(t *testing.T, flavor cnstypes.CnsClusterFlavor, source, ta
 			pvcLister:     corelisters.NewPersistentVolumeClaimLister(pvcs),
 			supervisorClient: k8sfake.NewClientset(&v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 				Namespace: fvsAnnSVNS, Name: fvsAnnSVPVCName, ResourceVersion: "1", Annotations: target}}),
-			fileVolumeClient: ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(
-				&fvv1alpha1.FileVolume{ObjectMeta: metav1.ObjectMeta{
-					Namespace: fvsAnnInstanceNS, Name: fvsAnnPVCUID, Annotations: target}}).Build(),
+			fileVolumeClient: fileVolumeClient,
 		},
 	}
 }
@@ -142,21 +143,22 @@ func TestPVCUpdated_PropagatesFVSAnnotations(t *testing.T) {
 			name:   "added",
 			new:    annotations{fvsAnnKeyA: "1", "other": "x"},
 			target: annotations{fvsAnnCreatedBy: "csi"},
-			want:   annotations{fvsAnnCreatedBy: "csi", fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA},
+			want:   annotations{fvsAnnCreatedBy: "csi", fvsAnnKeyA: "1"},
 		},
 		{
-			name:   "removed, keeping a key set by the File Volume Service",
-			old:    annotations{fvsAnnKeyA: "1"},
-			target: annotations{fvsAnnKeyA: "1", fvsAnnKeyB: "service", fvsAnnRecord: fvsAnnKeyA},
-			want:   annotations{fvsAnnKeyB: "service"},
+			name:   "removed",
+			old:    annotations{fvsAnnKeyA: "1", fvsAnnKeyB: "2"},
+			new:    annotations{fvsAnnKeyB: "2"},
+			target: annotations{fvsAnnCreatedBy: "csi", fvsAnnKeyA: "1", fvsAnnKeyB: "2"},
+			want:   annotations{fvsAnnCreatedBy: "csi", fvsAnnKeyB: "2"},
 		},
 		{
 			name:     "changed during provisioning, seen when the PVC becomes Bound",
 			old:      annotations{fvsAnnKeyA: "2"},
 			new:      annotations{fvsAnnKeyA: "2"},
 			oldPhase: v1.ClaimPending,
-			target:   annotations{fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA},
-			want:     annotations{fvsAnnKeyA: "2", fvsAnnRecord: fvsAnnKeyA},
+			target:   annotations{fvsAnnKeyA: "1"},
+			want:     annotations{fvsAnnKeyA: "2"},
 		},
 		{
 			name:   "feature disabled",
@@ -212,7 +214,7 @@ func TestSyncFVSAnnotationsOnPVCUpdate_UnrelatedUpdate(t *testing.T) {
 func TestReconcileFVSAnnotations(t *testing.T) {
 	ctx := context.Background()
 	const flavor = cnstypes.CnsClusterFlavorWorkload
-	want := annotations{fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA}
+	want := annotations{fvsAnnKeyA: "1"}
 
 	t.Run("repairs a missed update despite another volume failing", func(t *testing.T) {
 		f := newFVSAnnFixture(t, flavor, annotations{fvsAnnKeyA: "1"}, nil)
@@ -246,7 +248,7 @@ func TestReconcileGuestFVSAnnotations(t *testing.T) {
 		mutate func(t *testing.T, f *fvsAnnFixture)
 		want   annotations
 	}{
-		{name: "FVS PVC", want: annotations{fvsAnnKeyA: "1", fvsAnnRecord: fvsAnnKeyA}},
+		{name: "FVS PVC", want: annotations{fvsAnnKeyA: "1"}},
 		{name: "feature disabled", mutate: func(*testing.T, *fvsAnnFixture) {
 			IsVsanFileVolumeServiceEnabled = false
 		}},

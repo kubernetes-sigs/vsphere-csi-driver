@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -655,7 +656,7 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 					if common.IsFVSPersistentVolumeClaim(guestPVC) {
 						// The Supervisor copies these on to the FileVolume CR. The syncer propagates
 						// later changes.
-						annotations, _, _ = common.SyncFVSAnnotations(guestPVC.Annotations, annotations)
+						maps.Copy(annotations, common.FVSAnnotations(guestPVC.Annotations))
 						if v, ok := guestPVC.Annotations[common.AnnGuestClusterRequestedTopology]; ok &&
 							strings.TrimSpace(v) != "" {
 							normalized, err := validateGuestClusterRequestedTopologyAnnotation(v)

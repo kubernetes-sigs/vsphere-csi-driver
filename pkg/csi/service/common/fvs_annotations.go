@@ -18,6 +18,7 @@ package common
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -39,12 +40,9 @@ func isPropagatedFVSAnnotation(key string) bool {
 	return strings.HasPrefix(key, FVSAnnotationPrefix) && key != fvv1alpha1.AnnotationCreatedBy
 }
 
-// FVSAnnotationsEqual reports whether two objects carry the same propagated File Volume Service annotations.
-func FVSAnnotationsEqual(a, b map[string]string) bool {
-	return maps.Equal(propagatedFVSAnnotations(a), propagatedFVSAnnotations(b))
-}
-
-func propagatedFVSAnnotations(annotations map[string]string) map[string]string {
+// FVSAnnotations returns the annotations that are propagated from a PVC towards the FileVolume CR: the ones
+// with FVSAnnotationPrefix, except created-by.
+func FVSAnnotations(annotations map[string]string) map[string]string {
 	out := make(map[string]string)
 	for key, value := range annotations {
 		if isPropagatedFVSAnnotation(key) {
@@ -54,61 +52,65 @@ func propagatedFVSAnnotations(annotations map[string]string) map[string]string {
 	return out
 }
 
-// SyncFVSAnnotations computes the annotations of target after copying the File Volume Service annotations
-// (FVSAnnotationPrefix) of source to it. It is used for both hops: guest PVC to Supervisor PVC, and
-// Supervisor PVC to FileVolume CR.
-//
-// The target can have annotations with this prefix that did not come from source, for example ones set by the
-// File Volume Service on the FileVolume. The keys copied from source are therefore recorded on the target in
-// AnnKeyPropagatedFVSAnnotations, and only those are updated or removed. A key that source wants to set to a
-// different value than the one the target already has from elsewhere is left alone and returned in conflicts.
+// syncFVSAnnotations computes the annotations of target after propagating the ones of source to it. Keys of the
+// target for which owned returns true are updated or removed to match source. A key that the target has from
+// elsewhere is left alone, and returned in conflicts if source wants a different value.
 //
 // Neither input is modified. changed is false when result equals target.
-func SyncFVSAnnotations(source, target map[string]string) (result map[string]string, changed bool,
-	conflicts []string) {
+func syncFVSAnnotations(source, target map[string]string, owned func(key string) bool) (
+	result map[string]string, changed bool, conflicts []string) {
 	result = make(map[string]string, len(target))
 	maps.Copy(result, target)
-	desired := propagatedFVSAnnotations(source)
+	desired := FVSAnnotations(source)
 
-	owned := make(map[string]struct{})
-	for _, key := range strings.Split(target[AnnKeyPropagatedFVSAnnotations], ",") {
-		// The record can be edited by users of the target, so it must not extend what is managed here.
-		if !isPropagatedFVSAnnotation(key) {
-			continue
-		}
-		owned[key] = struct{}{}
-		if _, ok := desired[key]; !ok {
+	for key := range FVSAnnotations(target) {
+		if _, ok := desired[key]; !ok && owned(key) {
 			delete(result, key)
 		}
 	}
-
-	var propagated []string
 	for _, key := range slices.Sorted(maps.Keys(desired)) {
-		if _, ok := owned[key]; !ok {
-			if existing, exists := target[key]; exists {
-				if existing != desired[key] {
-					conflicts = append(conflicts, key)
-				}
-				continue
+		if existing, exists := target[key]; exists && !owned(key) {
+			if existing != desired[key] {
+				conflicts = append(conflicts, key)
 			}
+			continue
 		}
 		result[key] = desired[key]
-		propagated = append(propagated, key)
-	}
-
-	if len(propagated) > 0 {
-		result[AnnKeyPropagatedFVSAnnotations] = strings.Join(propagated, ",")
-	} else {
-		delete(result, AnnKeyPropagatedFVSAnnotations)
 	}
 	return result, !maps.Equal(result, target), conflicts
+}
+
+// annotationsSetBy returns the annotation keys of obj that the field manager set last, from the ownership that
+// the API server tracks in metadata.managedFields. A key that another manager has since changed is not included.
+func annotationsSetBy(obj metav1.Object, manager string) (map[string]struct{}, error) {
+	keys := make(map[string]struct{})
+	for _, entry := range obj.GetManagedFields() {
+		if entry.Manager != manager || entry.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+		}
+		if err := json.Unmarshal(entry.FieldsV1.GetRawBytes(), &fields); err != nil {
+			return nil, fmt.Errorf("parse managedFields of manager %q: %w", manager, err)
+		}
+		for field := range fields.Metadata.Annotations {
+			if key, ok := strings.CutPrefix(field, "f:"); ok {
+				keys[key] = struct{}{}
+			}
+		}
+	}
+	return keys, nil
 }
 
 // PVCGetter returns the PVC whose File Volume Service annotations are propagated.
 type PVCGetter func(ctx context.Context) (*v1.PersistentVolumeClaim, error)
 
-// PropagateFVSAnnotationsToPVC propagates the File Volume Service annotations of a guest PVC to its
-// Supervisor PVC.
+// PropagateFVSAnnotationsToPVC makes the File Volume Service annotations of a Supervisor PVC match the ones of
+// its guest PVC. All of them come from the guest cluster, because the Supervisor webhook does not let users set
+// them on a Supervisor PVC.
 func PropagateFVSAnnotationsToPVC(ctx context.Context, client kubernetes.Interface, namespace, name string,
 	source PVCGetter) error {
 	pvcs := client.CoreV1().PersistentVolumeClaims(namespace)
@@ -123,11 +125,15 @@ func PropagateFVSAnnotationsToPVC(ctx context.Context, client kubernetes.Interfa
 			}
 			_, err = pvcs.Patch(ctx, name, patch.Type(), data, metav1.PatchOptions{})
 			return err
+		},
+		func(ctrlclient.Object) (func(string) bool, error) {
+			return func(string) bool { return true }, nil
 		})
 }
 
 // PropagateFVSAnnotationsToFileVolume propagates the File Volume Service annotations of a Supervisor PVC to
-// its FileVolume CR.
+// its FileVolume CR. The File Volume Service can set annotations with the same prefix on the FileVolume. Only the
+// ones that the driver set, as tracked by the API server for FileVolumeFieldOwner, are updated or removed.
 func PropagateFVSAnnotationsToFileVolume(ctx context.Context, client ctrlclient.Client, namespace, name string,
 	source PVCGetter) error {
 	return propagateFVSAnnotations(ctx, source, fmt.Sprintf("FileVolume %s/%s", namespace, name),
@@ -136,15 +142,23 @@ func PropagateFVSAnnotationsToFileVolume(ctx context.Context, client ctrlclient.
 			return fv, client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: name}, fv)
 		},
 		func(target ctrlclient.Object, patch ctrlclient.Patch) error {
-			return client.Patch(ctx, target, patch)
+			return client.Patch(ctx, target, patch, ctrlclient.FieldOwner(FileVolumeFieldOwner))
+		},
+		func(target ctrlclient.Object) (func(string) bool, error) {
+			keys, err := annotationsSetBy(target, FileVolumeFieldOwner)
+			return func(key string) bool {
+				_, ok := keys[key]
+				return ok
+			}, err
 		})
 }
 
-// propagateFVSAnnotations applies SyncFVSAnnotations to the object returned by get. The patch is conditional on
-// the resourceVersion that was read, and is computed again on a conflict: a concurrent propagation could
-// otherwise overwrite the record of propagated keys, and a key missing from it is never updated or removed.
+// propagateFVSAnnotations applies syncFVSAnnotations to the object returned by get, with the keys that ownership
+// reports as owned. The patch is conditional on the resourceVersion that was read, and is computed again on a
+// conflict, so that it cannot revert a concurrent propagation or a change by the File Volume Service.
 func propagateFVSAnnotations(ctx context.Context, source PVCGetter, targetName string,
-	get func() (ctrlclient.Object, error), apply func(ctrlclient.Object, ctrlclient.Patch) error) error {
+	get func() (ctrlclient.Object, error), apply func(ctrlclient.Object, ctrlclient.Patch) error,
+	ownership func(ctrlclient.Object) (func(key string) bool, error)) error {
 	log := logger.GetLogger(ctx)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		target, err := get()
@@ -156,10 +170,14 @@ func propagateFVSAnnotations(ctx context.Context, source PVCGetter, targetName s
 		if err != nil {
 			return err
 		}
-		annotations, changed, conflicts := SyncFVSAnnotations(pvc.Annotations, target.GetAnnotations())
+		owned, err := ownership(target)
+		if err != nil {
+			return err
+		}
+		annotations, changed, conflicts := syncFVSAnnotations(pvc.Annotations, target.GetAnnotations(), owned)
 		if len(conflicts) > 0 {
 			log.Warnf("not propagating annotations %v of PVC %s/%s: %s already has them with different values "+
-				"that were not propagated from the PVC", conflicts, pvc.Namespace, pvc.Name, targetName)
+				"that were not set by the CSI driver", conflicts, pvc.Namespace, pvc.Name, targetName)
 		}
 		if !changed {
 			return nil

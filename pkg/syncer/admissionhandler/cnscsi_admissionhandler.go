@@ -265,6 +265,16 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 			if !resp.Allowed {
 				return
 			}
+			resp = validatePVCAnnotationsForFVS(ctx, req, func(ctx context.Context, username string) (bool, error) {
+				return validatePvCSIServiceAccount(ctx, username, h.Client, vsphereClusterCache{
+					store:     h.vsphereClusterStore,
+					hasSynced: h.vsphereClusterHasSynced,
+					version:   h.vsphereClusterVersion,
+				})
+			})
+			if !resp.Allowed {
+				return
+			}
 		}
 		if featureGateBlockVolumeSnapshotEnabled {
 			admissionResp := validatePVC(ctx, &req.AdmissionRequest)

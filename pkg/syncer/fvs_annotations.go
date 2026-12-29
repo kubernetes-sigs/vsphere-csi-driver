@@ -19,6 +19,7 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	v1 "k8s.io/api/core/v1"
@@ -41,7 +42,8 @@ func syncFVSAnnotationsOnPVCUpdate(ctx context.Context, oldPvc, newPvc *v1.Persi
 	if !IsVsanFileVolumeServiceEnabled {
 		return
 	}
-	if oldPvc.Status.Phase == v1.ClaimBound && common.FVSAnnotationsEqual(oldPvc.Annotations, newPvc.Annotations) {
+	if oldPvc.Status.Phase == v1.ClaimBound &&
+		maps.Equal(common.FVSAnnotations(oldPvc.Annotations), common.FVSAnnotations(newPvc.Annotations)) {
 		return
 	}
 
