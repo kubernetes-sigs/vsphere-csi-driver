@@ -330,17 +330,34 @@ func CompareKubernetesMetadata(ctx context.Context, k8sMetaData *cnstypes.CnsKub
 	return labelsMatch
 }
 
+// ErrNoCandidateDatastores is returned by GetCandidateDatastoresInCluster when vCenter answered and the cluster
+// has no hosts, or no datastore accessible from them. It is an answer about the cluster, unlike a failure to read it.
+var ErrNoCandidateDatastores = errors.New("no candidate datastores were found")
+
 // GetCandidateDatastoresInClusters gets the shared datastores and vSAN-direct
 // managed datastores of given VC clusters from GetCandidateDatastoresInCluster and
-// returns a map of clusterID -> array of datastores
+// returns a map of clusterID -> array of datastores.
+//
+// A cluster that has no candidate datastores is logged and left out of the map. Any other failure to read a
+// cluster is returned, joined across clusters, together with the map of the clusters that could be read. Callers
+// must not treat the map as complete when the error is set: a cluster that is missing because it could not be read,
+// for example after a reload replaced the instance and logged out the session in use (ErrVirtualCenterReplaced,
+// NotAuthenticated), would make a caller that deletes what it did not find delete the StoragePools of that cluster.
 func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, clusterIDs []string,
-	includevSANDirectDatastores bool) map[string][]*DatastoreInfo {
+	includevSANDirectDatastores bool) (map[string][]*DatastoreInfo, error) {
 	log := logger.GetLogger(ctx)
 
 	clusterIDToDSs := make(map[string][]*DatastoreInfo)
+	var readErrs []error
 	for _, clusterID := range clusterIDs {
 		sharedDSs, vsanDirectDSs, err := GetCandidateDatastoresInCluster(ctx, vc, clusterID, includevSANDirectDatastores)
 		if err != nil {
+			if !errors.Is(err, ErrNoCandidateDatastores) {
+				log.Errorf("Getting datastores for the cluster %s failed - err: %v", clusterID, err)
+				readErrs = append(readErrs, fmt.Errorf("failed to read the datastores of the cluster %s: %w",
+					clusterID, err))
+				continue
+			}
 			log.Warnf("Getting datastores for the cluster %s failed - err: %s", clusterID, err)
 			continue
 		}
@@ -348,7 +365,7 @@ func GetCandidateDatastoresInClusters(ctx context.Context, vc *VirtualCenter, cl
 		clusterIDToDSs[clusterID] = append(sharedDSs, vsanDirectDSs...)
 	}
 
-	return clusterIDToDSs
+	return clusterIDToDSs, errors.Join(readErrs...)
 }
 
 // GetCandidateDatastoresInCluster gets the shared datastores and vSAN-direct
@@ -363,10 +380,10 @@ func GetCandidateDatastoresInCluster(ctx context.Context, vc *VirtualCenter, clu
 	// Find datastores shared across all hosts in given cluster.
 	hosts, err := vc.GetHostsByCluster(ctx, clusterID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get hosts from VC. Err: %+v", err)
+		return nil, nil, fmt.Errorf("failed to get hosts from VC. Err: %w", err)
 	}
 	if len(hosts) == 0 {
-		return nil, nil, fmt.Errorf("empty List of hosts returned from VC")
+		return nil, nil, fmt.Errorf("%w: empty list of hosts returned from VC", ErrNoCandidateDatastores)
 	}
 
 	sharedDatastores := make([]*DatastoreInfo, 0)
@@ -427,8 +444,8 @@ func GetCandidateDatastoresInCluster(ctx context.Context, vc *VirtualCenter, clu
 		if includevSANDirectDatastores {
 			dsKind = "shared or vSAN Direct datastore"
 		}
-		return nil, nil, fmt.Errorf("no candidate datastores were found: no %s is accessible from the hosts "+
-			"of vCenter cluster %q", dsKind, clusterID)
+		return nil, nil, fmt.Errorf("%w: no %s is accessible from the hosts of vCenter cluster %q",
+			ErrNoCandidateDatastores, dsKind, clusterID)
 	}
 	log.Debugf("Found shared datastores: %+v and vSAN Direct datastores: %+v", sharedDatastores,
 		vsanDirectDatastores)

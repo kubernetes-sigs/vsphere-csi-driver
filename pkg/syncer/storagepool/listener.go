@@ -241,8 +241,16 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 	}
 
 	// Get datastores from VC.
-	clusterIDToDSs := cnsvsphere.GetCandidateDatastoresInClusters(ctx, &vc,
+	// If a cluster cannot be read, for example because a reload replaced the instance and logged out the session
+	// this snapshot uses, keep reconciling the clusters that could be read, but do not delete anything: the
+	// StoragePools of the clusters that could not be read would look unknown, and deleteStoragePools would delete
+	// them. The next reconcile runs on the instance the controllers use.
+	clusterIDToDSs, readErr := cnsvsphere.GetCandidateDatastoresInClusters(ctx, &vc,
 		spCtl.clusterIDs, true)
+	if readErr != nil {
+		log.Errorf("failed to get the datastores of some clusters, StoragePools will not be deleted. Err: %+v",
+			readErr)
+	}
 	validStoragePoolNames := make(map[string]bool)
 	// Create StoragePools that are missing and add them to intendedStateMap.
 	for clusterID, DSs := range clusterIDToDSs {
@@ -269,6 +277,10 @@ func ReconcileAllStoragePools(ctx context.Context, scWatchCntlr *StorageClassWat
 				}
 			}
 		}
+	}
+
+	if readErr != nil {
+		return readErr
 	}
 
 	// Delete unknown StoragePool instances owned by this driver.

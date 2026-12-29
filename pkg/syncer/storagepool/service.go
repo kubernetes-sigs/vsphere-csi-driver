@@ -46,6 +46,10 @@ type Service struct {
 var (
 	defaultStoragePoolService     = new(Service)
 	defaultStoragePoolServiceLock sync.Mutex
+	// latestResetVC is the instance the last ResetVC switched to, kept under defaultStoragePoolServiceLock even
+	// when there were no controllers to switch yet. InitStoragePoolService reads it when it publishes the
+	// service.
+	latestResetVC *cnsvsphere.VirtualCenter
 )
 
 // InitStoragePoolService initializes the StoragePool service that updates
@@ -154,14 +158,30 @@ func InitStoragePoolService(ctx context.Context,
 	storagePoolService.clusterIDs = clusterIDs
 
 	// Create the default Service.
-	defaultStoragePoolServiceLock.Lock()
-	defaultStoragePoolService = storagePoolService
-	defaultStoragePoolServiceLock.Unlock()
+	publishStoragePoolService(ctx, storagePoolService, vc)
 
 	startPropertyCollectorListener(ctx)
 
 	log.Infof("Done initializing Storage Pool Service")
 	return nil
+}
+
+// publishStoragePoolService makes svc the default service. svc's controllers got vc some time ago. If a reload ran
+// since, ResetVC found no controllers to switch and only recorded its instance, while vc is, or is about to be,
+// logged out and refused by Connect. Switch the controllers to the recorded instance here, under the lock ResetVC
+// holds, so that either ResetVC or this does the switch, whichever order they run in.
+func publishStoragePoolService(ctx context.Context, svc *Service, vc *cnsvsphere.VirtualCenter) {
+	log := logger.GetLogger(ctx)
+	defaultStoragePoolServiceLock.Lock()
+	defer defaultStoragePoolServiceLock.Unlock()
+	if latestResetVC != nil && latestResetVC != vc {
+		log.Info("A reload replaced the vCenter connection while the StoragePool service was starting. " +
+			"Switching its controllers to the new connection.")
+		svc.spController.vc = latestResetVC
+		svc.scWatchCntlr.vc = latestResetVC
+		svc.migrationCntlr.vc = latestResetVC
+	}
+	defaultStoragePoolService = svc
 }
 
 // GetScWatch returns the active StorageClassWatch initialized in this service.
@@ -208,6 +228,7 @@ func resetControllers(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 	log := logger.GetLogger(ctx)
 	defaultStoragePoolServiceLock.Lock()
 	defer defaultStoragePoolServiceLock.Unlock()
+	latestResetVC = vc
 	resetspControllerVC := false
 	resetscwatchControllerVC := false
 	resetmigrationControllerVC := false

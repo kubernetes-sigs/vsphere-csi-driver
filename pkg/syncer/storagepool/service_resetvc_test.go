@@ -173,3 +173,63 @@ func TestResetVCDoesNotHangOnAnSPBMThatNeverAnswers(t *testing.T) {
 	defaultStoragePoolServiceLock.Unlock()
 	require.NoError(t, next.Disconnect(ctx))
 }
+
+// TestPublishSwitchesToTheInstanceAReloadStartedWhileStarting covers a reload that runs while InitStoragePoolService
+// is between getting its instance and publishing the service. ResetVC then finds no controllers and skips them. The
+// controllers must not stay on the replaced instance, which Connect refuses from then on.
+func TestPublishSwitchesToTheInstanceAReloadStartedWhileStarting(t *testing.T) {
+	ctx := context.Background()
+	started := &cnsvsphere.VirtualCenter{Config: &cnsvsphere.VirtualCenterConfig{}, ClientMutex: &sync.Mutex{}}
+	withStoragePoolService(t, &cnsvsphere.VirtualCenter{ClientMutex: &sync.Mutex{}}) // restores the default on cleanup
+	defaultStoragePoolServiceLock.Lock()
+	defaultStoragePoolService = new(Service) // not initialized yet
+	savedLatest := latestResetVC
+	latestResetVC = nil
+	defaultStoragePoolServiceLock.Unlock()
+	t.Cleanup(func() {
+		defaultStoragePoolServiceLock.Lock()
+		latestResetVC = savedLatest
+		defaultStoragePoolServiceLock.Unlock()
+	})
+
+	reloaded := simulatedVC(t, true)
+	ResetVC(ctx, reloaded) // the reload: no controllers yet, so it can only record the instance
+
+	svc := &Service{
+		spController:   &SpController{vc: started},
+		scWatchCntlr:   &StorageClassWatch{vc: started},
+		migrationCntlr: &migrationController{vc: started},
+	}
+	publishStoragePoolService(ctx, svc, started)
+
+	require.Same(t, reloaded, svc.spController.vc)
+	require.Same(t, reloaded, svc.scWatchCntlr.vc)
+	require.Same(t, reloaded, svc.migrationCntlr.vc)
+	require.Same(t, svc, defaultStoragePoolService)
+	require.NoError(t, reloaded.Disconnect(ctx))
+}
+
+// TestPublishKeepsTheInstanceWhenNoReloadRan is the common case: nothing to switch.
+func TestPublishKeepsTheInstanceWhenNoReloadRan(t *testing.T) {
+	started := &cnsvsphere.VirtualCenter{Config: &cnsvsphere.VirtualCenterConfig{}, ClientMutex: &sync.Mutex{}}
+	withStoragePoolService(t, started)
+	defaultStoragePoolServiceLock.Lock()
+	savedLatest := latestResetVC
+	latestResetVC = nil
+	defaultStoragePoolServiceLock.Unlock()
+	t.Cleanup(func() {
+		defaultStoragePoolServiceLock.Lock()
+		latestResetVC = savedLatest
+		defaultStoragePoolServiceLock.Unlock()
+	})
+
+	svc := &Service{
+		spController:   &SpController{vc: started},
+		scWatchCntlr:   &StorageClassWatch{vc: started},
+		migrationCntlr: &migrationController{vc: started},
+	}
+	publishStoragePoolService(context.Background(), svc, started)
+
+	require.Same(t, started, svc.spController.vc)
+	require.Same(t, svc, defaultStoragePoolService)
+}
