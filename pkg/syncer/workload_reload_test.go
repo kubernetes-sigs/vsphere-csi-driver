@@ -234,6 +234,25 @@ func TestWorkloadReloadConfigurationReconnectLeavesNoExtraSession(t *testing.T) 
 	assert.Same(t, registered, cached, "the registry and the instance cache must hold the same instance")
 }
 
+// TestWorkloadReloadConfigurationReconnectDoesNotNeedSPBM checks that a reload does not depend on SPBM: the test
+// vCenter has no SPBM endpoint, and the reload must still switch the volume manager to the new instance and log
+// the previous one out. CNS must not stop following the reload because SPBM is down.
+func TestWorkloadReloadConfigurationReconnectDoesNotNeedSPBM(t *testing.T) {
+	ctx := context.Background()
+	e := newWorkloadReloadTestEnv(t)
+	old, err := cnsvsphere.GetVirtualCenterInstanceForVCenterConfig(ctx, e.vcconfig, false)
+	require.NoError(t, err)
+	before := liveSessions(t, e.server)
+
+	require.NoError(t, ReloadConfiguration(e.syncer, true))
+
+	require.Len(t, e.volMgr.resetVCs, 1, "the volume manager must switch to the new instance")
+	assert.NotSame(t, old, e.volMgr.resetVCs[0])
+	_, connected := old.ClientVersion()
+	assert.False(t, connected, "the previous instance must be logged out")
+	assert.Equal(t, before, liveSessions(t, e.server), "the reload must keep exactly one session")
+}
+
 // TestWorkloadReloadConfigurationReconnectSwitchesBeforeDisconnecting guards against logging out the instance in
 // use before its replacement is stored: operations that run during the switch must see a connected instance.
 func TestWorkloadReloadConfigurationReconnectSwitchesBeforeDisconnecting(t *testing.T) {

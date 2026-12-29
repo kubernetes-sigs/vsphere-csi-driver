@@ -183,12 +183,29 @@ func ResetVC(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
 		log.Errorf("VirtualCenter not given to Reset")
 		return
 	}
-	err := vc.ConnectPbm(ctx)
-	if err != nil {
-		log.Errorf("Failed to connect to SPBM service. Err: %+v", err)
-		return
-	}
 	log.Info("Resetting VC connection in StoragePool service")
+	// Switch the controllers first. The reload logs the previous instance out, and a controller left on it would log
+	// in on it again, with nothing to log that session out. Nothing below may keep them from switching.
+	resetControllers(ctx, vc)
+
+	// Connecting SPBM now is only a warm-up and is best effort: the storage pool code reaches SPBM through
+	// PbmRetrieveContent and PbmCheckCompatibility, and both connect SPBM themselves. It runs without
+	// defaultStoragePoolServiceLock, and is bounded, because the reload holds the reload lock around this call and
+	// an SPBM endpoint that accepts the request and never answers would otherwise block every later reload.
+	pbmCtx, cancel := context.WithTimeout(ctx, pbmConnectTimeout)
+	defer cancel()
+	if err := vc.ConnectPbm(pbmCtx); err != nil {
+		log.Warnf("Failed to connect to SPBM service on the new vCenter connection, the storage pool service "+
+			"connects it when it needs it. Err: %+v", err)
+	}
+}
+
+// pbmConnectTimeout bounds the SPBM connection ResetVC makes after it has switched the controllers.
+var pbmConnectTimeout = 30 * time.Second
+
+// resetControllers points the storage pool controllers at vc, and records vc for a service that is still starting.
+func resetControllers(ctx context.Context, vc *cnsvsphere.VirtualCenter) {
+	log := logger.GetLogger(ctx)
 	defaultStoragePoolServiceLock.Lock()
 	defer defaultStoragePoolServiceLock.Unlock()
 	resetspControllerVC := false
