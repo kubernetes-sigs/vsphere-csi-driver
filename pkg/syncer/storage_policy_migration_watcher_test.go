@@ -549,6 +549,11 @@ func (f *fakeVolumeInfoServiceImpl) VolumeInfoCrExistsForVolume(
 	return false, nil
 }
 
+func (f *fakeVolumeInfoServiceImpl) GetLiveVolumeInfo(
+	_ context.Context, _ string) (*cnsvolumeinfov1alpha1.CNSVolumeInfo, error) {
+	return nil, nil
+}
+
 func (f *fakeVolumeInfoServiceImpl) GetVolumeInfoForVolumeID(
 	_ context.Context, volumeID string) (*cnsvolumeinfov1alpha1.CNSVolumeInfo, error) {
 	f.mu.Lock()

@@ -111,6 +111,11 @@ const (
 	// ConditionVMDeleteProtectionConfigured reports that keepAfterDeleteVm was
 	// cleared and recorded on the PVC, or that this registration does not require it.
 	ConditionVMDeleteProtectionConfigured = "VMDeleteProtectionConfigured"
+	// ConditionStorageQuotaCharged records that this registration must not add the
+	// volume's capacity to the Used field of the StoragePolicyUsage again. It is
+	// published before the charge is attempted, and moves back to False only if
+	// the charge is known not to have been applied.
+	ConditionStorageQuotaCharged = "StorageQuotaCharged"
 )
 
 // Reasons reported on CnsRegisterVolume conditions.
@@ -207,6 +212,13 @@ const (
 	// remaining bookkeeping (CnsVolumeInfo, storage quota accounting) is being
 	// applied.
 	ReasonFinalizing = "Finalizing"
+
+	// ReasonChargeAttempted is set on ConditionStorageQuotaCharged when this
+	// registration charges the volume, or leaves it to the full sync to count.
+	ReasonChargeAttempted = "ChargeAttempted"
+	// ReasonChargeNotApplied is set on ConditionStorageQuotaCharged when the
+	// charge was not applied and will be retried.
+	ReasonChargeNotApplied = "ChargeNotApplied"
 
 	// VM-delete-protection failures are retryable and do not undo PVC binding.
 	ReasonClearingKeepAfterDeleteVm      = "ClearingKeepAfterDeleteVm"

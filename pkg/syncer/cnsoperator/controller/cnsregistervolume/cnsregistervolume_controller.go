@@ -53,10 +53,8 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/util"
 
 	clientset "k8s.io/client-go/kubernetes"
-	clientConfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 	apis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsregistervolumev1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsregistervolume/v1alpha1"
-	storagepolicyusagev1alpha3 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/storagepolicy/v1alpha3"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	commonconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
@@ -1311,6 +1309,19 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			falseCondition(cnsregistervolumev1alpha1.ConditionReady, cnsregistervolumev1alpha1.ReasonFinalizing,
 				"Applying CnsVolumeInfo and storage quota accounting"))
 		if syncer.IsPodVMOnStretchSupervisorFSSEnabled {
+			// Charge the quota before creating the CnsVolumeInfo: chargeStorageQuota takes an existing
+			// CnsVolumeInfo to mean that the full sync counts this volume.
+			if isRestore {
+				// A restore whose PV is going away is retried without touching the quota.
+				if err = r.checkRestoredPVIsLive(ctx, pvName, volumeID); err != nil {
+					setInstanceError(ctx, r, instance, err.Error())
+					return reconcile.Result{RequeueAfter: timeout}, nil
+				}
+			}
+			if err = r.chargeStorageQuota(ctx, instance, volumeID, storageClassName, pvCapacity, isRestore); err != nil {
+				log.Errorf("failed to charge storage quota of volume %q: %v", volumeID, err)
+				return reconcile.Result{RequeueAfter: timeout}, nil
+			}
 			if isRestore {
 				// The restored CnsVolumeInfo is created already carrying the snapshot size of the deleted
 				// volume, so the snapshot usage of the namespace does not drop during the restore.
@@ -1340,64 +1351,6 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 					return reconcile.Result{RequeueAfter: timeout}, nil
 				}
 			}
-
-			restConfig, err := clientConfig.GetConfig()
-			if err != nil {
-				log.Errorf("failed to get Kubernetes config. Err: %+v", err)
-				return reconcile.Result{RequeueAfter: timeout}, nil
-			}
-			cnsOperatorClient, err := k8s.NewClientForGroup(ctx,
-				restConfig, apis.GroupName)
-			if err != nil {
-				log.Errorf("failed to create cns operator client. Err: %v", err)
-				return reconcile.Result{RequeueAfter: timeout}, nil
-			}
-
-			namespace := instance.Namespace
-			storagePolicyUsageCRName := storageClassName + "-" +
-				storagepolicyusagev1alpha3.NameSuffixForPVC
-			storagePolicyUsageCR := &storagepolicyusagev1alpha3.StoragePolicyUsage{}
-			err = cnsOperatorClient.Get(ctx, apitypes.NamespacedName{
-				Namespace: namespace,
-				Name:      storagePolicyUsageCRName},
-				storagePolicyUsageCR)
-			if err != nil {
-				log.Errorf("failed to fetch %s instance with name %q from supervisor namespace %q. Error: %+v",
-					storagepolicyusagev1alpha3.CRDSingular, storagePolicyUsageCRName,
-					namespace, err)
-				return reconcile.Result{RequeueAfter: timeout}, nil
-			}
-
-			// Charge this PVC's capacity to Used in a single update. The volume already exists, so
-			// there is no in-flight operation to reserve for; going through Reserved would take two
-			// updates, and a failure between them leaves Reserved inflated, which full sync does not
-			// correct. Reserved is left untouched, so reservations of other in-flight operations on
-			// this StoragePolicyUsage are not affected.
-			err = syncer.UpdateStoragePolicyUsage(ctx, cnsOperatorClient, storagePolicyUsageCR,
-				func(patchedStoragePolicyUsageCR *storagepolicyusagev1alpha3.StoragePolicyUsage) bool {
-					quotaUsage := patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage
-					if quotaUsage == nil {
-						quotaUsage = &storagepolicyusagev1alpha3.QuotaUsageDetails{}
-						patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage = quotaUsage
-					}
-					if quotaUsage.Used != nil {
-						quotaUsage.Used.Add(pvCapacity)
-					} else {
-						usedQty := *resource.NewQuantity(pvCapacity.Value(), pvCapacity.Format)
-						quotaUsage.Used = &usedQty
-					}
-					return true
-				})
-			if err != nil {
-				// Requeue so the volume's usage is not left unaccounted. If the update committed but
-				// its response was lost, Used may be counted twice until full sync recomputes it.
-				log.Errorf("patching operation failed for StoragePolicyUsage CR: %q in namespace: %q. err: %v",
-					storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace, err)
-				return reconcile.Result{RequeueAfter: timeout}, nil
-			}
-			log.Infof("Successfully increased the used field by %s "+
-				"for storagepolicyusage CR: %q in namespace: %q",
-				pvCapacity.String(), storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace)
 		}
 	}
 
@@ -1984,10 +1937,11 @@ func setInstanceConditions(ctx context.Context, r *ReconcileCnsRegisterVolume,
 	_ = publishConditions(ctx, r, instance, conds...)
 }
 
-// publishConditions is setInstanceConditions for the one caller that must know
+// publishConditions is setInstanceConditions for the callers that must know
 // whether the write landed: the PvcBound=True checkpoint, which reconcileDelete
 // relies on and which therefore has to be durable before any post-bind step
-// runs. It logs and rolls back exactly like setInstanceConditions, and returns
+// runs, and StorageQuotaCharged, which keeps the quota charge from being
+// repeated. It logs and rolls back exactly like setInstanceConditions, and returns
 // nil when nothing changed.
 func publishConditions(ctx context.Context, r *ReconcileCnsRegisterVolume,
 	instance *cnsregistervolumev1alpha1.CnsRegisterVolume, conds ...*metav1.Condition) error {
