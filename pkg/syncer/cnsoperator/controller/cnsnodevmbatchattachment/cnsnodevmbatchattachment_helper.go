@@ -1069,9 +1069,7 @@ func getVolumeMetadataMaps(ctx context.Context,
 		volumeId, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(
 			instance.Namespace, volume.PersistentVolumeClaim.ClaimName)
 		if !ok {
-			// Do not change this text: VM Operator looks for "failed to find volumeID for PVC" in the
-			// condition messages.
-			err := fmt.Errorf("failed to find volumeID for PVC %s", volume.PersistentVolumeClaim.ClaimName)
+			err := &unresolvedPVCError{pvc: volume.PersistentVolumeClaim.ClaimName}
 			log.Error(err)
 			unresolvedPVCs[volume.PersistentVolumeClaim.ClaimName] = err
 			continue
@@ -1087,44 +1085,79 @@ func getVolumeMetadataMaps(ctx context.Context,
 		pvcNameToVolumeIDInSpec: pvcNameToVolumeIDInSpec, unresolvedPVCs: unresolvedPVCs}
 }
 
-// onlyUnresolvedPVCsPending returns true, and the error to record on the instance, when the only thing
-// left to do for the instance is to wait for PVCs whose volumeID cannot be found yet (for example a boot
-// disk PVC that VM Operator added to the spec and that is not bound yet). That is the case when
+// unresolvedPVCError is the error for a spec PVC whose volumeID cannot be found, for example because
+// the PVC is not bound yet. Do not change its text: VM Operator looks for "failed to find volumeID for
+// PVC" in the condition messages.
+type unresolvedPVCError struct {
+	pvc string
+}
+
+func (e *unresolvedPVCError) Error() string {
+	return "failed to find volumeID for PVC " + e.pvc
+}
+
+// unresolvedPVCErrors returns the unresolvedPVCErrors in err, which may be joined with errors.Join, and
+// whether err holds nothing else. A nil err holds nothing else.
+func unresolvedPVCErrors(err error) ([]*unresolvedPVCError, bool) {
+	if err == nil {
+		return nil, true
+	}
+	if e, ok := err.(*unresolvedPVCError); ok {
+		return []*unresolvedPVCError{e}, true
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return nil, false
+	}
+	var found []*unresolvedPVCError
+	only := true
+	for _, e := range joined.Unwrap() {
+		inner, innerOnly := unresolvedPVCErrors(e)
+		found = append(found, inner...)
+		only = only && innerOnly
+	}
+	return found, only
+}
+
+// onlyUnresolvedPVCsPending returns true, and the error to record on the instance, when, according to
+// the spec and the status, the only thing left to do for the instance is to wait for PVCs whose
+// volumeID cannot be found yet (for example a boot disk PVC that VM Operator added to the spec and that
+// is not bound yet). That is the case when
 //   - at least one PVC in the spec is unresolved,
-//   - every other PVC in the spec is already attached according to the status, and
-//   - the status has no entry for a volume that is no longer in the spec (that one still needs a detach).
+//   - every other PVC in the spec is attached according to its status entry (same volume name and PVC),
+//     and that entry is for the volume the PVC resolves to now (the PVC was not recreated), and
+//   - every status entry is for a volume name and PVC that are in the spec. Any other entry still needs
+//     a detach, including an entry for a volume name the spec now gives to another PVC.
 //
-// A reconcile in that state cannot attach or detach anything, but it would still list the disks of the VM
-// on vCenter, sweep the PVC reservations and compute detaches, which holds a worker for seconds on every
-// retry. The caller records the returned error and requeues, without that work.
+// The status does not show everything the full reconcile checks, for example the backing of an attached
+// disk or disks on the VM that the status does not know. The caller therefore only relies on this after
+// a full reconcile of the same generation (see canSkipFullReconcile).
 func onlyUnresolvedPVCsPending(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment) (bool, error) {
 	// This runs before getVmObject, so it must not touch the parts of the spec that are only
 	// guaranteed to be set further into the reconcile. It deliberately does not call
 	// getVolumeMetadataMaps, which dereferences ControllerKey and UnitNumber.
 	unresolvedPVCs := make(map[string]error)
-	volumeNamesInSpec := make(map[string]struct{}, len(instance.Spec.Volumes))
 	for _, volume := range instance.Spec.Volumes {
-		volumeNamesInSpec[volume.Name] = struct{}{}
 		pvcName := volume.PersistentVolumeClaim.ClaimName
-		if _, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(
-			instance.Namespace, pvcName); !ok {
-			// Do not change this text: VM Operator looks for "failed to find volumeID for PVC" in
-			// the condition messages. It matches the error getVolumeMetadataMaps records.
-			unresolvedPVCs[pvcName] = fmt.Errorf("failed to find volumeID for PVC %s", pvcName)
+		volumeID, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(instance.Namespace, pvcName)
+		if !ok {
+			unresolvedPVCs[pvcName] = &unresolvedPVCError{pvc: pvcName}
 			continue
 		}
-		// A PVC that resolves but is not attached yet is real work; run the full reconcile.
-		if !isPvcAttachedInStatus(instance, pvcName) {
+		// A PVC that resolves but is not attached yet, or whose PVC was recreated and now resolves to
+		// another volume, is real work; run the full reconcile.
+		if !isAttachedInStatusAs(instance, volume.Name, pvcName, volumeID) {
 			return false, nil
 		}
 	}
 	if len(unresolvedPVCs) == 0 {
 		return false, nil
 	}
-	// A status entry whose volume is no longer in the spec still needs a detach.
+	// A status entry whose volume name and PVC are not in the spec still needs a detach.
 	for i := range instance.Status.VolumeStatus {
-		if _, inSpec := volumeNamesInSpec[instance.Status.VolumeStatus[i].Name]; !inSpec {
+		entry := &instance.Status.VolumeStatus[i]
+		if !isSpecEntryOfPVC(instance, entry.Name, entry.PersistentVolumeClaim.ClaimName) {
 			return false, nil
 		}
 	}
@@ -1134,6 +1167,20 @@ func onlyUnresolvedPVCsPending(ctx context.Context,
 		errs = append(errs, unresolvedPVCs[pvcName])
 	}
 	return true, errors.Join(errs...)
+}
+
+// isAttachedInStatusAs returns true if the status entry of volume name and pvc is Attached=True and is
+// for volumeID.
+func isAttachedInStatusAs(instance *v1alpha1.CnsNodeVMBatchAttachment, name, pvc, volumeID string) bool {
+	for i := range instance.Status.VolumeStatus {
+		entry := &instance.Status.VolumeStatus[i]
+		if entry.Name != name || entry.PersistentVolumeClaim.ClaimName != pvc {
+			continue
+		}
+		return conditions.IsTrue(&entry.PersistentVolumeClaim, v1alpha1.ConditionAttached) &&
+			common.SameVolumeID(entry.PersistentVolumeClaim.CnsVolumeID, volumeID)
+	}
+	return false
 }
 
 // getAllPvcsAttachedToVM is used while the instance is being deleted. It returns every disk on the

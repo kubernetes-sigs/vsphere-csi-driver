@@ -270,6 +270,66 @@ type Reconciler struct {
 	// instanceLock to ensure that for an instance we have only
 	// one reconciliation at a time.
 	instanceLock sync.Map
+	// unresolvedOnlyReconciles: types.NamespacedName -> unresolvedOnlyReconcile, for the instances whose
+	// last full reconcile failed only because of PVCs without a volumeID (see canSkipFullReconcile).
+	// It is kept in memory only, so after a syncer restart every instance gets a full reconcile first.
+	unresolvedOnlyReconciles sync.Map
+}
+
+// fullReconcileInterval is how long reconciles of an instance may be skipped after its last full
+// reconcile (see canSkipFullReconcile). Once it has passed, the next reconcile is a full one again, so
+// that a disk that is on the VM but not in the status, or the other way round, is still repaired while
+// a PVC stays unbound.
+var fullReconcileInterval = 10 * time.Minute
+
+// unresolvedOnlyReconcile is a full reconcile of an instance that failed only because some spec PVCs
+// had no volumeID.
+type unresolvedOnlyReconcile struct {
+	uid        types.UID
+	generation int64
+	at         time.Time
+}
+
+// rememberUnresolvedOnlyReconcile records that the full reconcile of instance that just ended failed
+// only because of PVCs without a volumeID.
+func (r *Reconciler) rememberUnresolvedOnlyReconcile(key types.NamespacedName,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) {
+	r.unresolvedOnlyReconciles.Store(key, unresolvedOnlyReconcile{
+		uid: instance.UID, generation: instance.Generation, at: time.Now()})
+}
+
+// forgetUnresolvedOnlyReconcile makes the next reconcile of the instance a full one.
+func (r *Reconciler) forgetUnresolvedOnlyReconcile(key types.NamespacedName) {
+	r.unresolvedOnlyReconciles.Delete(key)
+}
+
+// canSkipFullReconcile returns true, and the error to record, when the reconcile of instance can skip
+// the full reconcile, which lists the disks of the VM on vCenter and holds a worker for seconds. That is
+// the case only when all of these hold:
+//   - The instance is not being deleted and has the CNS finalizer, so a deletion still detaches its disks.
+//   - A full reconcile of the same object and generation ended less than fullReconcileInterval ago and
+//     failed only because of PVCs without a volumeID. That reconcile compared the spec with the disks on
+//     the VM (backing included), cleaned up PVC reservations, lowered attach intents and recorded the
+//     errors in status. A spec change gives a new generation, so it always gets a full reconcile.
+//   - The spec and status still show nothing to do other than waiting for those PVCs
+//     (onlyUnresolvedPVCsPending). That also catches a PVC that was recreated or became resolvable
+//     since, which does not change the generation.
+func (r *Reconciler) canSkipFullReconcile(ctx context.Context, key types.NamespacedName,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (bool, error) {
+	if instance.DeletionTimestamp != nil ||
+		!controllerutil.ContainsFinalizer(instance, cnsoperatortypes.CNSFinalizer) {
+		return false, nil
+	}
+	value, ok := r.unresolvedOnlyReconciles.Load(key)
+	if !ok {
+		return false, nil
+	}
+	last, ok := value.(unresolvedOnlyReconcile)
+	if !ok || last.uid != instance.UID || last.generation != instance.Generation ||
+		time.Since(last.at) >= fullReconcileInterval {
+		return false, nil
+	}
+	return onlyUnresolvedPVCsPending(ctx, instance)
 }
 
 // Reconcile over CnsNodeVMBatchAttachment CR.
@@ -326,6 +386,7 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 			backOffDurationMapMutex.Lock()
 			delete(backOffDuration, request.NamespacedName)
 			backOffDurationMapMutex.Unlock()
+			r.forgetUnresolvedOnlyReconcile(request.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		log.Errorf("Error reading the CnsNodeVMBatchAttachment with name: %q on namespace: %q. Err: %+v",
@@ -343,18 +404,27 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 	}
 
 	// While the only thing left is to wait for PVCs that are not bound yet (typically the boot disk that VM
-	// Operator adds after power-on), do not run the full reconcile: it lists the VM's disks on vCenter and
-	// holds one of the workers for seconds on every retry, which delays the first attach of other VMs.
-	// The "failed to find volumeID for PVC" error is still recorded, so VM Operator sees it, and the
-	// instance is retried with the usual backoff.
-	if instance.DeletionTimestamp == nil {
-		if pending, pendingErr := onlyUnresolvedPVCsPending(batchAttachCtx, instance); pending {
-			log.Infof("Instance %s only waits for PVCs without a volumeID. Skipping the full reconcile. Err: %v",
-				request.NamespacedName.String(), pendingErr)
-			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout,
-				pendingErr)
+	// Operator adds after power-on), do not run the full reconcile on every retry: it lists the VM's disks on
+	// vCenter and holds one of the workers for seconds, which delays the first attach of other VMs. See
+	// canSkipFullReconcile for when that is safe. The "failed to find volumeID for PVC" errors are still
+	// recorded, in the Ready condition and in the status entries of the PVCs, so VM Operator sees them, and
+	// the instance is retried with the usual backoff.
+	if skip, pendingErr := r.canSkipFullReconcile(batchAttachCtx, request.NamespacedName, instance); skip {
+		log.Infof("Instance %s only waits for PVCs without a volumeID. Skipping the full reconcile. Err: %v",
+			request.NamespacedName.String(), pendingErr)
+		unresolved, _ := unresolvedPVCErrors(pendingErr)
+		for _, e := range unresolved {
+			// The full reconcile recorded these already; record them again in case that status
+			// update was lost. An attached PVC keeps Attached=True, as in the full reconcile.
+			if !isPvcAttachedInStatus(instance, e.pvc) {
+				markAttachFailed(batchAttachCtx, instance, e.pvc, "", e)
+			}
 		}
+		return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout,
+			pendingErr)
 	}
+	// This is a full reconcile. Only its own outcome may let later reconciles skip again.
+	r.forgetUnresolvedOnlyReconcile(request.NamespacedName)
 
 	// Get the VM object for the given UUID.
 	vm, err := getVmObject(batchAttachCtx, r.vmOperatorClient, r.configInfo, instance)
@@ -458,6 +528,13 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		// Call reconcile when deletion timestamp is not set on the instance.
 		err := r.reconcileInstanceWithoutDeletionTimestamp(batchAttachCtx, k8sClient, instance, volumesToDetach,
 			volumesToAttach, attachedFCDs, vm)
+		// Let the next reconciles skip the full reconcile only if this one failed for no other reason
+		// than PVCs without a volumeID: no failed attach, detach or attach-intent update, no failed
+		// PVC lookup for a detach, and no failed sweep.
+		if _, onlyUnresolved := unresolvedPVCErrors(volumeErr); err == nil && sweepErr == nil &&
+			volumeErr != nil && onlyUnresolved {
+			r.rememberUnresolvedOnlyReconcile(request.NamespacedName, instance)
+		}
 		// Put volumeErr first. The condition message is trimmed when it is too long, and VM Operator
 		// looks for the "failed to find volumeID" errors in it, so they must not be cut off.
 		if err = errors.Join(volumeErr, err); err != nil {

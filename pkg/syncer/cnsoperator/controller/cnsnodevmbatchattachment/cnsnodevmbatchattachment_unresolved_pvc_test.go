@@ -18,10 +18,26 @@ package cnsnodevmbatchattachment
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	k8sFake "k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
+	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
 
 // unresolvedSpecVolume returns a spec entry for pvc. ControllerKey and UnitNumber are set because
@@ -153,6 +169,37 @@ func TestOnlyUnresolvedPVCsPending(t *testing.T) {
 			want: false,
 		},
 		{
+			// The spec gave volume name disk-1 to a new PVC that is not bound yet, while the status
+			// entry of disk-1 is still for the old PVC. The old PVC's disk must be detached.
+			name:      "volume name given to a new unbound PVC",
+			volumeIDs: map[string]string{testNamespace + "/" + boundPVC: "vol-bound"},
+			instance: batchAttachmentFor(
+				[]v1alpha1.VolumeSpec{
+					unresolvedSpecVolume("disk-0", boundPVC),
+					unresolvedSpecVolume("disk-1", bootDiskPVC),
+				},
+				[]v1alpha1.VolumeStatus{
+					attachedVolumeStatus("disk-0", boundPVC, "vol-bound"),
+					attachedVolumeStatus("disk-1", "pvc-old", "vol-old"),
+				},
+			),
+			want: false,
+		},
+		{
+			// The attached PVC was deleted and recreated with the same name, so it now resolves to
+			// another volume. The new volume must be attached and the old disk detached.
+			name:      "attached PVC was recreated and resolves to another volume",
+			volumeIDs: map[string]string{testNamespace + "/" + boundPVC: "vol-new"},
+			instance: batchAttachmentFor(
+				[]v1alpha1.VolumeSpec{
+					unresolvedSpecVolume("disk-0", boundPVC),
+					unresolvedSpecVolume("disk-1", bootDiskPVC),
+				},
+				[]v1alpha1.VolumeStatus{attachedVolumeStatus("disk-0", boundPVC, "vol-bound")},
+			),
+			want: false,
+		},
+		{
 			// More than one PVC is unresolved; every one of them must be reported.
 			name:      "several unresolved PVCs are all reported",
 			volumeIDs: map[string]string{testNamespace + "/" + boundPVC: "vol-bound"},
@@ -236,4 +283,279 @@ func TestOnlyUnresolvedPVCsPendingErrorIsStable(t *testing.T) {
 	if a, b := strings.Index(first.Error(), "pvc-a"), strings.Index(first.Error(), "pvc-b"); a > b {
 		t.Errorf("expected the PVC names to be sorted, got %q", first.Error())
 	}
+}
+
+func TestUnresolvedPVCErrors(t *testing.T) {
+	a, b := &unresolvedPVCError{pvc: "pvc-a"}, &unresolvedPVCError{pvc: "pvc-b"}
+	other := fmt.Errorf("failed to attach")
+	for _, tt := range []struct {
+		name     string
+		err      error
+		wantPVCs []string
+		wantOnly bool
+	}{
+		{name: "nil", err: nil, wantOnly: true},
+		{name: "one unresolved PVC", err: a, wantPVCs: []string{"pvc-a"}, wantOnly: true},
+		{name: "joined unresolved PVCs", err: errors.Join(a, b), wantPVCs: []string{"pvc-a", "pvc-b"},
+			wantOnly: true},
+		{name: "nested joins", err: errors.Join(errors.Join(a), b), wantPVCs: []string{"pvc-a", "pvc-b"},
+			wantOnly: true},
+		{name: "unresolved PVC joined with another error", err: errors.Join(a, other),
+			wantPVCs: []string{"pvc-a"}, wantOnly: false},
+		{name: "only another error", err: other, wantOnly: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			found, only := unresolvedPVCErrors(tt.err)
+			var pvcs []string
+			for _, e := range found {
+				pvcs = append(pvcs, e.pvc)
+			}
+			assert.Equal(t, tt.wantPVCs, pvcs)
+			assert.Equal(t, tt.wantOnly, only)
+		})
+	}
+	assert.Equal(t, vmOperatorCacheMissText+" pvc-a", a.Error(), "VM Operator matches this text")
+}
+
+// TestCanSkipFullReconcile checks the conditions under which a reconcile may rely on the last full
+// reconcile instead of listing the disks of the VM on vCenter.
+func TestCanSkipFullReconcile(t *testing.T) {
+	const bootDiskPVC = "pvc-boot-disk"
+	key := types.NamespacedName{Namespace: testNamespace, Name: testCnsNodeVMBatchAttachmentName}
+	newInstance := func() *v1alpha1.CnsNodeVMBatchAttachment {
+		instance := batchAttachmentFor(
+			[]v1alpha1.VolumeSpec{
+				unresolvedSpecVolume("disk-0", "pvc-bound"),
+				unresolvedSpecVolume("disk-1", bootDiskPVC),
+			},
+			[]v1alpha1.VolumeStatus{attachedVolumeStatus("disk-0", "pvc-bound", "vol-bound")},
+		)
+		instance.Name, instance.Namespace = key.Name, key.Namespace
+		instance.UID, instance.Generation = "uid-1", 3
+		instance.Finalizers = []string{cnsoperatortypes.CNSFinalizer}
+		return instance
+	}
+	recent := unresolvedOnlyReconcile{uid: "uid-1", generation: 3, at: time.Now()}
+
+	for _, tt := range []struct {
+		name   string
+		last   *unresolvedOnlyReconcile
+		modify func(*v1alpha1.CnsNodeVMBatchAttachment)
+		want   bool
+	}{
+		{name: "full reconcile of the same generation failed only on unresolved PVCs", last: &recent,
+			want: true},
+		{name: "no full reconcile recorded, e.g. after a syncer restart", last: nil, want: false},
+		{name: "spec changed since the full reconcile", last: &recent,
+			modify: func(i *v1alpha1.CnsNodeVMBatchAttachment) { i.Generation = 4 }, want: false},
+		{name: "instance was recreated with the same name", last: &recent,
+			modify: func(i *v1alpha1.CnsNodeVMBatchAttachment) { i.UID = "uid-2" }, want: false},
+		{name: "full reconcile is too old",
+			last: &unresolvedOnlyReconcile{uid: "uid-1", generation: 3,
+				at: time.Now().Add(-fullReconcileInterval - time.Second)},
+			want: false},
+		{name: "finalizer missing", last: &recent,
+			modify: func(i *v1alpha1.CnsNodeVMBatchAttachment) { i.Finalizers = nil }, want: false},
+		{name: "instance being deleted", last: &recent,
+			modify: func(i *v1alpha1.CnsNodeVMBatchAttachment) {
+				now := metav1.Now()
+				i.DeletionTimestamp = &now
+			}, want: false},
+		{name: "status shows work to do", last: &recent,
+			modify: func(i *v1alpha1.CnsNodeVMBatchAttachment) {
+				i.Status.VolumeStatus = []v1alpha1.VolumeStatus{notAttachedVolumeStatus("disk-0", "pvc-bound")}
+			}, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			usePvcLookupOrchestrator(t, &pvcLookupOrchestrator{
+				volumeIDs: map[string]string{testNamespace + "/pvc-bound": "vol-bound"}})
+			r := &Reconciler{}
+			if tt.last != nil {
+				r.unresolvedOnlyReconciles.Store(key, *tt.last)
+			}
+			instance := newInstance()
+			if tt.modify != nil {
+				tt.modify(instance)
+			}
+
+			got, err := r.canSkipFullReconcile(context.TODO(), key, instance)
+
+			assert.Equal(t, tt.want, got)
+			if got {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), vmOperatorCacheMissText+" "+bootDiskPVC)
+			}
+		})
+	}
+}
+
+// skipTestSetup is the reconcile of an instance whose spec has pvc-1, which is attached, and pvc-boot,
+// which is not bound yet. vmLookups counts the full reconciles, as each one looks up the VM on vCenter.
+type skipTestSetup struct {
+	r         *Reconciler
+	req       reconcile.Request
+	vmLookups int
+}
+
+func setupSkipTest(t *testing.T, volumeManager volumes.Manager, extraSpec []v1alpha1.VolumeSpec,
+	extraVolumeIDs map[string]string, extraPVCs ...*v1.PersistentVolumeClaim) *skipTestSetup {
+	t.Helper()
+	instance := v1alpha1.CnsNodeVMBatchAttachment{
+		// No finalizer yet: the first, full, reconcile must add it before any reconcile is skipped.
+		ObjectMeta: metav1.ObjectMeta{Name: testCnsNodeVMBatchAttachmentName, Namespace: testNamespace,
+			ResourceVersion: "1", UID: "uid-1", Generation: 1},
+		Spec: v1alpha1.CnsNodeVMBatchAttachmentSpec{
+			InstanceUUID: "test-uuid",
+			Volumes: append([]v1alpha1.VolumeSpec{
+				batchVolumeSpec("disk-1", "pvc-1", 1),
+				batchVolumeSpec("disk-boot", "pvc-boot", 2),
+			}, extraSpec...),
+		},
+		Status: v1alpha1.CnsNodeVMBatchAttachmentStatus{
+			VolumeStatus: []v1alpha1.VolumeStatus{attachedVolumeStatus("disk-1", "pvc-1", "vol-1")},
+		},
+	}
+	r := setTestEnvironment(&instance, false)
+	r.volumeManager = volumeManager
+
+	volumeIDs := map[string]string{"pvc-1": "vol-1"}
+	for pvc, volumeID := range extraVolumeIDs {
+		volumeIDs[pvc] = volumeID
+	}
+	orchestrator := &pvcLookupOrchestrator{
+		volumeIDs: map[string]string{},
+		pvcNames:  map[string]string{},
+		pvcs:      map[string]*v1.PersistentVolumeClaim{},
+	}
+	pvcs := append([]*v1.PersistentVolumeClaim{batchTestPVC("pvc-1", true, cnsoperatortypes.CNSPvcFinalizer)},
+		extraPVCs...)
+	for _, pvc := range pvcs {
+		key := testNamespace + "/" + pvc.Name
+		orchestrator.volumeIDs[key] = volumeIDs[pvc.Name]
+		orchestrator.pvcNames[volumeIDs[pvc.Name]] = key
+		orchestrator.pvcs[key] = pvc.DeepCopy()
+	}
+	usePvcLookupOrchestrator(t, orchestrator)
+	stubAttachedFCDs(t, map[string]FCDBackingDetails{"vol-1": batchBacking(1)})
+	clientset := k8sFake.NewClientset(bindPVCs(t, volumeIDs, pvcs...)...)
+	stubBatchAttachmentReconcileClients(t, clientset)
+
+	s := &skipTestSetup{r: r,
+		req: reconcile.Request{NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}}}
+	lookup := GetVMFromVcenter
+	GetVMFromVcenter = func(ctx context.Context, nodeUUID string,
+		configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
+		s.vmLookups++
+		return lookup(ctx, nodeUUID, configInfo)
+	}
+	return s
+}
+
+func (s *skipTestSetup) reconcile(t *testing.T) *v1alpha1.CnsNodeVMBatchAttachment {
+	t.Helper()
+	_, err := s.r.Reconcile(context.TODO(), s.req)
+	require.NoError(t, err)
+	return s.get(t)
+}
+
+func (s *skipTestSetup) get(t *testing.T) *v1alpha1.CnsNodeVMBatchAttachment {
+	t.Helper()
+	instance := &v1alpha1.CnsNodeVMBatchAttachment{}
+	require.NoError(t, s.r.client.Get(context.TODO(), s.req.NamespacedName, instance))
+	return instance
+}
+
+// assertWaitsForBootDisk checks what VM Operator sees while pvc-boot is not bound: the cache-miss text
+// in the Ready condition and in the status entry of pvc-boot, and pvc-1 still attached.
+func assertWaitsForBootDisk(t *testing.T, instance *v1alpha1.CnsNodeVMBatchAttachment) {
+	t.Helper()
+	ready := readyCondition(instance)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, vmOperatorCacheMissText+" pvc-boot", ready.Message)
+	assertVolumeCondition(t, instance, "disk-boot", "pvc-boot", v1alpha1.ConditionAttached,
+		metav1.ConditionFalse, v1alpha1.ReasonAttachFailed, vmOperatorCacheMissText+" pvc-boot")
+	assertVolumeCondition(t, instance, "disk-1", "pvc-1", v1alpha1.ConditionAttached, metav1.ConditionTrue, "", "")
+}
+
+// While a boot disk PVC is not bound, a reconcile is skipped only after a full reconcile of the same
+// generation failed for that reason alone. A spec change, an expired interval or a syncer restart give
+// a full reconcile again.
+func TestReconcileSkipsOnlyAfterFullReconcileOfSameGeneration(t *testing.T) {
+	ctx := context.TODO()
+	s := setupSkipTest(t, &recordingVolumeManager{}, nil, nil)
+
+	instance := s.reconcile(t)
+	assert.Equal(t, 1, s.vmLookups, "the first reconcile must be a full one")
+	assert.True(t, controllerutil.ContainsFinalizer(instance, cnsoperatortypes.CNSFinalizer),
+		"the full reconcile must add the finalizer, so a deletion while the PVC is unbound still detaches")
+	// Adding the finalizer reloads the instance from the API server, which drops the status entry of
+	// pvc-boot recorded before it, so the first reconcile only leaves the error in the Ready condition.
+	// The next reconcile writes the entry, also when it skips the full reconcile.
+	ready := readyCondition(instance)
+	require.NotNil(t, ready)
+	assert.Equal(t, vmOperatorCacheMissText+" pvc-boot", ready.Message)
+
+	instance = s.reconcile(t)
+	assert.Equal(t, 1, s.vmLookups, "a retry with nothing else to do must not list the VM's disks")
+	assertWaitsForBootDisk(t, instance)
+
+	// A lost status update: the skipped reconcile writes the entry of pvc-boot again.
+	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{attachedVolumeStatus("disk-1", "pvc-1", "vol-1")}
+	require.NoError(t, s.r.client.Status().Update(ctx, instance))
+	instance = s.reconcile(t)
+	assert.Equal(t, 1, s.vmLookups)
+	assertWaitsForBootDisk(t, instance)
+
+	// A spec change, e.g. a new disk mode for pvc-1, gives a new generation and a full reconcile.
+	instance.Generation = 2
+	require.NoError(t, s.r.client.Update(ctx, instance))
+	require.Equal(t, int64(2), s.get(t).Generation)
+	s.reconcile(t)
+	assert.Equal(t, 2, s.vmLookups, "a spec change must get a full reconcile")
+	s.reconcile(t)
+	assert.Equal(t, 2, s.vmLookups)
+
+	// Once fullReconcileInterval has passed, the next reconcile is a full one again.
+	interval := fullReconcileInterval
+	fullReconcileInterval = 0
+	s.reconcile(t)
+	fullReconcileInterval = interval
+	assert.Equal(t, 3, s.vmLookups, "a full reconcile must run after fullReconcileInterval")
+	s.reconcile(t)
+	assert.Equal(t, 3, s.vmLookups)
+
+	// After a syncer restart nothing is recorded, so the first reconcile is a full one.
+	s.r.forgetUnresolvedOnlyReconcile(s.req.NamespacedName)
+	instance = s.reconcile(t)
+	assert.Equal(t, 4, s.vmLookups, "the first reconcile after a restart must be a full one")
+	assertWaitsForBootDisk(t, instance)
+}
+
+// failingAttachVolumeManager fails every batch attach.
+type failingAttachVolumeManager struct {
+	recordingVolumeManager
+}
+
+func (m *failingAttachVolumeManager) BatchAttachVolumes(ctx context.Context, vm *cnsvsphere.VirtualMachine,
+	requests []volumes.BatchAttachRequest) ([]volumes.BatchAttachResult, string, error) {
+	for _, request := range requests {
+		m.attachedIDs = append(m.attachedIDs, request.VolumeID)
+	}
+	return nil, "", fmt.Errorf("attach failed")
+}
+
+// A full reconcile that also failed for another reason, here an attach of pvc-2, must not let the next
+// reconcile skip: that one has to retry the attach.
+func TestReconcileDoesNotSkipAfterOtherFailures(t *testing.T) {
+	volumeManager := &failingAttachVolumeManager{}
+	s := setupSkipTest(t, volumeManager, []v1alpha1.VolumeSpec{batchVolumeSpec("disk-2", "pvc-2", 3)},
+		map[string]string{"pvc-2": "vol-2"}, batchTestPVC("pvc-2", false))
+
+	s.reconcile(t)
+	s.reconcile(t)
+	s.reconcile(t)
+	assert.Equal(t, 3, s.vmLookups, "every reconcile must be a full one while the attach keeps failing")
+	assert.Equal(t, []string{"vol-2", "vol-2", "vol-2"}, volumeManager.attachedIDs,
+		"every reconcile must retry the failed attach")
 }
