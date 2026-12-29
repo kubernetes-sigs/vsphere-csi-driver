@@ -1087,6 +1087,55 @@ func getVolumeMetadataMaps(ctx context.Context,
 		pvcNameToVolumeIDInSpec: pvcNameToVolumeIDInSpec, unresolvedPVCs: unresolvedPVCs}
 }
 
+// onlyUnresolvedPVCsPending returns true, and the error to record on the instance, when the only thing
+// left to do for the instance is to wait for PVCs whose volumeID cannot be found yet (for example a boot
+// disk PVC that VM Operator added to the spec and that is not bound yet). That is the case when
+//   - at least one PVC in the spec is unresolved,
+//   - every other PVC in the spec is already attached according to the status, and
+//   - the status has no entry for a volume that is no longer in the spec (that one still needs a detach).
+//
+// A reconcile in that state cannot attach or detach anything, but it would still list the disks of the VM
+// on vCenter, sweep the PVC reservations and compute detaches, which holds a worker for seconds on every
+// retry. The caller records the returned error and requeues, without that work.
+func onlyUnresolvedPVCsPending(ctx context.Context,
+	instance *v1alpha1.CnsNodeVMBatchAttachment) (bool, error) {
+	// This runs before getVmObject, so it must not touch the parts of the spec that are only
+	// guaranteed to be set further into the reconcile. It deliberately does not call
+	// getVolumeMetadataMaps, which dereferences ControllerKey and UnitNumber.
+	unresolvedPVCs := make(map[string]error)
+	volumeNamesInSpec := make(map[string]struct{}, len(instance.Spec.Volumes))
+	for _, volume := range instance.Spec.Volumes {
+		volumeNamesInSpec[volume.Name] = struct{}{}
+		pvcName := volume.PersistentVolumeClaim.ClaimName
+		if _, ok := commonco.ContainerOrchestratorUtility.GetVolumeIDFromPVCName(
+			instance.Namespace, pvcName); !ok {
+			// Do not change this text: VM Operator looks for "failed to find volumeID for PVC" in
+			// the condition messages. It matches the error getVolumeMetadataMaps records.
+			unresolvedPVCs[pvcName] = fmt.Errorf("failed to find volumeID for PVC %s", pvcName)
+			continue
+		}
+		// A PVC that resolves but is not attached yet is real work; run the full reconcile.
+		if !isPvcAttachedInStatus(instance, pvcName) {
+			return false, nil
+		}
+	}
+	if len(unresolvedPVCs) == 0 {
+		return false, nil
+	}
+	// A status entry whose volume is no longer in the spec still needs a detach.
+	for i := range instance.Status.VolumeStatus {
+		if _, inSpec := volumeNamesInSpec[instance.Status.VolumeStatus[i].Name]; !inSpec {
+			return false, nil
+		}
+	}
+	// Sort so the joined message is stable across retries; it is written to a condition.
+	errs := make([]error, 0, len(unresolvedPVCs))
+	for _, pvcName := range slices.Sorted(maps.Keys(unresolvedPVCs)) {
+		errs = append(errs, unresolvedPVCs[pvcName])
+	}
+	return true, errors.Join(errs...)
+}
+
 // getAllPvcsAttachedToVM is used while the instance is being deleted. It returns every disk on the
 // VM whose PVC is in the instance's namespace (keyed by volumeID). Disks of other namespaces were
 // not attached by this instance, so they are skipped.

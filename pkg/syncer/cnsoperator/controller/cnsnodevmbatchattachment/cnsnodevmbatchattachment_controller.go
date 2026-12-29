@@ -342,6 +342,20 @@ func (r *Reconciler) Reconcile(ctx context.Context,
 		instance.Status.VolumeStatus = make([]v1alpha1.VolumeStatus, 0)
 	}
 
+	// While the only thing left is to wait for PVCs that are not bound yet (typically the boot disk that VM
+	// Operator adds after power-on), do not run the full reconcile: it lists the VM's disks on vCenter and
+	// holds one of the workers for seconds on every retry, which delays the first attach of other VMs.
+	// The "failed to find volumeID for PVC" error is still recorded, so VM Operator sees it, and the
+	// instance is retried with the usual backoff.
+	if instance.DeletionTimestamp == nil {
+		if pending, pendingErr := onlyUnresolvedPVCsPending(batchAttachCtx, instance); pending {
+			log.Infof("Instance %s only waits for PVCs without a volumeID. Skipping the full reconcile. Err: %v",
+				request.NamespacedName.String(), pendingErr)
+			return r.completeReconciliationWithError(batchAttachCtx, instance, request.NamespacedName, timeout,
+				pendingErr)
+		}
+	}
+
 	// Get the VM object for the given UUID.
 	vm, err := getVmObject(batchAttachCtx, r.vmOperatorClient, r.configInfo, instance)
 	if err != nil {
