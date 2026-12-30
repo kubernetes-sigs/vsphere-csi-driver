@@ -1354,3 +1354,26 @@ func TestRecreatedPVCOfTheSameNameGetsANewDirectory(t *testing.T) {
 		require.NoFileExists(t, filepath.Join(newDir, "data.txt"))
 	})
 }
+
+// UBMCNS-2976: a CreateVolume whose mount of the export fails, such as an unreachable server or a
+// rejected mount option, must not leave a scratch directory in the controller's working directory.
+func TestCreateVolumeMountFailureLeavesNoScratchDirectory(t *testing.T) {
+	cs, workDir := newTestControllerServer(t)
+	cs.Driver.ns.mounter.(*fakeNFSMounter).mountHook = func(_, _ string) error {
+		return fmt.Errorf("mount.nfs: Connection timed out")
+	}
+
+	for i := 0; i < 3; i++ {
+		_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+			Name:               fmt.Sprintf("pvc-%d", i),
+			VolumeCapabilities: []*csi.VolumeCapability{mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER)},
+			Parameters:         map[string]string{paramServer: "10.0.0.1", paramShare: "/export"},
+		})
+		require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+	}
+
+	entries, err := os.ReadDir(workDir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "failed creates leaked scratch directories")
+	require.Empty(t, cs.Driver.scratchMounts.entries, "scratch mount bookkeeping must be released")
+}
