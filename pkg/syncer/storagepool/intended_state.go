@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -28,6 +30,8 @@ import (
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
+	storagev1 "k8s.io/api/storage/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -86,6 +90,8 @@ type intendedState struct {
 	allHostsInMM bool
 	// Is a remote vSAN Datastore mounted into this cluster - HCI Mesh feature.
 	isRemoteVsan bool
+	// Set when part of the state could not be read from VC, so nodes may be missing.
+	readErr error
 }
 
 // SpController holds the intended state updated by property collector listener
@@ -135,23 +141,18 @@ func newIntendedState(ctx context.Context, clusterID string, ds *cnsvsphere.Data
 		return nil, err
 	}
 
-	nodesMap, err := findAccessibleNodes(ctx, ds.Datastore.Datastore, clusterID, vcClient.Client)
-	if err != nil {
-		log.Errorf("Error finding accessible nodes of datastore %v. Err: %+v", ds, err)
-		return nil, err
+	// A nil map means the nodes could not be listed at all. A map with an error means that some
+	// hosts could not be read; those are treated as in maintenance mode until a retry succeeds.
+	nodesMap, nodesErr := findAccessibleNodes(ctx, ds.Datastore.Datastore, clusterID, vcClient.Client)
+	if nodesMap == nil {
+		log.Errorf("Error finding accessible nodes of datastore %v. Err: %+v", ds, nodesErr)
+		return nil, nodesErr
 	}
 
-	// Only add nodes that are not in MM to the list of nodes.
-	nodes := make([]string, 0)
+	nodes := nodesNotInMM(nodesMap)
 	// allNodesInMM makes sense to be true only when there are nodes visible
 	// for this datastore.
-	allNodesInMM := len(nodesMap) != 0
-	for node, inMM := range nodesMap {
-		if !inMM {
-			nodes = append(nodes, node)
-			allNodesInMM = false
-		}
-	}
+	allNodesInMM := len(nodesMap) != 0 && len(nodes) == 0
 
 	dsPolicyCompatMap, err := scWatchCntlr.getDatastoreToPolicyCompatibility(ctx, []*cnsvsphere.DatastoreInfo{ds}, true)
 	if err != nil {
@@ -161,11 +162,7 @@ func newIntendedState(ctx context.Context, clusterID string, ds *cnsvsphere.Data
 
 	compatSC := make([]string, 0)
 	if dsPolicies, ok := dsPolicyCompatMap[ds.Reference().Value]; ok {
-		for _, policyID := range dsPolicies {
-			for scName := range scWatchCntlr.policyToScMap[policyID] {
-				compatSC = append(compatSC, scName)
-			}
-		}
+		compatSC = storageClassesForPolicies(dsPolicies, scWatchCntlr.policyToScMap)
 	} else {
 		log.Infof("Failed to get compatible policies for %s", ds.Reference().Value)
 	}
@@ -183,7 +180,36 @@ func newIntendedState(ctx context.Context, clusterID string, ds *cnsvsphere.Data
 		nodes:            nodes,
 		compatSC:         compatSC,
 		isRemoteVsan:     remoteVsan,
+		readErr:          nodesErr,
 	}, nil
+}
+
+// nodesNotInMM returns the names of the nodes that are not in maintenance mode, given a map of
+// node name -> in maintenance mode. The result is sorted because map iteration order is random and
+// a different order would make updateStoragePool write an otherwise unchanged StoragePool.
+func nodesNotInMM(nodesMap map[string]bool) []string {
+	nodes := make([]string, 0, len(nodesMap))
+	for node, inMM := range nodesMap {
+		if !inMM {
+			nodes = append(nodes, node)
+		}
+	}
+	slices.Sort(nodes)
+	return nodes
+}
+
+// storageClassesForPolicies returns the names of the StorageClasses that use any of the given
+// storage policies. The result is sorted for the same reason as in nodesNotInMM.
+func storageClassesForPolicies(policyIDs []string,
+	policyToScMap map[string]map[string]*storagev1.StorageClass) []string {
+	scNames := make([]string, 0)
+	for _, policyID := range policyIDs {
+		for scName := range policyToScMap[policyID] {
+			scNames = append(scNames, scName)
+		}
+	}
+	slices.Sort(scNames)
+	return scNames
 }
 
 func isRemoteVsan(ctx context.Context, dsprops *dsProps,
@@ -286,18 +312,20 @@ func getAllocatableSpace(freeSpace *resource.Quantity, dsType string) *resource.
 // getVsanHostCapacities queries each ESX for vSAN disk capacity information.
 // It tries to fetch as much host capacity information as possible, i.e. if
 // there is an error fetching capacity for a particular host, maybe due to it
-// becoming unresponsive, or packet drop etc., it ignores the error and tries
-// to fetch capacity information for remaining hosts.
+// becoming unresponsive, or packet drop etc., it goes on to fetch capacity
+// information for the remaining hosts and returns the errors with the result.
 func (c *SpController) getVsanHostCapacities(ctx context.Context) (map[string]*cnsvsphere.VsanHostCapacity, error) {
 	log := logger.GetLogger(ctx)
 	out := make(map[string]*cnsvsphere.VsanHostCapacity)
 
 	var hosts []*cnsvsphere.HostSystem
+	var errs []error
 	for _, clusterID := range c.clusterIDs {
 		// Fetch all hosts in VC cluster.
 		clusterHosts, err := c.vc.GetHostsByCluster(ctx, clusterID)
 		if err != nil {
 			log.Errorf("Failed to find datastores from VC. Err: %+v", err)
+			errs = append(errs, err)
 			continue
 		}
 
@@ -308,7 +336,7 @@ func (c *SpController) getVsanHostCapacities(ctx context.Context) (map[string]*c
 	hostMoIDTok8sName, err := getHostMoIDToK8sNameMap(ctx)
 	if err != nil {
 		log.Errorf("Failed to get host Moids from k8s. Err: %+v", err)
-		return out, err
+		return out, errors.Join(append(errs, err)...)
 	}
 
 	// XXX: We should consider running these in threads to speed this up.
@@ -316,6 +344,7 @@ func (c *SpController) getVsanHostCapacities(ctx context.Context) (map[string]*c
 		capacity, err := host.GetHostVsanCapacity(ctx)
 		if err != nil {
 			log.Errorf("Failed to query vsan disks. Err: %+v", err)
+			errs = append(errs, fmt.Errorf("failed to query vSAN disks of host %s: %w", host.Reference().Value, err))
 			continue
 		}
 		nodeName, exists := hostMoIDTok8sName[host.Reference().Value]
@@ -327,7 +356,7 @@ func (c *SpController) getVsanHostCapacities(ctx context.Context) (map[string]*c
 		log.Debugf("Host %s has capacity %+v", nodeName, capacity)
 		out[nodeName] = capacity
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // applyIntendedState applies the given in-memory IntendedState on to the
@@ -469,6 +498,7 @@ func (c *SpController) updateVsanSnaIntendedState(ctx context.Context, vsanState
 		log.Errorf("Error encountered fetching vSAN SNA Host capacities. Err: %v", hostCapacityErr)
 	}
 
+	errs := []error{hostCapacityErr}
 	for snaNode, vsanHostCapacity := range vsanHostCapacities {
 		if _, ok := vsanNodes[snaNode]; !ok {
 			log.Infof("Skipping vSAN SNA StoragePool for %s as it is not accessible", snaNode)
@@ -477,16 +507,32 @@ func (c *SpController) updateVsanSnaIntendedState(ctx context.Context, vsanState
 		intendedSNAState, err := newIntendedVsanSNAState(ctx, scWatchCntlr, vsanState, snaNode, vsanHostCapacity)
 		if err != nil {
 			log.Errorf("Error reconciling StoragePool for vsan sna node %s. Err: %v", snaNode, err)
+			errs = append(errs, err)
 			continue
 		}
 		validStoragePoolNames[intendedSNAState.spName] = true
 		err = c.applyIntendedState(ctx, intendedSNAState)
 		if err != nil {
 			log.Errorf("Error applying intended state of StoragePool %s. Err: %v", intendedSNAState.spName, err)
+			errs = append(errs, err)
 			continue
 		}
 	}
-	return hostCapacityErr
+	return errors.Join(errs...)
+}
+
+// spTypesForStorageClass returns the sorted, distinct types of all StoragePools that the given
+// StorageClass is compatible with, as of the last reconcile.
+func (c *SpController) spTypesForStorageClass(scName string) []string {
+	var dsTypes []string
+	c.intendedStateMap.Range(func(_, value interface{}) bool {
+		if state, ok := value.(*intendedState); ok && slices.Contains(state.compatSC, scName) {
+			dsTypes = append(dsTypes, state.dsType)
+		}
+		return true
+	})
+	slices.Sort(dsTypes)
+	return slices.Compact(dsTypes)
 }
 
 func (c *SpController) deleteIntendedState(ctx context.Context, spName string) (deleted bool) {
@@ -581,6 +627,11 @@ func (state *intendedState) createStoragePool(ctx context.Context, c client.Clie
 
 func (state *intendedState) updateStoragePool(ctx context.Context, c client.Client,
 	sp v1alpha1.StoragePool) (*v1alpha1.StoragePool, error) {
+	original := sp.DeepCopy()
+	// The generated DeepCopy of StoragePoolSpec does not copy the Parameters map, so copy it here.
+	// Otherwise the changes made to sp below would also show up in original and a changed
+	// datastoreUrl would be treated as no change.
+	original.Spec.Parameters = maps.Clone(sp.Spec.Parameters)
 	if sp.Spec.Parameters == nil {
 		sp.Spec.Parameters = make(map[string]string)
 	}
@@ -598,6 +649,16 @@ func (state *intendedState) updateStoragePool(ctx context.Context, c client.Clie
 	sp.Status.AccessibleNodes = state.nodes
 	sp.Status.CompatibleStorageClasses = state.compatSC
 	sp.Status.Error = state.getStoragePoolError()
+
+	// Skip the write when nothing changed. A no-op Update does not change the object, but the API
+	// server still audits it, and this runs on every reconcile (UBMCNS-2939). This function only
+	// sets spec.parameters, labels and status and never touches annotations, so those are the
+	// only fields compared here.
+	if apiequality.Semantic.DeepEqual(original.Spec, sp.Spec) &&
+		apiequality.Semantic.DeepEqual(original.Status, sp.Status) &&
+		apiequality.Semantic.DeepEqual(original.Labels, sp.Labels) {
+		return &sp, nil
+	}
 
 	err := c.Update(ctx, &sp)
 	return &sp, err
