@@ -1119,24 +1119,17 @@ func unresolvedPVCErrors(err error) ([]*unresolvedPVCError, bool) {
 	return found, only
 }
 
-// onlyUnresolvedPVCsPending returns true, and the error to record on the instance, when, according to
-// the spec and the status, the only thing left to do for the instance is to wait for PVCs whose
-// volumeID cannot be found yet (for example a boot disk PVC that VM Operator added to the spec and that
-// is not bound yet). That is the case when
-//   - at least one PVC in the spec is unresolved,
-//   - every other PVC in the spec is attached according to its status entry (same volume name and PVC),
-//     and that entry is for the volume the PVC resolves to now (the PVC was not recreated), and
-//   - every status entry is for a volume name and PVC that are in the spec. Any other entry still needs
-//     a detach, including an entry for a volume name the spec now gives to another PVC.
+// onlyUnresolvedPVCsPending returns true, and the error to record, when the spec and status show nothing
+// to do but wait for unresolved PVCs:
+//   - at least one spec PVC has no volumeID,
+//   - every other spec PVC is attached in status, to the volume it resolves to now, and
+//   - every status entry matches a spec volume name and PVC (anything else still needs a detach).
 //
-// The status does not show everything the full reconcile checks, for example the backing of an attached
-// disk or disks on the VM that the status does not know. The caller therefore only relies on this after
-// a full reconcile of the same generation (see canSkipFullReconcile).
+// The status does not show everything a full reconcile checks, so callers rely on this only after a full
+// reconcile of the same generation (see canSkipFullReconcile).
 func onlyUnresolvedPVCsPending(ctx context.Context,
 	instance *v1alpha1.CnsNodeVMBatchAttachment) (bool, error) {
-	// This runs before getVmObject, so it must not touch the parts of the spec that are only
-	// guaranteed to be set further into the reconcile. It deliberately does not call
-	// getVolumeMetadataMaps, which dereferences ControllerKey and UnitNumber.
+	// Do not call getVolumeMetadataMaps: ControllerKey and UnitNumber are not validated yet here.
 	unresolvedPVCs := make(map[string]error)
 	for _, volume := range instance.Spec.Volumes {
 		pvcName := volume.PersistentVolumeClaim.ClaimName

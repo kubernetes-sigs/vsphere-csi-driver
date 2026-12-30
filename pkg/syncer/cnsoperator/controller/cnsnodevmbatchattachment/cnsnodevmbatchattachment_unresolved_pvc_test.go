@@ -390,11 +390,13 @@ func TestCanSkipFullReconcile(t *testing.T) {
 }
 
 // skipTestSetup is the reconcile of an instance whose spec has pvc-1, which is attached, and pvc-boot,
-// which is not bound yet. vmLookups counts the full reconciles, as each one looks up the VM on vCenter.
+// which is not bound yet. fullReconciles counts the reconciles that listed the VM's disks.
 type skipTestSetup struct {
-	r         *Reconciler
-	req       reconcile.Request
-	vmLookups int
+	r              *Reconciler
+	req            reconcile.Request
+	fullReconciles int
+	// vmGone makes the VM lookup report that the VM is not on vCenter.
+	vmGone bool
 }
 
 func setupSkipTest(t *testing.T, volumeManager volumes.Manager, extraSpec []v1alpha1.VolumeSpec,
@@ -442,11 +444,19 @@ func setupSkipTest(t *testing.T, volumeManager volumes.Manager, extraSpec []v1al
 
 	s := &skipTestSetup{r: r,
 		req: reconcile.Request{NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}}}
-	lookup := GetVMFromVcenter
+	lookup, listFCDs := GetVMFromVcenter, listAttachedFcdsForVMFn
+	t.Cleanup(func() { GetVMFromVcenter, listAttachedFcdsForVMFn = lookup, listFCDs })
 	GetVMFromVcenter = func(ctx context.Context, nodeUUID string,
 		configInfo *config.ConfigurationInfo) (*cnsvsphere.VirtualMachine, error) {
-		s.vmLookups++
+		if s.vmGone {
+			return nil, cnsvsphere.ErrVMNotFound
+		}
 		return lookup(ctx, nodeUUID, configInfo)
+	}
+	listAttachedFcdsForVMFn = func(ctx context.Context,
+		vm *cnsvsphere.VirtualMachine) (map[string]FCDBackingDetails, map[string]bool, error) {
+		s.fullReconciles++
+		return listFCDs(ctx, vm)
 	}
 	return s
 }
@@ -486,7 +496,7 @@ func TestReconcileSkipsOnlyAfterFullReconcileOfSameGeneration(t *testing.T) {
 	s := setupSkipTest(t, &recordingVolumeManager{}, nil, nil)
 
 	instance := s.reconcile(t)
-	assert.Equal(t, 1, s.vmLookups, "the first reconcile must be a full one")
+	assert.Equal(t, 1, s.fullReconciles, "the first reconcile must be a full one")
 	assert.True(t, controllerutil.ContainsFinalizer(instance, cnsoperatortypes.CNSFinalizer),
 		"the full reconcile must add the finalizer, so a deletion while the PVC is unbound still detaches")
 	// Adding the finalizer reloads the instance from the API server, which drops the status entry of
@@ -497,14 +507,14 @@ func TestReconcileSkipsOnlyAfterFullReconcileOfSameGeneration(t *testing.T) {
 	assert.Equal(t, vmOperatorCacheMissText+" pvc-boot", ready.Message)
 
 	instance = s.reconcile(t)
-	assert.Equal(t, 1, s.vmLookups, "a retry with nothing else to do must not list the VM's disks")
+	assert.Equal(t, 1, s.fullReconciles, "a retry with nothing else to do must not list the VM's disks")
 	assertWaitsForBootDisk(t, instance)
 
 	// A lost status update: the skipped reconcile writes the entry of pvc-boot again.
 	instance.Status.VolumeStatus = []v1alpha1.VolumeStatus{attachedVolumeStatus("disk-1", "pvc-1", "vol-1")}
 	require.NoError(t, s.r.client.Status().Update(ctx, instance))
 	instance = s.reconcile(t)
-	assert.Equal(t, 1, s.vmLookups)
+	assert.Equal(t, 1, s.fullReconciles)
 	assertWaitsForBootDisk(t, instance)
 
 	// A spec change, e.g. a new disk mode for pvc-1, gives a new generation and a full reconcile.
@@ -512,24 +522,51 @@ func TestReconcileSkipsOnlyAfterFullReconcileOfSameGeneration(t *testing.T) {
 	require.NoError(t, s.r.client.Update(ctx, instance))
 	require.Equal(t, int64(2), s.get(t).Generation)
 	s.reconcile(t)
-	assert.Equal(t, 2, s.vmLookups, "a spec change must get a full reconcile")
+	assert.Equal(t, 2, s.fullReconciles, "a spec change must get a full reconcile")
 	s.reconcile(t)
-	assert.Equal(t, 2, s.vmLookups)
+	assert.Equal(t, 2, s.fullReconciles)
 
 	// Once fullReconcileInterval has passed, the next reconcile is a full one again.
-	interval := fullReconcileInterval
-	fullReconcileInterval = 0
+	setFullReconcileInterval(t, 0)
 	s.reconcile(t)
-	fullReconcileInterval = interval
-	assert.Equal(t, 3, s.vmLookups, "a full reconcile must run after fullReconcileInterval")
+	setFullReconcileInterval(t, time.Hour)
+	assert.Equal(t, 3, s.fullReconciles, "a full reconcile must run after fullReconcileInterval")
 	s.reconcile(t)
-	assert.Equal(t, 3, s.vmLookups)
+	assert.Equal(t, 3, s.fullReconciles)
 
 	// After a syncer restart nothing is recorded, so the first reconcile is a full one.
 	s.r.forgetUnresolvedOnlyReconcile(s.req.NamespacedName)
 	instance = s.reconcile(t)
-	assert.Equal(t, 4, s.vmLookups, "the first reconcile after a restart must be a full one")
+	assert.Equal(t, 4, s.fullReconciles, "the first reconcile after a restart must be a full one")
 	assertWaitsForBootDisk(t, instance)
+}
+
+// setFullReconcileInterval sets fullReconcileInterval for the rest of the test.
+func setFullReconcileInterval(t *testing.T, interval time.Duration) {
+	t.Helper()
+	original := fullReconcileInterval
+	t.Cleanup(func() { fullReconcileInterval = original })
+	fullReconcileInterval = interval
+}
+
+// A VM that disappears from vCenter while a PVC is unbound must be reported, not hidden behind the
+// unbound PVC error of a skipped reconcile.
+func TestReconcileReportsVMNotFoundInsteadOfSkipping(t *testing.T) {
+	s := setupSkipTest(t, &recordingVolumeManager{}, nil, nil)
+	s.reconcile(t)
+	assertWaitsForBootDisk(t, s.reconcile(t))
+	require.Equal(t, 1, s.fullReconciles, "the second reconcile must be skipped")
+
+	s.vmGone = true
+	ready := readyCondition(s.reconcile(t))
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Contains(t, ready.Message, "VM with instance UUID test-uuid was not found in vCenter")
+
+	// Once the VM is back, the next reconcile is a full one.
+	s.vmGone = false
+	assertWaitsForBootDisk(t, s.reconcile(t))
+	assert.Equal(t, 2, s.fullReconciles, "the reconcile after the VM came back must be a full one")
 }
 
 // failingAttachVolumeManager fails every batch attach.
@@ -555,7 +592,7 @@ func TestReconcileDoesNotSkipAfterOtherFailures(t *testing.T) {
 	s.reconcile(t)
 	s.reconcile(t)
 	s.reconcile(t)
-	assert.Equal(t, 3, s.vmLookups, "every reconcile must be a full one while the attach keeps failing")
+	assert.Equal(t, 3, s.fullReconciles, "every reconcile must be a full one while the attach keeps failing")
 	assert.Equal(t, []string{"vol-2", "vol-2", "vol-2"}, volumeManager.attachedIDs,
 		"every reconcile must retry the failed attach")
 }
