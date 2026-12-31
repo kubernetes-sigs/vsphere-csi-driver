@@ -147,3 +147,7 @@ replace (
 	k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.38.0
 	k8s.io/sample-controller => k8s.io/sample-controller v0.38.0
 )
+
+// TEMPORARY, do not merge: remove once https://github.com/vmware/govmomi/pull/4244 is merged, and require
+// the govmomi commit which contains it instead.
+replace github.com/vmware/govmomi => github.com/yogendersolanki91/govmomi v0.57.0-alpha.0.0.20261231070455-7c3246062b93

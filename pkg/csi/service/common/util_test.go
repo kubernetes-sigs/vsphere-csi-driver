@@ -25,6 +25,7 @@ import (
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/client-go/dynamic"
 
 	corev1 "k8s.io/api/core/v1"
@@ -1229,4 +1230,50 @@ func TestGetClusterComputeResourceMoIds_AvailabilityZoneVersionNotServed(t *test
 	gomega.Expect(err).To(gomega.BeNil())
 	gomega.Expect(multiple).To(gomega.BeFalse())
 	gomega.Expect(moIDs).To(gomega.BeNil())
+}
+
+func TestGetSharedCapacityPatch(t *testing.T) {
+	mb := func(v int64) *int64 { return &v }
+	bytes := func(mbs int64) *resource.Quantity {
+		return resource.NewQuantity(mbs*MbInBytes, resource.BinarySI)
+	}
+	tests := []struct {
+		name     string
+		reported *int64
+		current  *resource.Quantity
+		// want is the value the patch sets, nil for no patch.
+		want *resource.Quantity
+	}{
+		{name: "not reported, nothing stored"},
+		{name: "not reported keeps the stored value", current: bytes(6)},
+		{name: "first value", reported: mb(6), want: bytes(6)},
+		{name: "first value of zero is recorded", reported: mb(0), want: bytes(0)},
+		{name: "unchanged", reported: mb(6), current: bytes(6)},
+		{name: "unchanged zero", reported: mb(0), current: bytes(0)},
+		{name: "grown", reported: mb(9), current: bytes(6), want: bytes(9)},
+		{name: "shrunk", reported: mb(3), current: bytes(6), want: bytes(3)},
+		{name: "no longer shared clears", reported: mb(-1), current: bytes(6), want: bytes(0)},
+		{name: "no longer shared, already zero", reported: mb(-1), current: bytes(0)},
+		{name: "never shared", reported: mb(-1)},
+		{name: "unexpected negative value is ignored", reported: mb(-2), current: bytes(6)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			patch := GetSharedCapacityPatch(test.reported, test.current)
+
+			if test.want == nil {
+				assert.Nil(t, patch)
+				return
+			}
+			spec, ok := patch["spec"].(map[string]interface{})
+			if !assert.True(t, ok) {
+				return
+			}
+			assert.Len(t, spec, 1, "only the shared capacity may be patched")
+			got, ok := spec["sharedcapacity"].(*resource.Quantity)
+			if assert.True(t, ok) {
+				assert.Equal(t, test.want.Value(), got.Value())
+			}
+		})
+	}
 }
