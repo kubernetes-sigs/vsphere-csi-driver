@@ -128,6 +128,10 @@ type CnsVolumeMetadataVolumeStatus struct {
 	// This field must only be set by the CNS Operator.
 	// +optional
 	AppliedMetadataHash string `json:"appliedmetadatahash,omitempty"`
+	// AppliedMetadataHashUpdatedTime is when the applied metadata hash was
+	// last recorded for this volume.
+	// +optional
+	AppliedMetadataHashUpdatedTime metav1.Time `json:"appliedmetadatahashupdatedtime,omitempty"`
 }
 
 // Allowed CnsOperatorEntityTypes for cnsvolumemetadata API.

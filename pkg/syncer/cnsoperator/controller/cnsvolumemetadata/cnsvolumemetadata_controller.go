@@ -74,6 +74,11 @@ const (
 	// appliedMetadataHashVersion prefixes the fingerprint stored in the instance
 	// status. Bump it to invalidate the stored fingerprints of all the instances.
 	appliedMetadataHashVersion = "v1:"
+	// Metadata reapplies are staggered between these bounds so a volume
+	// re-registration's lost guest metadata is eventually restored without
+	// recreating the restart task burst.
+	minAppliedMetadataResyncInterval = 24 * time.Hour
+	appliedMetadataResyncJitter      = 24 * time.Hour
 )
 
 // backOffDuration is a map of cnsvolumemetadata name's to the time after which
@@ -332,7 +337,7 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 			backOffDurationMapMutex.Lock()
 			backOffDuration[request.NamespacedName] = time.Second
 			backOffDurationMapMutex.Unlock()
-			return reconcile.Result{}, nil
+			return reconcile.Result{RequeueAfter: nextAppliedMetadataResync(instance)}, nil
 		}
 		if forceResync {
 			// The force resync request is served. Remove the annotation along
@@ -352,7 +357,7 @@ func (r *ReconcileCnsVolumeMetadata) Reconcile(ctx context.Context,
 			return reconcile.Result{RequeueAfter: timeout}, err
 		}
 	}
-	return reconcile.Result{}, nil
+	return reconcile.Result{RequeueAfter: nextAppliedMetadataResync(instance)}, nil
 }
 
 // updateCnsMetadata updates the volume entry on CNS.
@@ -490,10 +495,17 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 				log.Warnf("ReconcileCnsVolumeMetadata: Failed to compute metadata fingerprint for volume %q "+
 					"of instance %q. Err: %v", volume, instance.Name, err)
 			} else if !forceResync && appliedHashes[volume] == metadataHash {
-				log.Debugf("ReconcileCnsVolumeMetadata: Metadata of instance %q is already applied on CNS "+
-					"for volume %q. Skipping UpdateVolumeMetadata.", instance.Name, volume)
-				status.AppliedMetadataHash = metadataHash
-				continue
+				_, updatedTime := getAppliedMetadataHashStatus(instance, volume)
+				resyncInterval := appliedMetadataResyncInterval(instance.Name, volume)
+				if !updatedTime.Time.IsZero() && time.Since(updatedTime.Time) < resyncInterval {
+					log.Debugf("ReconcileCnsVolumeMetadata: Metadata of instance %q is already applied on CNS "+
+						"for volume %q. Skipping UpdateVolumeMetadata.", instance.Name, volume)
+					status.AppliedMetadataHash = metadataHash
+					status.AppliedMetadataHashUpdatedTime = updatedTime
+					continue
+				}
+				log.Infof("ReconcileCnsVolumeMetadata: Applied metadata hash for instance %q and volume %q "+
+					"expired. Reapplying metadata.", instance.Name, volume)
 			}
 		}
 		log.Debugf("ReconcileCnsVolumeMetadata: Calling UpdateVolumeMetadata for "+
@@ -514,6 +526,9 @@ func (r *ReconcileCnsVolumeMetadata) updateCnsMetadata(ctx context.Context,
 		// Record what was applied on CNS, so that the same metadata is not
 		// pushed again.
 		status.AppliedMetadataHash = metadataHash
+		if metadataHash != "" {
+			status.AppliedMetadataHashUpdatedTime = metav1.NewTime(time.Now())
+		}
 	}
 
 	// Modify status field of instance.
@@ -556,6 +571,59 @@ func getAppliedMetadataHashes(instance *cnsv1alpha1.CnsVolumeMetadata) map[strin
 		}
 	}
 	return appliedHashes
+}
+
+func getAppliedMetadataHashStatus(instance *cnsv1alpha1.CnsVolumeMetadata,
+	volumeName string) (string, metav1.Time) {
+	for _, status := range instance.Status.VolumeStatus {
+		if status.VolumeName == volumeName {
+			return status.AppliedMetadataHash, status.AppliedMetadataHashUpdatedTime
+		}
+	}
+	return "", metav1.Time{}
+}
+
+// appliedMetadataResyncInterval gives each instance/volume pair a stable
+// staggered reapply interval between 24 and 48 hours.
+func appliedMetadataResyncInterval(instanceName, volumeName string) time.Duration {
+	sum := sha256.Sum256([]byte(instanceName + "/" + volumeName))
+	jitterUnits := uint64(sum[0])<<56 | uint64(sum[1])<<48 |
+		uint64(sum[2])<<40 | uint64(sum[3])<<32 |
+		uint64(sum[4])<<24 | uint64(sum[5])<<16 |
+		uint64(sum[6])<<8 | uint64(sum[7])
+	jitter := time.Duration(jitterUnits % uint64(appliedMetadataResyncJitter))
+	return minAppliedMetadataResyncInterval + jitter
+}
+
+// nextAppliedMetadataResync returns the shortest time until a recorded
+// fingerprint expires. Reconciliation requeues only for recorded successful
+// skips, spreading staggered reapplications across the interval.
+func nextAppliedMetadataResync(instance *cnsv1alpha1.CnsVolumeMetadata) time.Duration {
+	now := time.Now()
+	var shortest time.Duration
+	for _, status := range instance.Status.VolumeStatus {
+		if status.Updated && status.AppliedMetadataHash != "" &&
+			!status.AppliedMetadataHashUpdatedTime.Time.IsZero() {
+			due := status.AppliedMetadataHashUpdatedTime.Time.Add(
+				appliedMetadataResyncInterval(instance.Name, status.VolumeName)).Sub(now)
+			if shortest == 0 || due < shortest {
+				shortest = due
+			}
+		}
+	}
+	if shortest <= 0 {
+		if len(instance.Status.VolumeStatus) == 0 {
+			return 0
+		}
+		for _, status := range instance.Status.VolumeStatus {
+			if status.AppliedMetadataHash != "" &&
+				!status.AppliedMetadataHashUpdatedTime.Time.IsZero() {
+				return time.Second
+			}
+		}
+		return 0
+	}
+	return shortest
 }
 
 // liveCRForSameEntityExists prevents an old deleting CR from removing metadata

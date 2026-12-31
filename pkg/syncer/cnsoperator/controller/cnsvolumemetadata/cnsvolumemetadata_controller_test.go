@@ -19,6 +19,7 @@ package cnsvolumemetadata
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	cnstypes "github.com/vmware/govmomi/cns/types"
@@ -380,6 +381,31 @@ func TestGetAppliedMetadataHashes(t *testing.T) {
 	}
 	assert.Equal(t, map[string]string{"applied": "v1:abc"}, getAppliedMetadataHashes(instance))
 	assert.Empty(t, getAppliedMetadataHashes(&cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}))
+}
+
+func TestAppliedMetadataResyncInterval(t *testing.T) {
+	first := appliedMetadataResyncInterval("instance-a", "volume-1")
+	second := appliedMetadataResyncInterval("instance-a", "volume-1")
+	assert.Equal(t, first, second)
+	assert.GreaterOrEqual(t, first, minAppliedMetadataResyncInterval)
+	assert.Less(t, first, minAppliedMetadataResyncInterval+appliedMetadataResyncJitter)
+
+	instance := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "instance-a"},
+		Status: cnsvolumemetadatav1alpha1.CnsVolumeMetadataStatus{
+			VolumeStatus: []cnsvolumemetadatav1alpha1.CnsVolumeMetadataVolumeStatus{
+				{
+					VolumeName:                     "volume-1",
+					Updated:                        true,
+					AppliedMetadataHash:            "v1:abc",
+					AppliedMetadataHashUpdatedTime: metav1.NewTime(time.Now()),
+				},
+			},
+		},
+	}
+	delay := nextAppliedMetadataResync(instance)
+	assert.Greater(t, delay, minAppliedMetadataResyncInterval-time.Minute)
+	assert.LessOrEqual(t, delay, minAppliedMetadataResyncInterval+appliedMetadataResyncJitter)
 }
 
 func TestForceResyncRequest(t *testing.T) {
