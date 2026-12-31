@@ -79,6 +79,14 @@ spec:
                   description: AggregatedSnapshotSize stores the aggregate snapshot size for volume.
                   pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                   x-kubernetes-int-or-string: true
+                sharedcapacity:
+                  anyOf:
+                    - type: integer
+                    - type: string
+                  description: SharedCapacity is the volume's share of the blocks that a linked clone has
+                    in common with a parent chain that is not an FCD, as reported by CNS.
+                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                  x-kubernetes-int-or-string: true
                 zones:
                   description: Zones of the volume post provisioning.
                   items:

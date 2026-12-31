@@ -98,6 +98,11 @@ func (in *CNSVolumeInfoSpec) DeepCopyInto(out *CNSVolumeInfoSpec) {
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.SharedCapacity != nil {
+		in, out := &in.SharedCapacity, &out.SharedCapacity
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	if in.Zones != nil {
 		in, out := &in.Zones, &out.Zones
 		*out = make([]string, len(*in))
