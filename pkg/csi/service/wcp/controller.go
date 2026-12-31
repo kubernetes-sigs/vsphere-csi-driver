@@ -29,6 +29,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/fsnotify/fsnotify"
+	snapv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"github.com/vmware/govmomi/units"
 	"github.com/vmware/govmomi/vim25/types"
@@ -383,6 +384,9 @@ func (c *controller) Init(config *cnsconfig.Config, version string) error {
 		if err = cbtconfigv1alpha1.AddToScheme(cbtScheme); err != nil {
 			log.Errorf("failed to add CBTConfig API types to scheme. err=%v", err)
 			return err
+		}
+		if err = snapv1.AddToScheme(cbtScheme); err != nil {
+			return fmt.Errorf("failed to register volume snapshot API types: %w", err)
 		}
 		c.cbtClient, err = ctrlclient.New(cfg, ctrlclient.Options{Scheme: cbtScheme})
 		if err != nil {
