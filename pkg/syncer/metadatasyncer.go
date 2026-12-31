@@ -165,6 +165,9 @@ var (
 
 	// isStorageQuotaM2FSSEnabled is true if the Snapshot Storage Quota feature is enabled, false otherwise.
 	isStorageQuotaM2FSSEnabled bool
+	// isLinkedCloneSharedQuotaFSSEnabled is true if the shared capacity of linked clones counts against
+	// quota. It is set once, before the reconciler of the snapshot StoragePolicyUsage CRs starts.
+	isLinkedCloneSharedQuotaFSSEnabled bool
 
 	// IsWorkloadDomainIsolationSupported is true when Workload_Domain_Isolation_Supported FSS is enabled.
 	IsWorkloadDomainIsolationSupported bool
@@ -347,6 +350,11 @@ func InitMetadataSyncer(ctx context.Context, clusterFlavor cnstypes.CnsClusterFl
 	metadataSyncer.configInfo = configInfo
 
 	isStorageQuotaM2FSSEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.StorageQuotaM2)
+	// metadataSyncer.clusterFlavor is not set yet, so the argument decides.
+	if clusterFlavor == cnstypes.CnsClusterFlavorWorkload {
+		isLinkedCloneSharedQuotaFSSEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+			common.LinkedCloneSharedQuota)
+	}
 	// Create the kubernetes client from config.
 	k8sClient, err := k8s.NewClient(ctx)
 	if err != nil {
