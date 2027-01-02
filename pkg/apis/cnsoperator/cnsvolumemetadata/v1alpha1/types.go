@@ -122,6 +122,16 @@ type CnsVolumeMetadataVolumeStatus struct {
 	VolumeName   string `json:"volumename"`
 	Updated      bool   `json:"updated"`
 	ErrorMessage string `json:"errormessage,omitempty"`
+	// AppliedMetadataHash is the fingerprint of the metadata that was last
+	// applied on CNS for this volume. CNS Operator skips the update on CNS when
+	// the metadata to be applied has the same fingerprint.
+	// This field must only be set by the CNS Operator.
+	// +optional
+	AppliedMetadataHash string `json:"appliedmetadatahash,omitempty"`
+	// AppliedMetadataHashUpdatedTime is when the applied metadata hash was
+	// last recorded for this volume.
+	// +optional
+	AppliedMetadataHashUpdatedTime metav1.Time `json:"appliedmetadatahashupdatedtime,omitempty"`
 }
 
 // Allowed CnsOperatorEntityTypes for cnsvolumemetadata API.
