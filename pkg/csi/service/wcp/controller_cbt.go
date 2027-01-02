@@ -22,9 +22,11 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	cnstypes "github.com/vmware/govmomi/cns/types"
+	snapv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
@@ -49,6 +51,46 @@ func cbtQueryErrorToCSICode(err error) codes.Code {
 		return c
 	}
 	return codes.Internal
+}
+
+// getSnapshotVolumeCapacityBytes reads the snapshot's restore size once per stream.
+// For transaction-based dynamic snapshots the CNS snapshot ID is the VolumeSnapshot UID.
+// Other naming schemes cannot be resolved by this direct lookup.
+func (c *controller) getSnapshotVolumeCapacityBytes(ctx context.Context, volumeID, snapshotID string) (int64, error) {
+	log := logger.GetLogger(ctx)
+	if volumeID == "" || snapshotID == "" || common.GetCnsVolumeType(ctx, volumeID) == common.FileVolumeType {
+		return 0, logger.LogNewErrorCodef(log, codes.InvalidArgument,
+			"expected a block volume snapshot handle, got %s+%s", volumeID, snapshotID)
+	}
+	if c.cbtClient == nil {
+		return 0, logger.LogNewErrorCode(log, codes.Unavailable, "CBT client is not initialized")
+	}
+	name := "snapcontent-" + snapshotID
+	var content snapv1.VolumeSnapshotContent
+	if err := c.cbtClient.Get(ctx, ctrlclient.ObjectKey{Name: name}, &content); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, logger.LogNewErrorCodef(log, codes.NotFound, "VolumeSnapshotContent %s not found", name)
+		}
+		if ctx.Err() != nil {
+			return 0, status.FromContextError(ctx.Err()).Err()
+		}
+		return 0, logger.LogNewErrorCodef(log, codes.Unavailable,
+			"failed to get VolumeSnapshotContent %s: %v", name, err)
+	}
+	info := content.Status
+	if info == nil || info.SnapshotHandle == nil || *info.SnapshotHandle == "" {
+		return 0, logger.LogNewErrorCodef(log, codes.Unavailable, "VolumeSnapshotContent %s has no snapshot handle", name)
+	}
+	volID, snapID, err := common.ParseCSISnapshotID(*info.SnapshotHandle)
+	if content.Spec.Driver != common.VSphereCSIDriverName || err != nil || volID != volumeID || snapID != snapshotID {
+		return 0, logger.LogNewErrorCodef(log, codes.NotFound,
+			"VolumeSnapshotContent %s does not match snapshot %s+%s", name, volumeID, snapshotID)
+	}
+	if info.ReadyToUse == nil || !*info.ReadyToUse || info.RestoreSize == nil || *info.RestoreSize <= 0 {
+		return 0, logger.LogNewErrorCodef(log, codes.Unavailable,
+			"VolumeSnapshotContent %s is not ready or has no valid restore size", name)
+	}
+	return *info.RestoreSize, nil
 }
 
 // GetMetadataAllocated returns the allocated blocks for a snapshot using CNS with a VSLM fallback.
@@ -106,37 +148,10 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		log.Infof("GetMetadataAllocated: querying allocated blocks for volume %s, snapshot %s, offset %d, max %d",
 			volumeID, cnsSnapshotID, startingOffset, maxResults)
 
-		// Query volume details to get volume information
-		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
-		cnsQueryFilter := cnstypes.CnsQueryFilter{
-			VolumeIds: volumeIds,
-		}
-
-		queryResult, err := c.manager.VolumeManager.QueryVolume(ctx, cnsQueryFilter)
+		volumeCapacityBytes, err := c.getSnapshotVolumeCapacityBytes(ctx, volumeID, cnsSnapshotID)
 		if err != nil {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query volume %s: %v", volumeID, err)
+			return err
 		}
-
-		if len(queryResult.Volumes) == 0 {
-			return logger.LogNewErrorCodef(log, codes.NotFound,
-				"volume %s not found", volumeID)
-		}
-
-		// Verify volume type
-		cnsVolumeType := queryResult.Volumes[0].VolumeType
-		if cnsVolumeType != common.BlockVolumeType {
-			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"GetMetadataAllocated is only supported for block volumes, got volume type: %s",
-				cnsVolumeType)
-		}
-
-		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
-		if !ok {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details", volumeID)
-		}
-		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
 
 		// GetMetadataAllocated is a server-streaming RPC. The CSI spec requires
 		// the plugin to stream ALL allocated blocks from startingOffset until the
@@ -313,37 +328,10 @@ func (c *controller) GetMetadataDelta(req *csi.GetMetadataDeltaRequest,
 			"target snapshot %s, base change-id %s, offset %d, max %d",
 			volumeID, targetCnsSnapshotID, baseChangeID, startingOffset, maxResults)
 
-		// Query volume details
-		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
-		cnsQueryFilter := cnstypes.CnsQueryFilter{
-			VolumeIds: volumeIds,
-		}
-
-		queryResult, err := c.manager.VolumeManager.QueryVolume(ctx, cnsQueryFilter)
+		volumeCapacityBytes, err := c.getSnapshotVolumeCapacityBytes(ctx, volumeID, targetCnsSnapshotID)
 		if err != nil {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query volume %s: %v", volumeID, err)
+			return err
 		}
-
-		if len(queryResult.Volumes) == 0 {
-			return logger.LogNewErrorCodef(log, codes.NotFound,
-				"volume %s not found", volumeID)
-		}
-
-		// Verify volume type
-		cnsVolumeType := queryResult.Volumes[0].VolumeType
-		if cnsVolumeType != common.BlockVolumeType {
-			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"GetMetadataDelta is only supported for block volumes, got volume type: %s",
-				cnsVolumeType)
-		}
-
-		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
-		if !ok {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details", volumeID)
-		}
-		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
 
 		// GetMetadataDelta is a server-streaming RPC. The CSI spec requires the
 		// plugin to stream ALL changed blocks from startingOffset until the data
