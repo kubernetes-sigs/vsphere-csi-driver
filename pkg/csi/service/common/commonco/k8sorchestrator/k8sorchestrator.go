@@ -29,7 +29,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc/codes"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/util/retry"
 
@@ -1798,34 +1797,42 @@ func (c *K8sOrchestrator) IsPVCSIFSSEnabled(ctx context.Context, featureName str
 
 // EnableFSS helps enable feature state switch in the FSS config map
 func (c *K8sOrchestrator) EnableFSS(ctx context.Context, featureName string) error {
-	log := logger.GetLogger(ctx)
-	csifeaturestatesconfigmap, err := c.k8sClient.CoreV1().ConfigMaps(cnsconfig.DefaultCSINamespace).Get(ctx,
-		cnsconfig.DefaultSupervisorFSSConfigMapName, metav1.GetOptions{})
-	if err != nil {
-		log.Errorf("failed to "+
-			"get configmap: %q from namespace: %q. err: %v",
-			cnsconfig.DefaultSupervisorFSSConfigMapName, cnsconfig.DefaultCSINamespace, err)
-		return err
-	}
-	csifeaturestatesconfigmap.Data[featureName] = "true"
-	csifeaturestatesconfigmap, err = c.k8sClient.CoreV1().ConfigMaps(cnsconfig.DefaultCSINamespace).Update(ctx,
-		csifeaturestatesconfigmap, metav1.UpdateOptions{})
-	if err != nil {
-		log.Errorf("failed to update configmap: %q in namespace: %q to enable FSS %q. err: %v",
-			cnsconfig.DefaultSupervisorFSSConfigMapName, cnsconfig.DefaultCSINamespace, featureName, err)
-		return err
-	}
-	log.Infof("Successfully updated configmap: %q in namespace: %q to enable FSS %q. ConfigMapData: %v",
-		cnsconfig.DefaultSupervisorFSSConfigMapName, cnsconfig.DefaultCSINamespace, featureName,
-		csifeaturestatesconfigmap.Data)
-	return nil
+	return c.setFSS(ctx, featureName, "true")
 }
 
 // DisableFSS helps disable feature state switch in the FSS config map
 func (c *K8sOrchestrator) DisableFSS(ctx context.Context, featureName string) error {
+	return c.setFSS(ctx, featureName, "false")
+}
+
+// setFSS sets a feature state switch in the supervisor FSS config map.
+// It retries on conflict, because other components also update this config map.
+func (c *K8sOrchestrator) setFSS(ctx context.Context, featureName, value string) error {
 	log := logger.GetLogger(ctx)
-	return logger.LogNewErrorCode(log, codes.Unimplemented,
-		"DisableFSS is not implemented.")
+	var csifeaturestatesconfigmap *v1.ConfigMap
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		cm, err := c.k8sClient.CoreV1().ConfigMaps(cnsconfig.DefaultCSINamespace).Get(ctx,
+			cnsconfig.DefaultSupervisorFSSConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if cm.Data == nil {
+			cm.Data = make(map[string]string)
+		}
+		cm.Data[featureName] = value
+		csifeaturestatesconfigmap, err = c.k8sClient.CoreV1().ConfigMaps(cnsconfig.DefaultCSINamespace).Update(ctx,
+			cm, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		log.Errorf("failed to update configmap: %q in namespace: %q to set FSS %q to %q. err: %v",
+			cnsconfig.DefaultSupervisorFSSConfigMapName, cnsconfig.DefaultCSINamespace, featureName, value, err)
+		return err
+	}
+	log.Infof("Successfully updated configmap: %q in namespace: %q to set FSS %q to %q. ConfigMapData: %v",
+		cnsconfig.DefaultSupervisorFSSConfigMapName, cnsconfig.DefaultCSINamespace, featureName, value,
+		csifeaturestatesconfigmap.Data)
+	return nil
 }
 
 // GetPvcObjectByName returns PVC object for the given pvc name in the said namespace.
