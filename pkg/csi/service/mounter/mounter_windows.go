@@ -59,7 +59,9 @@ type CSIProxyMounter interface {
 	// ExistsPath - Checks if a path exists. This call does not perform follow link.
 	ExistsPath(ctx context.Context, path string) (bool, error)
 	// FormatAndMount - accepts the source disk number, target path to mount, the fstype to format with and options to be used.
-	FormatAndMount(ctx context.Context, source, target, fstype string, options []string) error
+	// When makeWritable is true, a disk that Windows has marked read-only is made writable before
+	// it is formatted and mounted. Pass false for a volume that is meant to stay read-only.
+	FormatAndMount(ctx context.Context, source, target, fstype string, options []string, makeWritable bool) error
 	// Rmdir - delete the given directory
 	Rmdir(ctx context.Context, path string) error
 	// MakeDir - Creates a directory.
@@ -278,13 +280,25 @@ func (mounter *csiProxyMounter) IsMountPoint(file string) (bool, error) {
 }
 
 // FormatAndMount - accepts the source disk number, target path to mount, the fstype to format with and options to be used.
-func (mounter *csiProxyMounter) FormatAndMount(ctx context.Context, source string, target string, fstype string, options []string) error {
+func (mounter *csiProxyMounter) FormatAndMount(ctx context.Context, source string, target string, fstype string,
+	options []string, makeWritable bool) error {
 	log := logger.GetLogger(ctx)
 	diskNum, err := strconv.Atoi(source)
 	if err != nil {
 		return fmt.Errorf("parse %s failed with error: %v", source, err)
 	}
 	log.Infof("Disk Number: %d", diskNum)
+
+	// Partitioning writes to the disk, so a disk that Windows attached as read-only would fail here.
+	// Try to clear the attribute first. This is best effort: it may not be possible while the disk
+	// is still offline, and the strict check after the disk is online decides whether to go on.
+	if makeWritable {
+		if _, err = mounter.ensureDiskWritable(ctx, uint32(diskNum)); err != nil {
+			log.Warnf("could not make disk %d writable before partitioning, will retry once it is online. err: %v",
+				diskNum, err)
+		}
+	}
+
 	// Call PartitionDisk CSI proxy call to partition the disk and return the volume id
 	partionDiskRequest := &disk.PartitionDiskRequest{
 		DiskNumber: uint32(diskNum),
@@ -303,6 +317,16 @@ func (mounter *csiProxyMounter) FormatAndMount(ctx context.Context, source strin
 	if _, err = mounter.DiskClient.SetDiskState(ctx, attachRequest); err != nil {
 		log.Errorf("failed to set disk state as online for disk: %d, err: %v", attachRequest.DiskNumber, err)
 		return err
+	}
+
+	// Windows can mark a disk read-only when it is attached, for example when a volume is
+	// re-attached to another node. The mount would still succeed and the pod would then
+	// fail on its first write, so clear the attribute before the volume is formatted and mounted.
+	// Windows decides whether a volume is read-only when it mounts it, so this has to happen first.
+	if makeWritable {
+		if _, err = mounter.ensureDiskWritable(ctx, uint32(diskNum)); err != nil {
+			return err
+		}
 	}
 
 	// List the volumes on the given disk.
@@ -352,6 +376,50 @@ func (mounter *csiProxyMounter) FormatAndMount(ctx context.Context, source strin
 		return err
 	}
 	return nil
+}
+
+// isDiskReadOnly returns the Windows read-only attribute of a disk.
+func (mounter *csiProxyMounter) isDiskReadOnly(ctx context.Context, diskNumber uint32) (bool, error) {
+	resp, err := mounter.DiskClient.GetDiskReadOnly(ctx, &disk.GetDiskReadOnlyRequest{DiskNumber: diskNumber})
+	if err != nil {
+		return false, fmt.Errorf("failed to read the read-only attribute of disk %d: %w", diskNumber, err)
+	}
+	return resp.IsReadOnly, nil
+}
+
+// ensureDiskWritable reads the read-only attribute of a disk and clears it when it is set.
+// It returns cleared=true when the attribute was set and has been cleared.
+// Any failure to read, clear or verify the attribute is returned as an error, so the stage
+// fails and kubelet retries it, instead of handing a pod a volume it cannot write to.
+func (mounter *csiProxyMounter) ensureDiskWritable(ctx context.Context, diskNumber uint32) (bool, error) {
+	log := logger.GetLogger(ctx)
+	readOnly, err := mounter.isDiskReadOnly(ctx, diskNumber)
+	if err != nil {
+		return false, err
+	}
+	if !readOnly {
+		return false, nil
+	}
+
+	log.Infof("disk %d is read-only, clearing the read-only attribute", diskNumber)
+	setRequest := &disk.SetDiskReadOnlyRequest{
+		DiskNumber: diskNumber,
+		IsReadOnly: false,
+	}
+	if _, err = mounter.DiskClient.SetDiskReadOnly(ctx, setRequest); err != nil {
+		return false, fmt.Errorf("failed to clear the read-only attribute of disk %d: %w", diskNumber, err)
+	}
+
+	// Read the attribute back, so that a disk that stays read-only fails the mount.
+	readOnly, err = mounter.isDiskReadOnly(ctx, diskNumber)
+	if err != nil {
+		return false, fmt.Errorf("verifying after clearing: %w", err)
+	}
+	if readOnly {
+		return false, fmt.Errorf("disk %d is still read-only after clearing the read-only attribute", diskNumber)
+	}
+	log.Infof("cleared the read-only attribute of disk %d", diskNumber)
+	return true, nil
 }
 
 // Unmount - Removes the directory - equivalent to unmount on Linux.
