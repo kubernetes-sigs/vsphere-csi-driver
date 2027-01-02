@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -933,7 +934,11 @@ func TestExpandFileVolumeViaFVS_Success(t *testing.T) {
 		newGiB     = int64(5)
 	)
 	existing := &fvv1alpha1.FileVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: fvName, Namespace: instanceNS},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        fvName,
+			Namespace:   instanceNS,
+			Annotations: map[string]string{fvv1alpha1.AnnotationCreatedBy: fvv1alpha1.CreatedByCSI},
+		},
 		Spec: fvv1alpha1.FileVolumeSpec{
 			Size: *resource.NewQuantity(oldGiB<<30, resource.BinarySI),
 		},
@@ -976,6 +981,7 @@ func TestExpandFileVolumeViaFVS_Success(t *testing.T) {
 		ctrlclient.ObjectKey{Namespace: instanceNS, Name: fvName}, cur))
 	require.Equal(t, desiredBytes, cur.Spec.Size.Value(),
 		"FileVolume spec.size should have been bumped to the requested capacity")
+	require.Equal(t, existing.Annotations, cur.Annotations, "expansion must not change the annotations")
 }
 
 // TestExpandFileVolumeViaFVS_Idempotent: spec.size is already at or above the requested size and
@@ -1811,7 +1817,7 @@ func newMultiInstanceTestController(t *testing.T, instances ...testInstanceNames
 		return map[string]struct{}{"zone-a": {}}
 	}
 
-	base := ctrlfake.NewClientBuilder().WithScheme(newFileVolumeSchemeForTest(t)).Build()
+	base := ctrlfake.NewClientBuilder().WithScheme(newFileVolumeSchemeForTest(t)).WithReturnManagedFields().Build()
 	fvClient := interceptor.NewClient(base, interceptor.Funcs{
 		Create: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object,
 			opts ...ctrlclient.CreateOption) error {
@@ -1835,22 +1841,40 @@ func newMultiInstanceTestController(t *testing.T, instances ...testInstanceNames
 	}
 }
 
+// createConsumerPVC creates a Supervisor PVC in the consumer namespace.
+func createConsumerPVC(t *testing.T, c *controller, name, uid string, annotations map[string]string) {
+	t.Helper()
+	_, err := c.k8sClient.CoreV1().PersistentVolumeClaims(multiFVSConsumerNS).Create(context.Background(),
+		&v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: multiFVSConsumerNS, UID: types.UID(uid), Annotations: annotations,
+		}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
+// multiFVSCreateRequest is the CreateVolume request for the PVC made by createConsumerPVC.
+func multiFVSCreateRequest(pvcName, pvcUID string) *csi.CreateVolumeRequest {
+	return &csi.CreateVolumeRequest{
+		Name: "pvc-" + pvcUID,
+		Parameters: map[string]string{
+			common.AttributePvcNamespace: multiFVSConsumerNS,
+			common.AttributePvcName:      pvcName,
+		},
+		AccessibilityRequirements: &csi.TopologyRequirement{
+			Preferred: []*csi.Topology{{Segments: map[string]string{v1.LabelTopologyZone: "zone-a"}}},
+		},
+	}
+}
+
 // createFileVolumesAndCount provisions count volumes and returns how many FileVolume CRs each
 // instance namespace received.
 func createFileVolumesAndCount(t *testing.T, c *controller, count int) map[string]int {
 	t.Helper()
 	ctx := context.Background()
 	for i := 0; i < count; i++ {
-		_, _, err := c.createFileVolumeViaFVS(ctx, &csi.CreateVolumeRequest{
-			Name: fmt.Sprintf("pvc-cccccccc-cccc-cccc-cccc-%012d", i),
-			Parameters: map[string]string{
-				common.AttributePvcNamespace: multiFVSConsumerNS,
-				common.AttributePvcName:      fmt.Sprintf("rwx-pvc-%d", i),
-			},
-			AccessibilityRequirements: &csi.TopologyRequirement{
-				Preferred: []*csi.Topology{{Segments: map[string]string{v1.LabelTopologyZone: "zone-a"}}},
-			},
-		})
+		uid := fmt.Sprintf("cccccccc-cccc-cccc-cccc-%012d", i)
+		name := fmt.Sprintf("rwx-pvc-%d", i)
+		createConsumerPVC(t, c, name, uid, nil)
+		_, _, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest(name, uid))
 		require.NoError(t, err)
 	}
 	fvs := &fvv1alpha1.FileVolumeList{}
@@ -1908,4 +1932,115 @@ func TestCreateFileVolumeViaFVS_SkipsUnhealthyInstance(t *testing.T) {
 		testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Failed"},
 		testInstanceNamespace{multiFVSInstanceB, multiFVSVPCPath, "Ready"})
 	require.Equal(t, map[string]int{multiFVSInstanceB: 20}, createFileVolumesAndCount(t, c, 20))
+}
+
+// TestCreateFileVolumeViaFVS_SetsCreatedByAnnotation verifies the CSI side of the FileVolume contract: the
+// object sent in the Create call already carries created-by=csi, and it is named after the bare PVC UID.
+func TestCreateFileVolumeViaFVS_SetsCreatedByAnnotation(t *testing.T) {
+	c := newMultiInstanceTestController(t, testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+	var created []*fvv1alpha1.FileVolume
+	c.fileVolumeClient = interceptor.NewClient(c.fileVolumeClient.(ctrlclient.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl ctrlclient.WithWatch, obj ctrlclient.Object,
+			opts ...ctrlclient.CreateOption) error {
+			created = append(created, obj.(*fvv1alpha1.FileVolume).DeepCopy())
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+
+	createFileVolumesAndCount(t, c, 1)
+
+	const pvcUID = "cccccccc-cccc-cccc-cccc-000000000000"
+	require.Len(t, created, 1)
+	require.Equal(t, "csi", created[0].Annotations["fvs.vcf.broadcom.com/created-by"])
+	require.Equal(t, pvcUID, created[0].Name)
+	require.Equal(t, pvcUID, created[0].Spec.PvcUID)
+}
+
+// TestCreateFileVolumeViaFVS_PropagatesPVCAnnotations verifies that the FileVolume is created with the
+// fvs.vcf.broadcom.com/ annotations of the PVC, and that the PVC cannot override created-by.
+func TestCreateFileVolumeViaFVS_PropagatesPVCAnnotations(t *testing.T) {
+	const pvcUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	ctx := context.Background()
+	c := newMultiInstanceTestController(t, testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+	createConsumerPVC(t, c, "rwx-pvc", pvcUID, map[string]string{
+		"fvs.vcf.broadcom.com/test":       "a",
+		"fvs.vcf.broadcom.com/created-by": "user",
+		"example.com/other":               "x",
+	})
+
+	_, _, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest("rwx-pvc", pvcUID))
+	require.NoError(t, err)
+
+	fv := &fvv1alpha1.FileVolume{}
+	require.NoError(t, c.fileVolumeClient.Get(ctx,
+		ctrlclient.ObjectKey{Namespace: multiFVSInstanceA, Name: pvcUID}, fv))
+	require.Equal(t, map[string]string{
+		"fvs.vcf.broadcom.com/test":       "a",
+		"fvs.vcf.broadcom.com/created-by": "csi",
+	}, fv.Annotations)
+}
+
+// TestCreateFileVolumeViaFVS_PVCUnavailable verifies that no FileVolume is created when the PVC of the request
+// is gone or was recreated.
+func TestCreateFileVolumeViaFVS_PVCUnavailable(t *testing.T) {
+	const pvcUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	for _, tc := range []struct {
+		name, existingUID, wantErr string
+	}{
+		{"PVC not found", "", "not found"},
+		{"PVC recreated with another UID", "dddddddd-dddd-dddd-dddd-dddddddddddd", "recreated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newMultiInstanceTestController(t,
+				testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+			if tc.existingUID != "" {
+				createConsumerPVC(t, c, "rwx-pvc", tc.existingUID, nil)
+			}
+
+			resp, fault, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest("rwx-pvc", pvcUID))
+			require.Nil(t, resp)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, codes.Internal, status.Code(err))
+			require.Equal(t, csifault.CSIInternalFault, fault)
+
+			fvs := &fvv1alpha1.FileVolumeList{}
+			require.NoError(t, c.fileVolumeClient.List(ctx, fvs))
+			require.Empty(t, fvs.Items)
+		})
+	}
+}
+
+// TestCreateFileVolumeViaFVS_RetryRefreshesAnnotations verifies that a retried request updates the annotations of
+// the FileVolume made by an earlier one, because the syncer does not handle PVCs that are not Bound yet. The
+// request must still succeed when the PVC is gone, so that the provisioner can clean up the volume.
+func TestCreateFileVolumeViaFVS_RetryRefreshesAnnotations(t *testing.T) {
+	const pvcUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	ctx := context.Background()
+	c := newMultiInstanceTestController(t, testInstanceNamespace{multiFVSInstanceA, multiFVSVPCPath, "Ready"})
+	createConsumerPVC(t, c, "rwx-pvc", pvcUID, map[string]string{"fvs.vcf.broadcom.com/test": "wrong"})
+	pvcs := c.k8sClient.CoreV1().PersistentVolumeClaims(multiFVSConsumerNS)
+	want := map[string]string{
+		"fvs.vcf.broadcom.com/test":       "right",
+		"fvs.vcf.broadcom.com/created-by": "csi",
+	}
+	createAndGetAnnotations := func() map[string]string {
+		_, _, err := c.createFileVolumeViaFVS(ctx, multiFVSCreateRequest("rwx-pvc", pvcUID))
+		require.NoError(t, err)
+		fv := &fvv1alpha1.FileVolume{}
+		require.NoError(t, c.fileVolumeClient.Get(ctx,
+			ctrlclient.ObjectKey{Namespace: multiFVSInstanceA, Name: pvcUID}, fv))
+		return fv.Annotations
+	}
+	require.Equal(t, "wrong", createAndGetAnnotations()["fvs.vcf.broadcom.com/test"])
+
+	pvc, err := pvcs.Get(ctx, "rwx-pvc", metav1.GetOptions{})
+	require.NoError(t, err)
+	pvc.Annotations["fvs.vcf.broadcom.com/test"] = "right"
+	_, err = pvcs.Update(ctx, pvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, want, createAndGetAnnotations())
+
+	require.NoError(t, pvcs.Delete(ctx, "rwx-pvc", metav1.DeleteOptions{}))
+	require.Equal(t, want, createAndGetAnnotations())
 }

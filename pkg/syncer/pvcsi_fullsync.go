@@ -610,6 +610,7 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				log.Error(msg)
 				continue
 			}
+			reconcileGuestFVSAnnotations(ctx, metadataSyncer, pv, supervisorNamespace)
 			if pv.Spec.CSI.VolumeAttributes[common.AttributeDiskType] == common.DiskTypeBlockVolume {
 				pvc, err := metadataSyncer.pvcLister.PersistentVolumeClaims(pv.Spec.ClaimRef.Namespace).
 					Get(pv.Spec.ClaimRef.Name)

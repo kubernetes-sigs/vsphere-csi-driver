@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -423,6 +424,30 @@ func (c *controller) ReloadConfiguration() error {
 	return nil
 }
 
+// refreshFVSAnnotations propagates the File Volume Service annotations of a guest PVC to a Supervisor PVC that
+// an earlier CreateVolume call created. The syncer ignores a PVC until it is Bound, so without this, correcting
+// an annotation that keeps the volume from being provisioned would have no effect. Failures are only logged: the
+// next CreateVolume call, or the syncer once the PVC is Bound, tries again.
+func (c *controller) refreshFVSAnnotations(ctx context.Context, pvcNamespace, pvcName, pvcUID,
+	supervisorPVCName string) {
+	log := logger.GetLogger(ctx)
+	guestPVC, err := c.guestClient.CoreV1().PersistentVolumeClaims(pvcNamespace).Get(ctx, pvcName,
+		metav1.GetOptions{})
+	if err != nil {
+		log.Warnf("failed to get guest PVC %s/%s to propagate its File Volume Service annotations: %v",
+			pvcNamespace, pvcName, err)
+		return
+	}
+	// A different UID means the PVC was recreated and belongs to another volume.
+	if string(guestPVC.UID) != pvcUID || !common.IsFVSPersistentVolumeClaim(guestPVC) {
+		return
+	}
+	if err := common.PropagateFVSAnnotationsToPVC(ctx, c.supervisorClient, c.supervisorNamespace, supervisorPVCName,
+		func(context.Context) (*corev1.PersistentVolumeClaim, error) { return guestPVC, nil }); err != nil {
+		log.Warnf("PVC %s/%s: %v", pvcNamespace, pvcName, err)
+	}
+}
+
 // CreateVolume is creating CNS Volume using volume request specified
 // in CreateVolumeRequest
 func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (
@@ -629,6 +654,9 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 						return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 					}
 					if common.IsFVSPersistentVolumeClaim(guestPVC) {
+						// The Supervisor copies these on to the FileVolume CR. The syncer propagates
+						// later changes.
+						maps.Copy(annotations, common.FVSAnnotations(guestPVC.Annotations))
 						if v, ok := guestPVC.Annotations[common.AnnGuestClusterRequestedTopology]; ok &&
 							strings.TrimSpace(v) != "" {
 							normalized, err := validateGuestClusterRequestedTopologyAnnotation(v)
@@ -763,6 +791,8 @@ func (c *controller) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequ
 				log.Error(msg)
 				return nil, csifault.CSIInternalFault, status.Error(codes.Internal, msg)
 			}
+		} else if IsVsanFileVolumeServiceEnabled && isFileVolumeRequest && !isLinkedCloneRequest {
+			c.refreshFVSAnnotations(ctx, pvcNamespace, pvcName, req.Name[4:], supervisorPVCName)
 		}
 		isBound, boundPVC, err := isPVCInSupervisorClusterBound(ctx, c.supervisorClient,
 			pvc, time.Duration(getProvisionTimeoutInMin(ctx))*time.Minute)

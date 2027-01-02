@@ -157,7 +157,10 @@ func updatePVtoBackingDiskObjectIdMappingStatus(ctx context.Context, k8sclient c
 	}
 
 	if !found || val != pvToBackingDiskObjectIdPair {
-		// PVToBackingDiskObjectId annotation on pvc is changed, set it to new value.
+		// PVToBackingDiskObjectId annotation on pvc is changed, set it to new value. pvc comes from the informer
+		// cache, so change a copy: other goroutines read its annotations, and Go aborts the process on a
+		// concurrent map write.
+		pvc = pvc.DeepCopy()
 		metav1.SetMetaDataAnnotation(&pvc.ObjectMeta, annPVtoBackingDiskObjectId, pvToBackingDiskObjectIdPair)
 
 		log.Infof("updatePVtoBackingDiskObjectIdMappingStatus: set pv to backingdiskobjectid annotation for "+

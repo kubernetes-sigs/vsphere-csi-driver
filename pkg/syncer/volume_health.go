@@ -223,7 +223,9 @@ func updateVolumeHealthStatus(ctx context.Context, k8sclient clientset.Interface
 	val, found := pvc.Annotations[annVolumeHealth]
 	_, foundAnnHealthTS := pvc.Annotations[annVolumeHealthTS]
 	if !found || val != volHealthStatus || !foundAnnHealthTS {
-		// VolumeHealth annotation on pvc is changed, set it to new value.
+		// VolumeHealth annotation on pvc is changed, set it to new value. pvc comes from the informer cache, so
+		// change a copy: other goroutines read its annotations, and Go aborts the process on a concurrent map write.
+		pvc = pvc.DeepCopy()
 		metav1.SetMetaDataAnnotation(&pvc.ObjectMeta, annVolumeHealth, volHealthStatus)
 		timeNow := time.Now().Format(time.UnixDate)
 		metav1.SetMetaDataAnnotation(&pvc.ObjectMeta, annVolumeHealthTS, timeNow)
