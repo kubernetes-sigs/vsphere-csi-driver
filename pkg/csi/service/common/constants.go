@@ -656,6 +656,9 @@ const (
 	PodVMOnStretchedSupervisor = "PodVM_On_Stretched_Supervisor_Supported"
 	// StorageQuotaM2 enables support for snapshot quota feature
 	StorageQuotaM2 = "storage-quota-m2"
+	// LinkedCloneSharedQuota counts the capacity that a linked clone shares with a parent chain that is not
+	// an FCD against the namespace's storage quota. It has an effect only when StorageQuotaM2 is enabled.
+	LinkedCloneSharedQuota = "linked-clone-shared-quota"
 	// CSIDetachOnSupervisor enables CSI to detach the disk from the podvm in a supervisor environment
 	CSIDetachOnSupervisor = "CSI_Detach_Supported"
 	// WorkloadDomainIsolation is the name of the WCP capability which determines if

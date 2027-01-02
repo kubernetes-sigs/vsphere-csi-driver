@@ -695,6 +695,7 @@ data:
   "list-volumes": "true"
   "cnsmgr-suspend-create-volume": "true"
   "storage-quota-m2": "true"
+  "linked-clone-shared-quota": "false"
   "workload-domain-isolation": "false"
   "sv-pvc-snapshot-protection-finalizer": "true"
   "sv-pvc-snapshot-finalizer-cluster-deletion-cleanup": "true" # Supervisor removes CNS finalizers on VKS cluster deletion; pvCSI adds them only when this is enabled
