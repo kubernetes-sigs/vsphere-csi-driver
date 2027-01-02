@@ -237,3 +237,48 @@ func BenchmarkSPUSnapshotIndex120k(b *testing.B) {
 		})
 	}
 }
+
+func TestContributesToSnapshotSPU(t *testing.T) {
+	tests := []struct {
+		name                  string
+		spec                  map[string]interface{}
+		wantShared, wantContr bool
+	}{
+		{"nothing", map[string]interface{}{}, false, false},
+		{"null shared capacity", map[string]interface{}{"sharedcapacity": nil}, false, false},
+		{"shared capacity only", map[string]interface{}{"sharedcapacity": "1Gi"}, true, true},
+		{"zero shared capacity", map[string]interface{}{"sharedcapacity": "0"}, true, true},
+		{"malformed shared capacity", map[string]interface{}{"sharedcapacity": "invalid"}, true, true},
+		{"snapshots only", map[string]interface{}{"aggregatedsnapshotsize": "1Gi"}, false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasSharedCapacity(newCVI("v", tc.spec)); got != tc.wantShared {
+				t.Fatalf("HasSharedCapacity = %v, want %v", got, tc.wantShared)
+			}
+			if got := ContributesToSnapshotSPU(newCVI("v", tc.spec)); got != tc.wantContr {
+				t.Fatalf("ContributesToSnapshotSPU = %v, want %v", got, tc.wantContr)
+			}
+		})
+	}
+	if HasSharedCapacity(nil) || ContributesToSnapshotSPU(nil) {
+		t.Fatal("nil CVI must not contribute")
+	}
+}
+
+func TestSPUSnapshotIndexIncludesLinkedCloneWithoutSnapshots(t *testing.T) {
+	idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, SPUSnapshotIndexers())
+	cvi := newCVI("clone", map[string]interface{}{
+		"namespace": "ns1", "storageClassName": "gold", "sharedcapacity": "1Gi",
+	})
+	if err := idx.Add(cvi); err != nil {
+		t.Fatal(err)
+	}
+	objs, err := idx.ByIndex(SPUSnapshotIndex, "ns1/gold-snapshot-usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objs) != 1 {
+		t.Fatalf("indexed %d objects, want 1", len(objs))
+	}
+}

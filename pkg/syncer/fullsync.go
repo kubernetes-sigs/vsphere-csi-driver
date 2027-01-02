@@ -479,6 +479,8 @@ func CsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer, vc c
 			// Runs after the snapshot details were written, so a value from this full sync counts.
 			markRestoredSnapshotSizesMeasured(ctx, preReadVolumeInfos)
 		}
+		// Last, as its patch changes the resourceVersion which guards the snapshot detail writes.
+		validateAndCorrectVolumeInfoSharedCapacity(ctx, cnsBlockVolumeMap, preReadVolumeInfos)
 	}
 	vcHostObj, vcHostObjFound := metadataSyncer.configInfo.GetCfg().VirtualCenter[vc]
 	if !vcHostObjFound {
@@ -1138,6 +1140,9 @@ func listVolumeInfosByVolumeID(ctx context.Context) map[string]*cnsvolumeinfov1a
 	return volumeInfos
 }
 
+// allowedRetriesToPatchSharedCapacity bounds the writes of one CnsVolumeInfo shared capacity in a full sync.
+const allowedRetriesToPatchSharedCapacity = 3
+
 // validateAndCorrectVolumeInfoSnapshotDetails corrects the snapshot details of every CnsVolumeInfo in
 // preReadVolumeInfos whose aggregated snapshot size differs from CNS. preReadVolumeInfos must be read
 // before cnsBlockVolumeMap was queried from CNS.
@@ -1203,6 +1208,73 @@ func validateAndCorrectVolumeInfoSnapshotDetails(ctx context.Context, volManager
 	}
 	log.Infof("Number of volumes with synced aggregated snapshot size with CNS %d", alreadySyncedVolumeCount)
 	log.Infof("Number of volumes with out-of-sync aggregated snapshot size with CNS %d", outOfSyncVolumeCount)
+}
+
+// linkedCloneParentFromBacking returns the FCD that a linked clone still depends on. known is false if CNS
+// does not report it. parentID is empty if the clone no longer depends on an FCD.
+//
+// TODO(UBMCNS-2972): depends on CNS returning linkedCloneParentId in BlockBackingDetails, and on govmomi
+// binding it. Until then the parent is always unknown.
+func linkedCloneParentFromBacking(_ *cnstypes.CnsBlockBackingDetails) (parentID string, known bool) {
+	return "", false
+}
+
+// validateAndCorrectVolumeInfoSharedCapacity corrects the shared capacity of the CnsVolumeInfo of every
+// linked clone in preReadVolumeInfos which differs from CNS. It does nothing unless the
+// linked-clone-shared-quota feature is enabled. A volume which CNS did not return is left as it is.
+func validateAndCorrectVolumeInfoSharedCapacity(ctx context.Context,
+	cnsBlockVolumeMap map[string]cnstypes.CnsVolume,
+	preReadVolumeInfos map[string]*cnsvolumeinfov1alpha1.CNSVolumeInfo) {
+	if !isLinkedCloneSharedQuotaFSSEnabled {
+		return
+	}
+	log := logger.GetLogger(ctx)
+	updated := 0
+	for volumeID, cvi := range preReadVolumeInfos {
+		if !cvi.Spec.IsLinkedClone {
+			continue
+		}
+		cnsVol, ok := cnsBlockVolumeMap[volumeID]
+		if !ok {
+			continue
+		}
+		details, ok := cnsVol.BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
+		if !ok || details == nil {
+			continue
+		}
+
+		// TODO(UBMCNS-2972): the stored parent relationship of the clone is to be updated here, once CNS
+		// reports its parent. When the parent is known to be empty, the clone no longer depends on its
+		// source snapshot:
+		//   1. record that on the CNSVolumeInfo,
+		//   2. remove the linked-clone-source-uid label from the PV, so that the snapshot can be deleted.
+		// While the parent is unknown, nothing may change: the source snapshot stays protected.
+		// The quota charge below does not depend on the parent.
+		if parentID, known := linkedCloneParentFromBacking(details); known {
+			log.Debugf("linked clone %s has parent %q", volumeID, parentID)
+		}
+
+		patch := common.GetSharedCapacityPatch(details.SharedCapacityInMb, cvi.Spec.SharedCapacity)
+		if patch == nil {
+			continue
+		}
+		patchBytes, err := json.Marshal(patch)
+		if err != nil {
+			log.Errorf("failed to marshal the shared capacity patch of volume %s. Error: %+v", volumeID, err)
+			continue
+		}
+		log.Infof("Update shared capacity of linked clone %s to %s", volumeID, patchBytes)
+		if err := volumeInfoService.PatchVolumeInfo(ctx, volumeID, patchBytes,
+			allowedRetriesToPatchSharedCapacity); err != nil {
+			log.Errorf("failed to update the shared capacity of volume %s, will retry in the next full sync. "+
+				"Error: %+v", volumeID, err)
+			continue
+		}
+		updated++
+	}
+	if updated > 0 {
+		log.Infof("Updated the shared capacity of %d linked clones", updated)
+	}
 }
 
 // fullSyncCreateVolumes creates volumes with given array of createSpec.

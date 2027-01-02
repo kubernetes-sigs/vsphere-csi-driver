@@ -317,10 +317,10 @@ func TestSPUSnapshotFieldsChanged(t *testing.T) {
 	assert.False(t, snapshotFieldsChanged("x", a))
 }
 
-func TestSPUSnapshotHasSnapshotInfo(t *testing.T) {
-	assert.False(t, hasSnapshotInfo(testCVI("a", "gold", "", testPolicyID, "", true, "")))
-	assert.True(t, hasSnapshotInfo(testCVI("a", "gold", "", testPolicyID, "1Mi", true, "")))
-	assert.True(t, hasSnapshotInfo(testCVI("a", "gold", "", testPolicyID, "", false, "2026-10-07T22:25:46Z")))
+func TestSPUSnapshotContributes(t *testing.T) {
+	assert.False(t, contributesToSnapshotSPU(testCVI("a", "gold", "", testPolicyID, "", true, "")))
+	assert.True(t, contributesToSnapshotSPU(testCVI("a", "gold", "", testPolicyID, "1Mi", true, "")))
+	assert.True(t, contributesToSnapshotSPU(testCVI("a", "gold", "", testPolicyID, "", false, "2026-10-07T22:25:46Z")))
 }
 
 func TestSPUSnapshotRunDoesNotWriteBeforeCacheSync(t *testing.T) {

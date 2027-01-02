@@ -53,7 +53,8 @@ func enqueueSnapshotSPU(key string) {
 
 // spuSnapshotReconciler owns CSI updates to Used in snapshot StoragePolicyUsage CRs.
 // Inventory event handlers and the full sync only add the StoragePolicyUsage key to the queue.
-// The worker sums CVI snapshot capacity and, when enabled, DVI capacity from the informer indexes.
+// The worker sums CVI snapshot capacity and, when enabled, DVI capacity and the capacity that linked clones
+// share with their parent chain, from the informer indexes.
 type spuSnapshotReconciler struct {
 	client      client.Client
 	informer    cache.SharedIndexInformer
@@ -104,7 +105,7 @@ func newSPUSnapshotReconciler(c client.Client, informer cache.SharedIndexInforme
 	}
 	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			if dviInformer == nil && informer.HasSynced() && !hasSnapshotInfo(obj) {
+			if dviInformer == nil && informer.HasSynced() && !contributesToSnapshotSPU(obj) {
 				return
 			}
 			r.enqueue(obj)
@@ -135,7 +136,7 @@ func (r *spuSnapshotReconciler) enqueue(obj interface{}) {
 	r.enqueueDeletedVolumeInfoForCVI(u)
 	if key, ok := cnsvolumeinfo.SPUSnapshotKey(u); ok {
 		r.queue.Add(key)
-	} else if cnsvolumeinfo.HasSnapshotInfo(u) {
+	} else if cnsvolumeinfo.ContributesToSnapshotSPU(u) {
 		logger.GetLogger(context.Background()).Errorf("Cannot identify snapshot StoragePolicyUsage for CnsVolumeInfo %q",
 			u.GetName())
 	}
@@ -144,11 +145,11 @@ func (r *spuSnapshotReconciler) enqueue(obj interface{}) {
 // snapshotInfoFields are the fields of a CnsVolumeInfo spec which decide its contribution to the
 // snapshot StoragePolicyUsage, besides the StoragePolicyUsage key itself.
 var snapshotInfoFields = []string{"aggregatedsnapshotsize", "validaggregatedsnapshotsize",
-	"snapshotlatestoperationcompletetime", "storagePolicyID", "volumeID"}
+	"snapshotlatestoperationcompletetime", "storagePolicyID", "volumeID", "sharedcapacity"}
 
-func hasSnapshotInfo(obj interface{}) bool {
+func contributesToSnapshotSPU(obj interface{}) bool {
 	u, ok := obj.(*unstructured.Unstructured)
-	return ok && cnsvolumeinfo.HasSnapshotInfo(u)
+	return ok && cnsvolumeinfo.ContributesToSnapshotSPU(u)
 }
 
 // snapshotFieldsChanged returns true if the update can change a snapshot StoragePolicyUsage.
@@ -357,8 +358,10 @@ func (r *spuSnapshotReconciler) recomputeOnce(ctx context.Context, ns, name, key
 }
 
 // sumSnapshotCapacity returns the snapshot total for policyID and whether any contributor's
-// capacity is unknown. A contributor with validaggregatedsnapshotsize=false (CNS reported -1)
+// snapshot capacity is unknown. A contributor with validaggregatedsnapshotsize=false (CNS reported -1)
 // is counted at its last known size, or zero if none, matching the previous delta behaviour.
+// With the linked-clone-shared-quota feature the total also has the capacity that linked clones share with
+// their parent chain: it is space that their snapshot-based parent no longer accounts for.
 // Malformed inventory still returns an error; the caller must not publish a sum in that case.
 func sumSnapshotCapacity(objs []interface{}, policyID string) (*resource.Quantity, bool, error) {
 	total := resource.NewQuantity(0, resource.BinarySI)
@@ -372,7 +375,17 @@ func sumSnapshotCapacity(objs []interface{}, policyID string) (*resource.Quantit
 		if err != nil || policy == "" {
 			return nil, false, fmt.Errorf("CnsVolumeInfo %q has no valid storage policy ID", u.GetName())
 		}
-		if policy != policyID || !cnsvolumeinfo.HasSnapshotInfo(u) {
+		if policy != policyID {
+			continue
+		}
+		if isLinkedCloneSharedQuotaFSSEnabled && cnsvolumeinfo.HasSharedCapacity(u) {
+			shared, err := cviQuantity(u, "sharedcapacity")
+			if err != nil {
+				return nil, false, fmt.Errorf("CnsVolumeInfo %q has invalid shared capacity: %w", u.GetName(), err)
+			}
+			total.Add(shared)
+		}
+		if !cnsvolumeinfo.HasSnapshotInfo(u) {
 			continue
 		}
 		valid, found, err := unstructured.NestedBool(u.Object, "spec", "validaggregatedsnapshotsize")
@@ -386,7 +399,7 @@ func sumSnapshotCapacity(objs []interface{}, policyID string) (*resource.Quantit
 				continue // No last known size; contributes zero.
 			}
 		}
-		q, err := snapshotCapacityQuantity(u)
+		q, err := cviQuantity(u, "aggregatedsnapshotsize")
 		if err != nil {
 			return nil, false, fmt.Errorf("CnsVolumeInfo %q has invalid snapshot capacity: %w", u.GetName(), err)
 		}
@@ -395,10 +408,10 @@ func sumSnapshotCapacity(objs []interface{}, policyID string) (*resource.Quantit
 	return total, missing, nil
 }
 
-// snapshotCapacityQuantity parses spec.aggregatedsnapshotsize. The CRD declares the field as
+// cviQuantity parses the quantity spec.<field> of a CnsVolumeInfo. The CRD declares such fields as
 // int-or-string, so besides the usual quantity string a bare integer is also valid.
-func snapshotCapacityQuantity(u *unstructured.Unstructured) (resource.Quantity, error) {
-	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "aggregatedsnapshotsize")
+func cviQuantity(u *unstructured.Unstructured, field string) (resource.Quantity, error) {
+	raw, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", field)
 	if err != nil || !found {
 		return resource.Quantity{}, fmt.Errorf("missing or malformed")
 	}

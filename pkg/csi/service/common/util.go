@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -474,6 +475,36 @@ func GetValidatedCNSVolumeInfoPatch(ctx context.Context,
 		}
 	}
 	return patch, nil
+}
+
+// GetSharedCapacityPatch returns the CnsVolumeInfo patch which brings spec.sharedcapacity, now current, in
+// line with the sharedCapacityInMb that CNS reports for a linked clone, or nil if there is nothing to change.
+//
+// CNS reports -1 if it knows of no capacity which the volume shares with a parent chain that is not an FCD.
+// That clears an earlier value. CNS reports nothing if it does not support the field, and an earlier value
+// is then left as it is, so that a clone is never charged less for want of an answer. A value whose size in
+// bytes does not fit in an int64 is ignored too.
+func GetSharedCapacityPatch(sharedCapacityInMb *int64, current *resource.Quantity) map[string]interface{} {
+	if sharedCapacityInMb == nil {
+		return nil
+	}
+	var sizeInBytes int64
+	switch mb := *sharedCapacityInMb; {
+	case mb >= 0 && mb <= math.MaxInt64/MbInBytes:
+		sizeInBytes = mb * MbInBytes
+	case mb == -1 && current != nil:
+		sizeInBytes = 0
+	default:
+		return nil
+	}
+	if current != nil && current.Value() == sizeInBytes {
+		return nil
+	}
+	return map[string]interface{}{
+		"spec": map[string]interface{}{
+			"sharedcapacity": resource.NewQuantity(sizeInBytes, resource.BinarySI),
+		},
+	}
 }
 
 // ExtractVolumeIDFromPVName parses the VolumeID UUID from a volumeName

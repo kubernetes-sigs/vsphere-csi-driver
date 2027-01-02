@@ -60,6 +60,11 @@ type CNSVolumeInfoSpec struct {
 	// AggregatedSnapshotSize stores the aggregate snapshot size for volume.
 	AggregatedSnapshotSize *resource.Quantity `json:"aggregatedsnapshotsize,omitempty"`
 
+	// SharedCapacity is the volume's share of the blocks that a linked clone has in common with a parent
+	// chain that is not an FCD, as reported by CNS. It counts against quota in addition to Capacity.
+	// Nil means that CNS has not reported it, which is not the same as zero.
+	SharedCapacity *resource.Quantity `json:"sharedcapacity,omitempty"`
+
 	// These are Zones of the volume post provisioning.
 	Zones []string `json:"zones"`
 

@@ -91,12 +91,28 @@ func HasSnapshotInfo(u *unstructured.Unstructured) bool {
 	return t != "" && t != "0001-01-01T00:00:00Z"
 }
 
+// HasSharedCapacity reports whether a CVI records capacity that a linked clone shares with its parent
+// chain. As for snapshot capacity, a malformed value counts, so that the reconciler rejects the sum.
+func HasSharedCapacity(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	v, found, err := unstructured.NestedFieldNoCopy(u.Object, "spec", "sharedcapacity")
+	return err != nil || (found && v != nil)
+}
+
+// ContributesToSnapshotSPU reports whether a CVI may add to the Used value of a snapshot
+// StoragePolicyUsage, through its snapshots or through the capacity it shares as a linked clone.
+func ContributesToSnapshotSPU(u *unstructured.Unstructured) bool {
+	return HasSnapshotInfo(u) || HasSharedCapacity(u)
+}
+
 // SPUSnapshotIndexers returns the indexers to be registered on the CnsVolumeInfo informer, before it starts.
 func SPUSnapshotIndexers() cache.Indexers {
 	return cache.Indexers{
 		SPUSnapshotIndex: func(obj interface{}) ([]string, error) {
 			u, ok := obj.(*unstructured.Unstructured)
-			if !ok || !HasSnapshotInfo(u) {
+			if !ok || !ContributesToSnapshotSPU(u) {
 				return nil, nil
 			}
 			if key, ok := SPUSnapshotKey(u); ok {
@@ -104,7 +120,7 @@ func SPUSnapshotIndexers() cache.Indexers {
 			}
 			// An index error can stop informer cache processing. Keep the object in the cache and
 			// diagnose the unusable association instead; inventory repair must supply its key.
-			logger.GetLogger(context.Background()).Errorf("Cannot index snapshot-bearing CnsVolumeInfo %q: "+
+			logger.GetLogger(context.Background()).Errorf("Cannot index CnsVolumeInfo %q for snapshot usage: "+
 				"workload namespace or class association is missing or malformed", u.GetName())
 			return nil, nil
 		},
