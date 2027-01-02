@@ -87,6 +87,11 @@ type VolumeInfoService interface {
 	// GetVolumeInfoForVolumeID fetches VolumeInfo CR for the given VolumeID and returns cnsvolumeinfo object
 	GetVolumeInfoForVolumeID(ctx context.Context, volumeID string) (*cnsvolumeinfov1alpha1.CNSVolumeInfo, error)
 
+	// GetLiveVolumeInfo reads the CNSVolumeInfo of volumeID from the API server rather than the
+	// informer cache, so that a just-created one is seen. It returns nil if there is none, and
+	// returns a terminating one as is.
+	GetLiveVolumeInfo(ctx context.Context, volumeID string) (*cnsvolumeinfov1alpha1.CNSVolumeInfo, error)
+
 	// PatchVolumeInfo patches the CNSVolumeInfo instance associated with volumeID in given parameters.
 	PatchVolumeInfo(ctx context.Context, volumeID string, patchBytes []byte, retries int) error
 
@@ -345,6 +350,21 @@ func (volumeInfo *volumeInfo) GetVolumeInfoForVolumeID(ctx context.Context, volu
 		return nil, logger.LogNewErrorf(log, "failed to parse cnsVolumeInfo object: %v, err: %v", info, err)
 	}
 	return cnsVolumeInfo, nil
+}
+
+// GetLiveVolumeInfo returns the CNSVolumeInfo of volumeID from the API server, or nil if there is none.
+func (volumeInfo *volumeInfo) GetLiveVolumeInfo(ctx context.Context, volumeID string) (
+	*cnsvolumeinfov1alpha1.CNSVolumeInfo, error) {
+	key := types.NamespacedName{Namespace: csiNamespace, Name: getCnsVolumeInfoCrName(ctx, volumeID)}
+	current := &cnsvolumeinfov1alpha1.CNSVolumeInfo{}
+	err := volumeInfo.k8sClient.Get(ctx, key, current)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read CnsVolumeInfo %s: %w", key, err)
+	}
+	return current, nil
 }
 
 // PatchVolumeInfo patches the CNSVolumeInfo instance associated with volumeID in given parameters.

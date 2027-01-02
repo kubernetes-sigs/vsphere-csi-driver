@@ -296,6 +296,25 @@ func ensureRestoreAnnotationsOnPV(ctx context.Context, k8sclient clientset.Inter
 	return patched, nil
 }
 
+// checkRestoredPVIsLive returns an error if the PV of a restored volume is gone or being deleted,
+// or cannot be read from the API server.
+func (r *ReconcileCnsRegisterVolume) checkRestoredPVIsLive(ctx context.Context, pvName, volumeID string) error {
+	log := logger.GetLogger(ctx)
+	pv, err := r.k8sclient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return logger.LogNewErrorf(log, "PV %s of restored volume %q is gone; not creating its CnsVolumeInfo",
+			pvName, volumeID)
+	}
+	if err != nil {
+		return logger.LogNewErrorf(log, "failed to read PV %s: %v", pvName, err)
+	}
+	if pv.DeletionTimestamp != nil {
+		return logger.LogNewErrorf(log, "PV %s of restored volume %q is being deleted; not creating its "+
+			"CnsVolumeInfo", pvName, volumeID)
+	}
+	return nil
+}
+
 // handoverRestoredVolume creates or updates the CnsVolumeInfo of a restored volume once its PVC is
 // bound, seeding its snapshot size from the CnsDeletedVolumeInfo. It first reads the PV from the
 // API server: a PV that is gone or being deleted means the restore is no longer in progress, and
@@ -307,17 +326,8 @@ func (r *ReconcileCnsRegisterVolume) handoverRestoredVolume(ctx context.Context,
 	log := logger.GetLogger(ctx)
 	log.Infof("Restore handover for CnsRegisterVolume %s/%s, PV %s, volume %q", instance.Namespace,
 		instance.Name, pvName, info.VolumeID)
-	pv, err := r.k8sclient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return logger.LogNewErrorf(log, "PV %s of restored volume %q is gone; not creating its CnsVolumeInfo",
-			pvName, info.VolumeID)
-	}
-	if err != nil {
-		return logger.LogNewErrorf(log, "failed to read PV %s: %v", pvName, err)
-	}
-	if pv.DeletionTimestamp != nil {
-		return logger.LogNewErrorf(log, "PV %s of restored volume %q is being deleted; not creating its "+
-			"CnsVolumeInfo", pvName, info.VolumeID)
+	if err := r.checkRestoredPVIsLive(ctx, pvName, info.VolumeID); err != nil {
+		return err
 	}
 	result, err := r.volumeInfoService.CreateOrUpdateRestoredVolumeInfo(ctx, info)
 	if err != nil {

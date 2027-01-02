@@ -237,6 +237,9 @@ const (
     // VMDeleteProtectionConfigured means the required keepAfterDeleteVm clear is
     // recorded on the PVC, or this registration does not require clearing.
     ConditionVMDeleteProtectionConfigured = "VMDeleteProtectionConfigured"
+    // ConditionStorageQuotaCharged means this registration must not charge the
+    // volume to the StoragePolicyUsage again.
+    ConditionStorageQuotaCharged = "StorageQuotaCharged"
 )
 ```
 
@@ -260,6 +263,7 @@ flowchart LR
 | `PvcBound` | The PV and PVC exist and the PVC reached `Bound`. | The Kubernetes objects are being created, or the PVC has not bound yet. |
 | `VMDeleteProtectionConfigured` | The required `keepAfterDeleteVm` clear succeeded and was recorded on the PVC, or clearing is not required. | Clearing or persisting its result has not succeeded; retries do not block binding. |
 | `RestoreMetadataConfigured` | Restored CVI handover completed, including a warning-only unseeded result, or handover is not required. | CVI handover or its condition write has not succeeded. |
+| `StorageQuotaCharged` | This registration charged the volume to its StoragePolicyUsage, or left it to the full sync to count, and must not charge it again. `Ready` does not mirror it. | The charge is known not to have been applied and will be retried. |
 | `Ready` | Registration is complete. `True` exactly when `registered=true`. | Any of the above is not yet `True`, or the final bookkeeping is still in progress. |
 
 **Conditions are set lazily and never removed.** A condition appears the first time the controller
@@ -268,10 +272,17 @@ condition at all. An absent condition means "not yet evaluated", which is distin
 A condition is never deleted once set, and never regresses merely because a pass retried. This is
 what replaces a single mutable phase value: no write can regress an earlier step as a side effect.
 A condition does return to `False` when the fact it reports stops being true, which happens in
-exactly one place — a terminal accessibility failure deletes the CNS volume, so
-`CnsVolumeRegistered` is republished as `False`.
+two places: a terminal accessibility failure deletes the CNS volume, so `CnsVolumeRegistered` is
+republished as `False`, and a quota charge that was not applied republishes `StorageQuotaCharged`
+as `False`.
 
-`PvcBound=True` is the one condition that is **not** purely informational. It is the durable
+`StorageQuotaCharged=True` is also read back by the controller. The charge is additive, while the
+full sync creates missing CnsVolumeInfo CRs and sets `Used` to an absolute total, so the charge is
+skipped if the CnsVolumeInfo already exists (UBMCNS-2973). The condition covers a failure between the
+charge and the CnsVolumeInfo create. It is persisted before the charge and returns to `False` only if
+the charge is known not to have been applied.
+
+`PvcBound=True` is **not** purely informational either. It is the durable
 record that the registration reached binding. `reconcileDelete` reads it (3.6) because by the time
 a delete is reconciled, owner-reference garbage collection has usually removed the PVC and it
 cannot be consulted directly. Three rules keep it reliable:
@@ -328,6 +339,8 @@ The reasons are the diagnostic payload: they are what used to be invisible.
 | | False | `PvcTerminating` | The PVC is gone (`NotFound`) or has a deletion timestamp, so its VirtualMachine is already being destroyed. **Terminal**: the clear is abandoned, not retried, and the outcome is recorded in the in-memory terminal guard so earlier-scheduled requeues are absorbed. |
 | | True | `KeepAfterDeleteVmCleared` | The successful clear is recorded on the PVC. |
 | | True | `NotRequired` | The PVC is outside the registration-time clearing rules. |
+| `StorageQuotaCharged` | True | `ChargeAttempted` | The volume was charged or is counted by the full sync. If the outcome is unknown, the next full sync corrects `Used`. |
+| | False | `ChargeNotApplied` | Nothing was written; the charge is retried. |
 | `Ready` | True | `Registered` | Written in the same patch as `registered=true`. |
 | | False | `Finalizing` | The PVC is bound; CnsVolumeInfo and StoragePolicyUsage bookkeeping is in progress. |
 | | False | `PvcTerminating` | The PVC was bound and is now gone or terminating, found at any later step. **Terminal**, recorded in the in-memory terminal guard; the PVC is not recreated. |
@@ -551,8 +564,8 @@ PV creation and PVC binding. It does not establish that individual clear calls
 are slow. Move `clearKeepAfterDeleteVmIfNonRemovable` after confirming PVC Bound,
 before CnsVolumeInfo/quota bookkeeping and before `setInstanceSuccess`. A failed
 clear must not repeatedly execute the additive quota updates. This placement
-avoids introducing that retry path; it does not solve the pre-existing accounting
-idempotency problem if a later finalization/status write fails.
+avoids introducing that retry path. If a later finalization/status write fails,
+`StorageQuotaCharged` and the existing CnsVolumeInfo keep the retry from charging again.
 
 The applicability rules are unchanged: a VirtualMachine DataSourceRef and a
 matching VM volume with `removable=false`. Only `keepAfterDeleteVm` is cleared;
@@ -1097,8 +1110,9 @@ serialization, as explicitly scoped in CNAS-12485 §6.9.
 ### 4.3 Handover and deletion
 
 After binding and VM-delete-protection configuration, invoke the existing handover helper.
-A missing/deleting PV, a terminating CVI, DVI API error or failed CVI write retries without quota
-writes or success publication. An unseeded warning outcome completes the handover. Repeating a
+The quota is charged once before the handover, after checking that the PV is live and the CVI is not
+terminating. A missing/deleting PV or a terminating CVI retries without quota writes; a DVI API error
+or failed CVI write retries without charging again. None of them publishes success. An unseeded warning outcome completes the handover. Repeating a
 handover never overwrites an existing snapshot aggregate or resets the CVI condition after DPO
 has removed its DVI. Full-sync recovery is unchanged.
 

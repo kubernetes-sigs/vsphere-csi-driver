@@ -534,6 +534,23 @@ func TestGetRestoredBy(t *testing.T) {
 	}
 }
 
+func TestGetLiveVolumeInfo(t *testing.T) {
+	ctx := context.Background()
+	got, err := newRestoreHarness(t).service.GetLiveVolumeInfo(ctx, testRestoreVolumeID)
+	require.NoError(t, err)
+	assert.Nil(t, got)
+
+	now := metav1.Now()
+	terminating := testRestoreCVI(func(cvi *cnsvolumeinfov1alpha1.CNSVolumeInfo) {
+		cvi.DeletionTimestamp = &now
+		cvi.Finalizers = []string{cnsvolumeinfov1alpha1.SnapServiceFinalizer}
+	})
+	got, err = newRestoreHarness(t, terminating).service.GetLiveVolumeInfo(ctx, testRestoreVolumeID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.NotNil(t, got.DeletionTimestamp)
+}
+
 func TestCreateOrUpdateRestoredVolumeInfoRetriesPatchConflict(t *testing.T) {
 	h := newRestoreHarness(t, testRestoreCVI(nil), testRestoreDVI(testRestoreNamespace, testRestoreSizeBytes))
 	h.beforePatch = func(attempt int) error {
