@@ -137,6 +137,10 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume source %q: %v", source, err)
 	}
 
+	// createdTarget records that this call created the target directory, so that it, and only it,
+	// removes the directory again if the mount fails. A target that already existed, such as the
+	// one of a stale mount being remounted, is not this call's to remove.
+	createdTarget := false
 	notMnt, err := ns.mounter.IsLikelyNotMountPoint(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -144,6 +148,7 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 				return nil, status.Errorf(codes.Internal,
 					"failed to create mount target directory %q: %v", targetPath, err)
 			}
+			createdTarget = true
 			notMnt = true
 		} else {
 			return nil, status.Errorf(codes.Internal,
@@ -182,12 +187,18 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		if mountErr != nil {
 			klog.Warningf("NodePublishVolume: mount of %s on %s failed after timing out: %v",
 				source, targetPath, mountErr)
-			return
+		} else {
+			klog.Warningf("NodePublishVolume: mount of %s on %s completed after timing out, unmounting it",
+				source, targetPath)
+			if err := ns.mounter.Unmount(targetPath); err != nil {
+				klog.Warningf("NodePublishVolume: failed to unmount %s after late mount: %v", targetPath, err)
+				// Still mounted: removing the directory would fail, and must not be tried.
+				return
+			}
 		}
-		klog.Warningf("NodePublishVolume: mount of %s on %s completed after timing out, unmounting it",
-			source, targetPath)
-		if err := ns.mounter.Unmount(targetPath); err != nil {
-			klog.Warningf("NodePublishVolume: failed to unmount %s after late mount: %v", targetPath, err)
+		// The mount ran past the timeout, so the directory could not be removed while it was in flight.
+		if createdTarget {
+			removeCreatedTarget(targetPath)
 		}
 	}
 	timedOut, err := waitUntilTimeoutWithCleanup(mountTimeout, execFunc, timeoutFunc,
@@ -196,6 +207,13 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		releaseLock = false
 	}
 	if err != nil {
+		// Nothing is mounted and nothing else uses the directory, so it would stay behind for good: the
+		// caller's retry or cleanup only unmounts what is mounted. For the controller's scratch mount
+		// every failed CreateVolume would otherwise leave one directory. A mount that timed out is
+		// still running, so onLateMountCompletion removes the directory once it has finished.
+		if createdTarget && !timedOut {
+			removeCreatedTarget(targetPath)
+		}
 		const mountFailedFmt = "failed to mount NFS source %q at %q: %v"
 		if os.IsPermission(err) {
 			return nil, status.Errorf(codes.PermissionDenied, mountFailedFmt, source, targetPath, err)
@@ -226,6 +244,17 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	}
 	klog.V(2).Infof("volume(%s) mount %s on %s succeeded", volumeID, source, targetPath)
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// removeCreatedTarget removes the empty mount point directory that NodePublishVolume created and
+// then failed to mount on. It uses os.Remove, never RemoveAll: it only removes an empty directory
+// (or a symlink itself, never what it points to), and refuses one that has become a mount point
+// or gained content, so it cannot delete data on the export or anything else.
+func removeCreatedTarget(targetPath string) {
+	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
+		klog.Warningf("NodePublishVolume: failed to remove mount target directory %s after a failed mount: %v",
+			targetPath, err)
+	}
 }
 
 // hasReadOnlyMountOption reports whether options mount the volume read-only.

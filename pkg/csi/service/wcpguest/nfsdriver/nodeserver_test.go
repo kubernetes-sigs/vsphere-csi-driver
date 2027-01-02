@@ -184,6 +184,80 @@ func TestNodePublishVolumeMountErrorReleasesLock(t *testing.T) {
 	require.True(t, ns.Driver.volumeLocks.TryAcquire(fmt.Sprintf("%s-%s", "vol-1", target)))
 }
 
+// A failed mount leaves nothing mounted, so the directory NodePublishVolume made for it must not
+// stay behind: the controller's scratch mount would otherwise leak one per failed CreateVolume.
+func TestNodePublishVolumeMountErrorRemovesCreatedTarget(t *testing.T) {
+	m := newFakeNFSMounter()
+	m.mountHook = func(_, _ string) error { return fmt.Errorf("mount.nfs: access denied by server") }
+	ns := newTestNodeServer(t, m)
+	parent := t.TempDir()
+	target := parent + "/pvc-1"
+
+	_, err := ns.NodePublishVolume(context.Background(), publishRequest(target))
+	require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+
+	require.NoDirExists(t, target)
+	require.DirExists(t, parent, "only the directory this call created is removed")
+	require.Empty(t, m.MountPoints)
+}
+
+// A target that existed before the call is not the call's to remove, whether or not the mount works.
+func TestNodePublishVolumeMountErrorKeepsExistingTarget(t *testing.T) {
+	m := newFakeNFSMounter()
+	m.mountHook = func(_, _ string) error { return fmt.Errorf("boom") }
+	ns := newTestNodeServer(t, m)
+	target := t.TempDir() + "/target"
+	require.NoError(t, os.Mkdir(target, 0755))
+
+	_, err := ns.NodePublishVolume(context.Background(), publishRequest(target))
+	require.Error(t, err)
+	require.DirExists(t, target)
+}
+
+// A mount that times out is still running, so the directory must stay until it has finished, and
+// is then removed whether it failed or, after being unmounted, succeeded.
+func TestNodePublishVolumeLateMountRemovesCreatedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mountErr error
+	}{
+		{"late failure", fmt.Errorf("mount failed")},
+		{"late success", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setMountTimeout(t, 50*time.Millisecond)
+			release := make(chan struct{})
+			m := newFakeNFSMounter()
+			m.mountHook = func(_, _ string) error {
+				<-release
+				return tc.mountErr
+			}
+			ns := newTestNodeServer(t, m)
+			target := t.TempDir() + "/target"
+
+			_, err := ns.NodePublishVolume(context.Background(), publishRequest(target))
+			require.Equal(t, codes.Internal, status.Code(err), "got: %v", err)
+			require.DirExists(t, target, "the mount is still in flight")
+
+			close(release)
+			require.Eventually(t, func() bool {
+				_, statErr := os.Stat(target)
+				return os.IsNotExist(statErr)
+			}, 5*time.Second, 10*time.Millisecond, "directory must be removed once the mount has finished")
+		})
+	}
+}
+
+// A successful publish keeps its target: only the failure path removes it.
+func TestNodePublishVolumeSuccessKeepsTarget(t *testing.T) {
+	ns := newTestNodeServer(t, newFakeNFSMounter())
+	target := t.TempDir() + "/target"
+
+	_, err := ns.NodePublishVolume(context.Background(), publishRequest(target))
+	require.NoError(t, err)
+	require.DirExists(t, target)
+}
+
 // An existing volume created before the 0777 default has no mountPermissions in its context and a
 // directory left at 0755. Publishing it read-only must not chmod: the mount is already read-only,
 // so chmod returns EROFS and the publish would fail after the mount succeeded.
