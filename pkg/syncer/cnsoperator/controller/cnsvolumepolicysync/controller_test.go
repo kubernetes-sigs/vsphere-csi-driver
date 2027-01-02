@@ -152,6 +152,10 @@ type testHarness struct {
 	stopCh      chan struct{}
 }
 
+func indexItemSyncUID(obj client.Object) []string {
+	return []string{obj.(*policysyncv1alpha1.CnsVolumePolicySyncItem).Spec.SyncUID}
+}
+
 func newTestHarness(
 	t *testing.T,
 	k8sObjs []runtime.Object,
@@ -203,6 +207,7 @@ func newTestHarness(
 	ctrlClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(allCtrlObjs...).
+		WithIndex(&policysyncv1alpha1.CnsVolumePolicySyncItem{}, "spec.syncUID", indexItemSyncUID).
 		WithStatusSubresource(&policysyncv1alpha1.CnsVolumePolicySync{}).
 		Build()
 
@@ -1535,6 +1540,7 @@ func TestCacheLagCompletionGuard(t *testing.T) {
 	t.Run("item exists in the API server while the cache catches up", func(t *testing.T) {
 		h := newTestHarness(t, nil, []client.Object{syncCR, item1}, nil)
 		h.reconciler.apiReader = fake.NewClientBuilder().WithScheme(h.reconciler.scheme).
+			WithIndex(&policysyncv1alpha1.CnsVolumePolicySyncItem{}, "spec.syncUID", indexItemSyncUID).
 			WithObjects(h.getSync(syncCR.Name), item1.DeepCopy(), item2.DeepCopy()).Build()
 
 		res, err := h.reconcile("lag-sweep")

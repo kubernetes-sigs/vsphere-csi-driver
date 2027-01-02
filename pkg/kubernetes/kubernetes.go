@@ -303,7 +303,8 @@ func NewClientForGroup(ctx context.Context, config *restclient.Config, groupName
 		}
 	}
 
-	c, err := client.New(config, client.Options{
+	// The Guest metadata syncer also watches namespaced CNS resources with this client.
+	c, err := client.NewWithWatch(config, client.Options{
 		Scheme: scheme,
 	})
 	if err != nil {

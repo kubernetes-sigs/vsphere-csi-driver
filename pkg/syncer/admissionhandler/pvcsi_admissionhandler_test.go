@@ -92,3 +92,33 @@ func TestCSIGuestWebhookReservesLinkedCloneFallbackAnnotation(t *testing.T) {
 		})
 	}
 }
+
+func TestPolicySyncGuestRestorePreservesHistory(t *testing.T) {
+	snapshots, linkedClone := featureGateBlockVolumeSnapshotEnabled, featureIsLinkedCloneSupportEnabled
+	mutability := featureIsVACPolicyMutabilityEnabled
+	t.Cleanup(func() {
+		featureGateBlockVolumeSnapshotEnabled, featureIsLinkedCloneSupportEnabled = snapshots, linkedClone
+		featureIsVACPolicyMutabilityEnabled = mutability
+	})
+	featureGateBlockVolumeSnapshotEnabled, featureIsLinkedCloneSupportEnabled = true, true
+	featureIsVACPolicyMutabilityEnabled = true
+
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "restored", Namespace: "team-a",
+		Annotations: map[string]string{
+			"cns.vmware.com/volume-policy-synced-by":         "old-sweep",
+			"cns.vmware.com/volume-policy-sync-previous-vac": "silver",
+		},
+	}}
+	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		UserInfo:  v1.UserInfo{Username: nonCSIServiceAccountExample},
+		Kind:      metav1.GroupVersionKind{Kind: "PersistentVolumeClaim"},
+		Operation: admissionv1.Create,
+		Object:    runtime.RawExtension{Raw: jsonOf(t, claim)},
+	}}
+	mutation := (&CSIGuestMutationWebhook{}).Handle(t.Context(), req)
+	require.True(t, mutation.Allowed, "%v", mutation.Result)
+	require.Empty(t, mutation.Patches)
+	validation := (&CSIGuestWebhook{}).Handle(t.Context(), req)
+	require.True(t, validation.Allowed, "%v", validation.Result)
+}

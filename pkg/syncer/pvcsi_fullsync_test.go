@@ -45,18 +45,97 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	clientset "k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsvolumemetadatav1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
 	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/runtimeconfig"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
+
+func TestPvcsiFullSyncReloadDuringList(t *testing.T) {
+	pv := makeBlockPV("pv", "sv-claim", "claim", "ns")
+	pv.UID = "pv-uid"
+	s := newGuestNFSTestSyncer(t, []*v1.PersistentVolume{pv}, []*v1.PersistentVolumeClaim{
+		{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "ns", UID: "claim-uid"}},
+	}, nil)
+	s.coCommonInterface = &mockCOCommonForFullSync{}
+	next := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "replacement"}}
+	// The shared namespace contains metadata for both identities. The running pass
+	// must still clean up only its own stale metadata after the reload.
+	scheme := runtime.NewScheme()
+	require.NoError(t, cnsoperatorapis.AddToScheme(scheme))
+	old := newCleanupTestCVM("old", s.configInfo.GetCfg().GC.TanzuKubernetesClusterUID, "old", "",
+		cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV, "")
+	other := newCleanupTestCVM("replacement-pv-uid", "replacement", pv.Name, "",
+		cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV, "")
+	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(old, other).Build()
+	originalCore := k8sfake.NewClientset()
+	s.guestSupervisor = &guestSupervisor{gc: s.configInfo.GetCfg().GC, namespace: cleanupSupervisor,
+		core: originalCore, restConfig: &rest.Config{Host: "https://supervisor.test"}}
+	s.guestSupervisor.cns = interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			require.NoError(t, c.List(ctx, list, opts...))
+			defer runtimeconfig.LockReload()()
+			s.replaceGuestSupervisorClients(next, &guestSupervisor{namespace: cleanupSupervisor, cns: store})
+			return nil
+		},
+	})
+	require.NoError(t, PvcsiFullSync(t.Context(), s))
+	require.Equal(t, next.GC, s.guestSupervisor.gc)
+	var remaining cnsvolumemetadatav1alpha1.CnsVolumeMetadataList
+	require.NoError(t, store.List(t.Context(), &remaining))
+	var names []string
+	for _, item := range remaining.Items {
+		names = append(names, item.Name)
+	}
+	require.ElementsMatch(t, []string{"cluster-uid-pv-uid", "cluster-uid-claim-uid", other.Name}, names)
+	require.Len(t, originalCore.Actions(), 1)
+	require.Equal(t, cleanupSupervisor, originalCore.Actions()[0].GetNamespace())
+}
+
+func TestPvcsiVolumeUpdatedReloadDuringGet(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, cnsoperatorapis.AddToScheme(scheme))
+	store := fake.NewClientBuilder().WithScheme(scheme).Build()
+	replacement := fake.NewClientBuilder().WithScheme(scheme).Build()
+	cfg := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "first"}}
+	next := &cnsconfig.Config{GC: cnsconfig.GCConfig{TanzuKubernetesClusterUID: "second"}}
+	s := &metadataSyncInformer{configInfo: cnsconfig.NewConfigurationInfo(cfg)}
+	old := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption) error {
+			// Reload after the first read, before the handler creates the missing metadata.
+			err := c.Get(ctx, key, obj, opts...)
+			defer runtimeconfig.LockReload()()
+			s.replaceGuestSupervisorClients(next, &guestSupervisor{namespace: "replacement", cns: replacement})
+			return err
+		},
+	})
+	s.guestSupervisor = &guestSupervisor{gc: cfg.GC, namespace: "original", cns: old}
+	pv := makeBlockPV("pv", "sv-claim", "claim", "ns")
+	pv.UID = "pv-uid"
+	for _, tc := range []struct {
+		reader         client.Reader
+		namespace, uid string
+	}{{store, "original", "first"}, {replacement, "replacement", "second"}} {
+		pvcsiVolumeUpdated(t.Context(), pv, "sv-claim", s)
+		var list cnsvolumemetadatav1alpha1.CnsVolumeMetadataList
+		require.NoError(t, tc.reader.List(t.Context(), &list))
+		require.Len(t, list.Items, 1)
+		require.Equal(t, tc.namespace, list.Items[0].Namespace)
+		require.Equal(t, tc.uid+"-pv-uid", list.Items[0].Name)
+		require.Equal(t, tc.uid, list.Items[0].Spec.GuestClusterID)
+	}
+}
 
 // Pointer helper function
 func ptrTo[T any](v T) *T {
@@ -240,7 +319,7 @@ func TestAddNodeAffinityRulesOnPVTopologyAnnotationPresent(t *testing.T) {
 
 	// Setup metadataSyncer
 	metadataSyncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
+		guestSupervisor: &guestSupervisor{core: supervisorClient},
 	}
 	metadataSyncer.configInfo = cnsconfig.NewConfigurationInfo(&cnsconfig.Config{
 		GC: cnsconfig.GCConfig{
@@ -320,7 +399,7 @@ func TestAddNodeAffinityRulesOnPVTopologyAnnotationAbsent(t *testing.T) {
 
 	// Setup metadataSyncer
 	metadataSyncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
+		guestSupervisor: &guestSupervisor{core: supervisorClient},
 	}
 	metadataSyncer.configInfo = cnsconfig.NewConfigurationInfo(&cnsconfig.Config{
 		GC: cnsconfig.GCConfig{
@@ -1363,13 +1442,9 @@ func TestIsReadyVolumeSnapshotContent_NotReady(t *testing.T) {
 	assert.False(t, isReadyVolumeSnapshotContent(vsc), "Should return false for VSC with ReadyToUse=false")
 }
 
-// TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill tests the upgrade-path
-// annotation backfill added in setGuestClusterDetailsOnSupervisorPVC. The private
-// function constructs its own controller-runtime client, so we drive the same
-// patch sequence through the shared common.BuildGuestPvcAnnotation helper (the
-// single source of truth for the annotation key set) plus k8s.PatchObject — the
-// same pattern used by TestPVCPatchFunctionality above. The pure key/value logic
-// is covered directly by TestBuildGuestPvcAnnotation in the common package.
+// TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill checks the
+// upgrade backfill rules with a fake client. TestGuestPolicySyncAPIServer
+// exercises the production patch across reloads and resource version conflicts.
 func TestSetGuestClusterDetailsOnSupervisorPVC_AnnotationBackfill(t *testing.T) {
 	ctx := context.Background()
 
@@ -1647,8 +1722,8 @@ func TestSyncGuestPvcCBTLabel_AddLabel(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t, guestPVC)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1661,7 +1736,7 @@ func TestSyncGuestPvcCBTLabel_AddLabel(t *testing.T) {
 		return []*v1.PersistentVolume{pv}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	// Exactly one supervisor API call (List), not one Get per PV.
 	assertSingleSupervisorListCall(t, supervisorClient)
@@ -1702,8 +1777,8 @@ func TestSyncGuestPvcCBTLabel_RemoveLabel(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t, guestPVC)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1716,7 +1791,7 @@ func TestSyncGuestPvcCBTLabel_RemoveLabel(t *testing.T) {
 		return []*v1.PersistentVolume{pv}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	// Exactly one supervisor API call (List), not one Get per PV.
 	assertSingleSupervisorListCall(t, supervisorClient)
@@ -1761,8 +1836,8 @@ func TestSyncGuestPvcCBTLabel_AlreadyInSync(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t, guestPVC)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1775,7 +1850,7 @@ func TestSyncGuestPvcCBTLabel_AlreadyInSync(t *testing.T) {
 		return []*v1.PersistentVolume{pv}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	// Exactly one supervisor API call (List), not one Get per PV.
 	assertSingleSupervisorListCall(t, supervisorClient)
@@ -1813,8 +1888,8 @@ func TestSyncGuestPvcCBTLabel_SkipsNonBlockVolumes(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1827,7 +1902,7 @@ func TestSyncGuestPvcCBTLabel_SkipsNonBlockVolumes(t *testing.T) {
 		return []*v1.PersistentVolume{fileVolumePV}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	// No eligible block PVs → early return before the supervisor List call.
 	for _, action := range guestClient.Actions() {
@@ -1864,8 +1939,8 @@ func TestSyncGuestPvcCBTLabel_SkipsUnboundPVs(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1878,7 +1953,7 @@ func TestSyncGuestPvcCBTLabel_SkipsUnboundPVs(t *testing.T) {
 		return []*v1.PersistentVolume{unboundPV}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	assert.Empty(t, supervisorClient.Actions(),
 		"supervisor List should not be issued when there are no eligible (Bound) PVs")
@@ -1919,8 +1994,8 @@ func TestSyncGuestPvcCBTLabel_MultipleVolumes(t *testing.T) {
 	_, pvcLister, _ := newTestListers(t, guestPVCA, guestPVCB)
 
 	syncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
-		pvcLister:        pvcLister,
+		guestSupervisor: &guestSupervisor{namespace: svNS, core: supervisorClient},
+		pvcLister:       pvcLister,
 	}
 
 	origK8s := k8sNewClient
@@ -1933,7 +2008,7 @@ func TestSyncGuestPvcCBTLabel_MultipleVolumes(t *testing.T) {
 		return []*v1.PersistentVolume{pvA, pvB}, nil
 	}
 
-	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, svNS))
+	require.NoError(t, syncGuestPvcCBTLabel(ctx, syncer, syncer.guestSupervisor))
 
 	// Two eligible PVs must still produce exactly one supervisor API call (List),
 	// not two individual Gets.  This is the core invariant of the optimization.
@@ -2781,21 +2856,14 @@ func TestCleanUpCnsVolumeMetadata(t *testing.T) {
 			if tt.emptyGCName {
 				gcName = ""
 			}
-			metadataSyncer := &metadataSyncInformer{
-				cnsOperatorClient: builder.Build(),
-				configInfo: cnsconfig.NewConfigurationInfo(&cnsconfig.Config{
-					GC: cnsconfig.GCConfig{
-						TanzuKubernetesClusterUID:  cleanupThisGCUID,
-						TanzuKubernetesClusterName: gcName,
-					},
-				}),
-			}
-
-			cleanUpCnsVolumeMetadata(ctx, metadataSyncer, list)
+			sv := &guestSupervisor{cns: builder.Build(), gc: cnsconfig.GCConfig{
+				TanzuKubernetesClusterUID:  cleanupThisGCUID,
+				TanzuKubernetesClusterName: gcName,
+			}}
+			cleanUpCnsVolumeMetadata(ctx, sv, list)
 
 			remaining := &cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
-			require.NoError(t, metadataSyncer.cnsOperatorClient.List(ctx, remaining,
-				client.InNamespace(cleanupSupervisor)))
+			require.NoError(t, sv.cns.List(ctx, remaining, client.InNamespace(cleanupSupervisor)))
 			var got []string
 			for _, item := range remaining.Items {
 				got = append(got, item.Name)

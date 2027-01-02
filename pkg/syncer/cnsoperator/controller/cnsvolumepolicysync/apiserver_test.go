@@ -25,18 +25,23 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsclient "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -48,6 +53,7 @@ import (
 	crdconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/config"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/internal/policysynctest"
 )
 
 func TestPolicySyncAPIServer(t *testing.T) {
@@ -154,9 +160,20 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		status.XValidations = nil
 		root.Properties["status"] = status
 		root.XValidations = nil
+		before.Spec.Versions[0].SelectableFields = nil
 		_, err = extensions.Update(ctx, before, metav1.UpdateOptions{})
 		require.NoError(t, err)
 
+		listByUID := func() ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+			var list policysyncv1alpha1.CnsVolumePolicySyncItemList
+			err := api.List(ctx, &list, client.MatchingFields{"spec.syncUID": string(sweep.UID)})
+			return list.Items, err
+		}
+		// Wait until the API server serves the old schema before storing the legacy item.
+		require.Eventually(t, func() bool {
+			_, err := listByUID()
+			return apierrors.IsBadRequest(err)
+		}, 5*time.Second, 50*time.Millisecond)
 		legacy := retirementItem(sweep, "legacy", policysyncv1alpha1.VolumeSyncStateInProgress)
 		legacy.Annotations = map[string]string{legacyPatchVersion: "123"}
 		require.NoError(t, controllerutil.SetControllerReference(sweep, legacy, scheme))
@@ -169,6 +186,10 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		require.Eventually(t, func() bool { return !probe() }, 5*time.Second, 50*time.Millisecond)
 		install(t)
 		require.Eventually(t, probe, 5*time.Second, 50*time.Millisecond)
+		require.Eventually(t, func() bool {
+			items, err := listByUID()
+			return err == nil && len(items) == 1 && items[0].UID == legacy.UID
+		}, 5*time.Second, 50*time.Millisecond)
 		var got policysyncv1alpha1.CnsVolumePolicySyncItem
 		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(legacy), &got))
 		assert.Equal(t, legacy.UID, got.UID)
@@ -186,6 +207,8 @@ func TestPolicySyncAPIServer(t *testing.T) {
 	})
 
 	awaiting := retirementItem(sweep, "awaiting", policysyncv1alpha1.VolumeSyncStateAwaitingGuest)
+	awaiting.Name = policysyncv1alpha1.ItemName(awaiting.Spec.SyncUID, awaiting.Spec.PVCUID)
+	awaiting.Labels[policysyncv1alpha1.LabelGuestCluster] = "guest"
 	awaiting.Spec.GuestCluster, awaiting.Spec.GuestClusterID = "guest", "cluster-uid"
 	awaiting.Spec.GuestPVCUID = "guest-pvc-uid"
 	awaiting.Spec.TargetVAC = "supervisor-vac-b"
@@ -360,9 +383,11 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		testForegroundItemDeletion(t, api, clients)
 	})
 
-	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
+	createUnlabeledRequest := func(t *testing.T, name string) (*policysyncv1alpha1.CnsVolumePolicySync,
+		*policysyncv1alpha1.CnsVolumePolicySyncItem) {
+		t.Helper()
 		parent := &policysyncv1alpha1.CnsVolumePolicySync{
-			ObjectMeta: metav1.ObjectMeta{Name: "orphan", Finalizers: sweep.Finalizers},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: sweep.Finalizers},
 			Spec:       sweep.Spec,
 		}
 		require.NoError(t, api.Create(ctx, parent))
@@ -375,13 +400,225 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		item.OwnerReferences = nil
 		require.NoError(t, controllerutil.SetControllerReference(parent, item, scheme))
 		require.NoError(t, api.Create(ctx, item))
+		// Previously stored requests may have lost their sweep index label.
+		delete(item.Labels, policysyncv1alpha1.LabelSyncUID)
+		require.NoError(t, api.Update(ctx, item))
+		return parent, item
+	}
+
+	t.Run("retire prepared items with damaged ownership", func(t *testing.T) {
+		for _, del := range []bool{false, true} {
+			name := "orphan-abort"
+			if del {
+				name = "noncontroller-delete"
+			}
+			parent, item := createUnlabeledRequest(t, name)
+			item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+			if del {
+				item.OwnerReferences[0].Controller = new(false)
+			} else {
+				item.OwnerReferences = nil
+			}
+			require.NoError(t, api.Update(ctx, item))
+			if del {
+				require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationBackground)))
+			}
+			r := &Reconciler{client: api, apiReader: api}
+			key := client.ObjectKeyFromObject(parent)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			err = api.Get(ctx, key, parent)
+			if del {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+			}
+			require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+			require.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+			require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+			require.Equal(t, policysyncv1alpha1.GuestSyncPhasePrepared, item.Status.Guest.Phase)
+		}
+	})
+
+	createExtraSuccess := func(t *testing.T, parent *policysyncv1alpha1.CnsVolumePolicySync) {
+		t.Helper()
+		const uid = "extra"
+		it := retirementItem(parent, policysyncv1alpha1.ItemName(string(parent.UID), uid),
+			policysyncv1alpha1.VolumeSyncStateSucceeded)
+		it.Spec.PVCUID = uid
+		it.Spec.PVCName = uid
+		it.Spec.GuestCluster = "guest-" + uid
+		require.NoError(t, controllerutil.SetControllerReference(parent, it, scheme))
+		require.NoError(t, api.Create(ctx, it))
+	}
+	t.Run("retry the first conflicting ambiguity write", func(t *testing.T) {
+		for index, name := range []string{"conflict-initial", "conflict-retirement", "conflict-verification"} {
+			parent, original := createUnlabeledRequest(t, name)
+			key := client.ObjectKeyFromObject(parent)
+			// Make the excess visible for the first time on the selected live list.
+			lists := 0
+			reader := interceptor.NewClient(api, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := obj.(*policysyncv1alpha1.CnsVolumePolicySyncItemList); ok {
+						lists++
+						if lists == index+1 {
+							createExtraSuccess(t, parent)
+						}
+					}
+					return c.List(ctx, obj, opts...)
+				},
+			})
+			conflicted := false
+			r := &Reconciler{apiReader: reader}
+			r.client = interceptor.NewClient(api, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, _ string,
+					obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					next := obj.(*policysyncv1alpha1.CnsVolumePolicySync)
+					if conflicted || !meta.IsStatusConditionTrue(next.Status.Conditions,
+						policysyncv1alpha1.ConditionInventoryAmbiguous) {
+						return c.Status().Update(ctx, obj, opts...)
+					}
+					require.NoError(t, c.Get(ctx, key, parent))
+					parent.Annotations = map[string]string{"example.com/another": "writer"}
+					require.NoError(t, c.Update(ctx, parent))
+					err := c.Status().Update(ctx, obj, opts...)
+					require.Truef(t, apierrors.IsConflict(err), "expected real status conflict, got %v", err)
+					conflicted = true
+					require.NoError(t, api.Delete(ctx, original))
+					return err
+				},
+			})
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, conflicted)
+			require.NoError(t, api.Get(ctx, key, parent))
+			require.Equal(t, "writer", parent.Annotations["example.com/another"])
+			require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+			require.True(t, meta.IsStatusConditionTrue(parent.Status.Conditions,
+				policysyncv1alpha1.ConditionInventoryAmbiguous))
+			require.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+			require.Empty(t, parent.Status.GuestClusters)
+		}
+	})
+
+	t.Run("label loss alone triggers abort and retires the prepared request", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "missing-label")
+		key := client.ObjectKeyFromObject(parent)
+		r := &Reconciler{client: api, apiReader: api}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, key, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		require.Len(t, parent.Status.GuestClusters, 1)
+		assert.EqualValues(t, 1, parent.Status.GuestClusters[0].Unresolved)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
+	t.Run("retire a deleting prepared request without counting it twice", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "deleting-prepared")
+		item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+		require.NoError(t, api.Update(ctx, item))
+		require.NoError(t, api.Delete(ctx, item, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+		key := client.ObjectKeyFromObject(parent)
+		r := &Reconciler{client: api, apiReader: api}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, key, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		assert.Empty(t, parent.Status.GuestClusters)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		require.False(t, item.DeletionTimestamp.IsZero())
+		assert.Equal(t, policysyncv1alpha1.VolumeSyncStateUnresolved, item.Status.State)
+		assert.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
+	})
+
+	t.Run("a deleting original and a surviving success remain ambiguous after restart", func(t *testing.T) {
+		parent, original := createUnlabeledRequest(t, "excess-conflict")
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+		require.NoError(t, api.Delete(ctx, original, client.PropagationPolicy(metav1.DeletePropagationForeground)))
+		extra := retirementItem(parent, "extra", policysyncv1alpha1.VolumeSyncStateSucceeded)
+		extra.Spec.PVCUID, extra.Spec.GuestCluster = "extra-uid", "other-guest"
+		extra.Name = policysyncv1alpha1.ItemName(extra.Spec.SyncUID, extra.Spec.PVCUID)
+		require.NoError(t, controllerutil.SetControllerReference(parent, extra, scheme))
+		require.NoError(t, api.Create(ctx, extra))
+
+		r := &Reconciler{apiReader: api}
+		r.client = interceptor.NewClient(api, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				require.Equal(t, original.Name, obj.GetName())
+				require.NoError(t, c.Update(ctx, obj, opts...))
+				// Finish the original's deletion and force a conflict on the final sweep status.
+				require.True(t, controllerutil.RemoveFinalizer(obj, metav1.FinalizerDeleteDependents))
+				require.NoError(t, c.Update(ctx, obj))
+				require.NoError(t, c.Get(ctx, req.NamespacedName, parent))
+				require.True(t, parent.IsAborting())
+				require.True(t, meta.IsStatusConditionTrue(parent.Status.Conditions,
+					policysyncv1alpha1.ConditionInventoryAmbiguous))
+				parent.Annotations = map[string]string{"example.com/concurrent": "true"}
+				return c.Update(ctx, parent)
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		require.Truef(t, apierrors.IsConflict(err), "expected parent conflict, got %v", err)
+		require.True(t, apierrors.IsNotFound(api.Get(ctx, client.ObjectKeyFromObject(original), original)))
+
+		restarted := &Reconciler{client: api, apiReader: api}
+		_, err = restarted.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, req.NamespacedName, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+		assert.Empty(t, parent.Status.GuestClusters)
+	})
+
+	t.Run("restoring a label after a status conflict cannot undo retirement", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "abort-conflict")
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
+		r := &Reconciler{client: api, apiReader: api}
+		// Force a real conflict on the final status update after retirement.
+		r.client = interceptor.NewClient(api, interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				require.NoError(t, c.Update(ctx, obj, opts...))
+				require.NoError(t, c.Get(ctx, req.NamespacedName, parent))
+				require.True(t, parent.IsAborting())
+				require.False(t, parent.AllowsModification())
+				parent.Annotations = map[string]string{"example.com/concurrent": "true"}
+				return c.Update(ctx, parent)
+			},
+		})
+		_, err := r.Reconcile(ctx, req)
+		require.Truef(t, apierrors.IsConflict(err), "expected parent conflict, got %v", err)
+		require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(item), item))
+		require.Equal(t, policysyncv1alpha1.ReasonSweepAborted, item.Status.Reason)
+		item.Labels[policysyncv1alpha1.LabelSyncUID] = item.Spec.SyncUID
+		require.NoError(t, api.Update(ctx, item))
+
+		restarted := &Reconciler{client: api, apiReader: api}
+		_, err = restarted.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, api.Get(ctx, req.NamespacedName, parent))
+		require.Equal(t, policysyncv1alpha1.SyncPhaseFailed, parent.Status.Phase)
+		assert.Equal(t, policysyncv1alpha1.SyncSummary{Scanned: 1, Unresolved: 1}, parent.Status.Summary)
+	})
+
+	t.Run("orphan propagation removes ownership before retirement", func(t *testing.T) {
+		parent, item := createUnlabeledRequest(t, "orphan")
 		require.NoError(t, api.Delete(ctx, parent, client.PropagationPolicy(metav1.DeletePropagationOrphan)))
 
 		// envtest has no garbage collector. Simulate its two writes before the CSI worker runs.
 		key := client.ObjectKeyFromObject(parent)
 		require.NoError(t, api.Get(ctx, key, parent))
 		require.Contains(t, parent.Finalizers, metav1.FinalizerOrphanDependents)
-		item.OwnerReferences = nil
+		item.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid",
+		}}
 		require.NoError(t, api.Update(ctx, item))
 		controllerutil.RemoveFinalizer(parent, metav1.FinalizerOrphanDependents)
 		require.NoError(t, api.Update(ctx, parent))
@@ -396,8 +633,15 @@ func TestPolicySyncAPIServer(t *testing.T) {
 		assert.True(t, equality.Semantic.DeepEqual(&prepared, item.Status.Guest))
 	})
 
-	t.Run("deletion event retires request and removes finalizer", func(t *testing.T) {
-		mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
+	t.Run("deletion retires request and removes finalizer during webhook outage", func(t *testing.T) {
+		// Use the actual controller binding and an unreachable admission endpoint.
+		// Confirm a non-exempt write is blocked before triggering deletion.
+		controllerCfg := installPolicySyncOutage(t, env)
+		require.Eventually(t, func() bool {
+			err := api.Update(ctx, stored.DeepCopy(), client.DryRunAll)
+			return err != nil && strings.Contains(err.Error(), "failed calling webhook")
+		}, 10*time.Second, 100*time.Millisecond)
+		mgr, err := ctrl.NewManager(controllerCfg, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}})
 		require.NoError(t, err)
 		r := &Reconciler{client: mgr.GetClient(), apiReader: mgr.GetAPIReader()}
 		key := client.ObjectKeyFromObject(sweep)
@@ -449,4 +693,32 @@ func startPolicySyncTestManager(t *testing.T, mgr ctrl.Manager) {
 		cancel()
 		assert.NoError(t, <-done)
 	})
+}
+
+// installPolicySyncOutage installs the shipped validating rules without
+// starting a server on envtest's loopback webhook port.
+func installPolicySyncOutage(t *testing.T, env *envtest.Environment) *rest.Config {
+	t.Helper()
+	var config admissionv1.ValidatingWebhookConfiguration
+	var role rbacv1.ClusterRole
+	var binding rbacv1.ClusterRoleBinding
+	path := policysynctest.ServerManifest(t, env.Config, "../../../../..")
+	policysynctest.Read(t, path, map[string]any{
+		"ValidatingWebhookConfiguration/vmware-system-csi-validating-webhook-configuration": &config,
+		"ClusterRole/vsphere-csi-controller-role":                                           &role,
+		"ClusterRoleBinding/vsphere-csi-controller-binding":                                 &binding,
+	})
+	admin, err := client.New(env.Config, client.Options{})
+	require.NoError(t, err)
+	require.NoError(t, admin.Create(t.Context(), &role))
+	require.NoError(t, admin.Create(t.Context(), &binding))
+	opts := &env.WebhookInstallOptions
+	opts.ValidatingWebhooks = []*admissionv1.ValidatingWebhookConfiguration{&config}
+	require.NoError(t, opts.ModifyWebhookDefinitions())
+	require.NoError(t, opts.Install(env.Config))
+	require.Len(t, binding.Subjects, 1)
+	account := binding.Subjects[0]
+	cfg := rest.CopyConfig(env.Config)
+	cfg.Impersonate.UserName = "system:serviceaccount:" + account.Namespace + ":" + account.Name
+	return cfg
 }

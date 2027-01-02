@@ -95,16 +95,14 @@ func TestSetGuestClusterDetailsOnSupervisorSnapshot_FinalizerGating(t *testing.T
 			cfg.GC.TanzuKubernetesClusterName = clusterName
 			cfg.GC.ClusterDistribution = clusterDist
 			cfg.GC.TanzuKubernetesClusterUID = clusterUID
-			metadataSyncer := &metadataSyncInformer{
-				configInfo:                  cnsconfig.NewConfigurationInfo(cfg),
+			sv := &guestSupervisor{gc: cfg.GC, namespace: svNamespace,
 				guestSnapClient:             newFakeSnapshotClientset(guestVSC),
 				supervisorSnapClient:        newFakeSnapshotClientset(svVS.DeepCopy()),
-				supervisorSnapRestConf:      &restclient.Config{},
+				restConfig:                  &restclient.Config{},
 				supervisorSnapRuntimeClient: svRuntimeClient,
 			}
 
-			require.NoError(t, setGuestClusterDetailsOnSupervisorSnapshot(ctx, metadataSyncer,
-				svNamespace, tt.addFinalizer))
+			require.NoError(t, setGuestClusterDetailsOnSupervisorSnapshot(ctx, sv, tt.addFinalizer))
 
 			got := &snapv1.VolumeSnapshot{}
 			require.NoError(t, svRuntimeClient.Get(ctx,

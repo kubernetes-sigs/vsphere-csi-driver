@@ -18,6 +18,8 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,6 +33,7 @@ import (
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 
 	apitypes "k8s.io/apimachinery/pkg/types"
+	cnsoperatorapis "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator"
 	cnsfileaccessconfigv1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsfileaccessconfig/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/utils"
@@ -79,6 +82,21 @@ func getMetricsBindAddress() string {
 	return metricsAddr
 }
 
+func supervisorWebhookScheme(byok bool) (*runtime.Scheme, error) {
+	var scheme *runtime.Scheme
+	var err error
+	if byok {
+		scheme, err = crypto.NewK8sScheme()
+	} else {
+		scheme = runtime.NewScheme()
+		err = clientgoscheme.AddToScheme(scheme)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return scheme, cnsoperatorapis.AddToScheme(scheme)
+}
+
 // startCNSCSIWebhookManager starts the webhook server in supervisor cluster
 func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerification bool,
 	commonInterface commonco.COCommonInterface) error {
@@ -110,7 +128,12 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		clientCAName = webhookClientCAFile
 		tlsConfigOpts = append(tlsConfigOpts, setVerifyPeerCertificate)
 	}
+	scheme, err := supervisorWebhookScheme(featureGateByokEnabled)
+	if err != nil {
+		return err
+	}
 	mgrOpts := manager.Options{
+		Scheme: scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: metricsBindAddress,
 		},
@@ -122,11 +145,6 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		})}
 
 	if featureGateByokEnabled {
-		var err error
-		if mgrOpts.Scheme, err = crypto.NewK8sScheme(); err != nil {
-			return err
-		}
-
 		mgrOpts.Client = client.Options{
 			Cache: &client.CacheOptions{
 				DisableFor: []client.Object{
@@ -141,9 +159,6 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 	if err != nil {
 		log.Fatal(err, "unable to set up overall controller manager")
 	}
-
-	k8sClient := mgr.GetClient()
-	cryptoClient := crypto.NewClient(ctx, k8sClient)
 
 	vsphereClusterVersion, err := k8s.GetPreferredVersionForCRD(
 		ctx,
@@ -170,18 +185,38 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		vsphereClusterInformer.Informer().Run(stopCtx.Done())
 	}()
 
+	registerSupervisorWebhooks(ctx, mgr, commonInterface, vsphereClusterCache{
+		store:     vsphereClusterInformer.Informer().GetStore(),
+		hasSynced: vsphereClusterInformer.Informer().HasSynced,
+		version:   vsphereClusterVersion,
+	})
+
+	if err = mgr.Start(stopCtx); err != nil {
+		return fmt.Errorf("unable to run the webhook manager: %w", err)
+	}
+
+	return nil
+}
+
+func registerSupervisorWebhooks(ctx context.Context, mgr manager.Manager,
+	commonInterface commonco.COCommonInterface, clusters vsphereClusterCache) {
+	log := logger.GetLogger(ctx)
+	k8sClient := mgr.GetClient()
+	cryptoClient := crypto.NewClient(ctx, k8sClient)
+
 	log.Infof("registering validating webhook with the endpoint %v", ValidationWebhookPath)
 
 	webhookServer := mgr.GetWebhookServer()
 
 	webhookServer.Register(ValidationWebhookPath, &webhook.Admission{Handler: &CSISupervisorWebhook{
 		Client:                  k8sClient,
+		apiReader:               mgr.GetAPIReader(),
 		CryptoClient:            cryptoClient,
 		clientConfig:            mgr.GetConfig(),
 		coCommonInterface:       commonInterface,
-		vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-		vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-		vsphereClusterVersion:   vsphereClusterVersion,
+		vsphereClusterStore:     clusters.store,
+		vsphereClusterHasSynced: clusters.hasSynced,
+		vsphereClusterVersion:   clusters.version,
 	}})
 
 	log.Infof("registering mutation webhook with the endpoint %v", MutationWebhookPath)
@@ -189,9 +224,9 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 		Client:                  k8sClient,
 		CryptoClient:            cryptoClient,
 		coCommonInterface:       commonInterface,
-		vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-		vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-		vsphereClusterVersion:   vsphereClusterVersion,
+		vsphereClusterStore:     clusters.store,
+		vsphereClusterHasSynced: clusters.hasSynced,
+		vsphereClusterVersion:   clusters.version,
 	}})
 
 	// This path is registered whether or not the attached-disk snapshot protection capability is on.
@@ -204,22 +239,17 @@ func startCNSCSIWebhookManager(ctx context.Context, enableWebhookClientCertVerif
 	webhookServer.Register(MutateVirtualMachineWebhookPath, &webhook.Admission{
 		Handler: &CSISupervisorVMMutationWebhook{
 			Client:                  k8sClient,
-			vsphereClusterStore:     vsphereClusterInformer.Informer().GetStore(),
-			vsphereClusterHasSynced: vsphereClusterInformer.Informer().HasSynced,
-			vsphereClusterVersion:   vsphereClusterVersion,
+			vsphereClusterStore:     clusters.store,
+			vsphereClusterHasSynced: clusters.hasSynced,
+			vsphereClusterVersion:   clusters.version,
 		}})
-
-	if err = mgr.Start(stopCtx); err != nil {
-		return fmt.Errorf("unable to run the webhook manager: %w", err)
-	}
-
-	return nil
 }
 
 var _ admission.Handler = &CSISupervisorWebhook{}
 
 type CSISupervisorWebhook struct {
 	client.Client
+	apiReader               client.Reader
 	CryptoClient            crypto.Client
 	clientConfig            *rest.Config
 	coCommonInterface       commonco.COCommonInterface
@@ -233,6 +263,12 @@ func (h *CSISupervisorWebhook) Handle(ctx context.Context, req admission.Request
 	log.Debugf("CNS-CSI validation webhook handler called with request: %s/%s", req.Name, req.Namespace)
 	defer log.Debugf("CNS-CSI validation webhook handler completed for the request: %s/%s",
 		req.Name, req.Namespace)
+
+	if (req.Resource.Group == cnsoperatorapis.GroupName &&
+		req.Resource.Resource == cnsoperatorapis.CnsVolumePolicySyncItemPlural) ||
+		(req.Kind.Group == cnsoperatorapis.GroupName && req.Kind.Kind == policySyncItemKind) {
+		return ValidatePolicySyncItem(ctx, h.apiReader, req)
+	}
 
 	resp = admission.Allowed("")
 	if req.Kind.Kind == "PersistentVolumeClaim" {

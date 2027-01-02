@@ -103,6 +103,7 @@ func TestCnsVolumePolicySyncCRDShape(t *testing.T) {
 	assert.Equal(t, "CnsVolumePolicySyncItem", item.Spec.Names.Kind)
 	assert.Equal(t, "cnsvolumepolicysyncitems", item.Spec.Names.Plural)
 	assert.Equal(t, []string{"cnsvpsitem"}, item.Spec.Names.ShortNames)
+	assert.Contains(t, item.Spec.Versions[0].SelectableFields, apiextensionsv1.SelectableField{JSONPath: ".spec.syncUID"})
 	// The state label and status.state must change in one write, and the scan creates an item
 	// together with its first state. Both need status to be part of the main resource.
 	if sub := item.Spec.Versions[0].Subresources; sub != nil {

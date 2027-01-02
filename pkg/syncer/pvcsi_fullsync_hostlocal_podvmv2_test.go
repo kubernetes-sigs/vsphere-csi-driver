@@ -60,7 +60,7 @@ func TestAddNodeAffinityRulesOnPV_HostLocalStorageAndPodVMV2_UsesHostMirror(t *t
 
 	supervisorClient := k8sfake.NewClientset(supPVC)
 	guestClient := k8sfake.NewClientset(guestPV)
-	metadataSyncer := &metadataSyncInformer{supervisorClient: supervisorClient}
+	metadataSyncer := &metadataSyncInformer{guestSupervisor: &guestSupervisor{core: supervisorClient}}
 	metadataSyncer.configInfo = cnsconfig.NewConfigurationInfo(&cnsconfig.Config{
 		GC: cnsconfig.GCConfig{Endpoint: "endpoint", Port: "443"},
 	})

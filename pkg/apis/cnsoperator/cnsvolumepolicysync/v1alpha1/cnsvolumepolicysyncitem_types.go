@@ -386,6 +386,7 @@ type GuestSyncStatus struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +k8s:openapi-gen=true
 // +kubebuilder:object:root=true
+// +kubebuilder:selectablefield:JSONPath=".spec.syncUID"
 // +kubebuilder:resource:path=cnsvolumepolicysyncitems,scope=Namespaced,shortName=cnsvpsitem
 // +kubebuilder:validation:XValidation:rule="self.status.state != 'AwaitingGuest' || (has(self.spec.guestCluster) && size(self.spec.guestCluster) > 0 && has(self.spec.guestClusterID) && size(self.spec.guestClusterID) > 0 && has(self.spec.guestPVCUID) && has(self.status.guestRequestedTime))",message="AwaitingGuest requires the guest cluster name and ID, guest PVC UID and request time"
 // +kubebuilder:validation:XValidation:rule="self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC) && size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) && size(self.spec.toStoragePolicyID) > 0)",message="AwaitingGuest requires the target VAC and storage policy ID"

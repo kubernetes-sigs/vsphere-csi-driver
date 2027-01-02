@@ -281,11 +281,14 @@ ifndef PKGS_WITH_TESTS
 export PKGS_WITH_TESTS := $(sort $(shell find . -path ./tests -prune -o -name "*_test.go" -type f -exec dirname \{\} \;))
 endif
 TEST_FLAGS ?= -v -count=1
+UNIT_TEST_ENV := env -u VSPHERE_SERVER -u VSPHERE_DATACENTER -u VSPHERE_PASSWORD -u VSPHERE_USER \
+	-u VSPHERE_STORAGE_POLICY_NAME -u KUBECONFIG -u KUBEBUILDER_ASSETS -u WCP_ENDPOINT -u WCP_PORT \
+	-u WCP_NAMESPACE -u TOKEN -u CERTIFICATE
 .PHONY: unit build-unit-tests
 unit unit-test:
-	env -u VSPHERE_SERVER -u VSPHERE_DATACENTER -u VSPHERE_PASSWORD -u VSPHERE_USER -u VSPHERE_STORAGE_POLICY_NAME -u KUBECONFIG -u WCP_ENDPOINT -u WCP_PORT -u WCP_NAMESPACE -u TOKEN -u CERTIFICATE go test $(TEST_FLAGS) $(PKGS_WITH_TESTS)
+	$(UNIT_TEST_ENV) go test $(TEST_FLAGS) $(PKGS_WITH_TESTS)
 unit-cover:
-	env -u VSPHERE_SERVER -u VSPHERE_DATACENTER -u VSPHERE_PASSWORD -u VSPHERE_USER -u VSPHERE_STORAGE_POLICY_NAME -u KUBECONFIG -u WCP_ENDPOINT -u WCP_PORT -u WCP_NAMESPACE -u TOKEN -u CERTIFICATE go test $(TEST_FLAGS) $(PKGS_WITH_TESTS) && go tool cover -html=cover.out
+	$(UNIT_TEST_ENV) go test $(TEST_FLAGS) $(PKGS_WITH_TESTS) && go tool cover -html=cover.out
 build-unit-tests:
 	$(foreach pkg,$(PKGS_WITH_TESTS),go test $(TEST_FLAGS) -c $(pkg); )
 
@@ -295,7 +298,10 @@ test-policy-sync-apiserver:
 	@test -n "$$KUBEBUILDER_ASSETS" && test -x "$$KUBEBUILDER_ASSETS/kube-apiserver" && \
 		test -x "$$KUBEBUILDER_ASSETS/etcd" || \
 		{ echo 'Set KUBEBUILDER_ASSETS to a directory containing envtest kube-apiserver and etcd binaries.' >&2; exit 1; }
-	go test $(TEST_FLAGS) -run '^TestPolicySyncAPIServer$$' ./pkg/syncer/cnsoperator/controller/cnsvolumepolicysync
+	assets="$$(CDPATH= cd "$$KUBEBUILDER_ASSETS" && pwd -P)" && \
+		$(UNIT_TEST_ENV) KUBEBUILDER_ASSETS="$$assets" \
+		go test $(filter-out -count=%,$(TEST_FLAGS)) -count=1 -run '^Test(Guest)?PolicySyncAPIServer$$' \
+		./pkg/syncer ./pkg/syncer/cnsoperator/controller/cnsvolumepolicysync ./pkg/syncer/admissionhandler
 
 INTEGRATION_TEST_PKGS ?=
 .PHONY: integration-unit-test

@@ -169,6 +169,12 @@ var (
 		// Possible volume_health_type - "accessible-volumes", "inaccessible-volumes"
 		[]string{"volume_health_type"})
 
+	// GuestPolicySyncRetries counts retryable worker failures without per-object labels.
+	GuestPolicySyncRetries = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "vsphere_guest_policy_sync_retries_total",
+		Help: "Guest policy sync retries by operation and failure category.",
+	}, []string{"operation", "category"})
+
 	// FullSyncOpsHistVec is a histogram vector metric to observe CSI Full Sync.
 	FullSyncOpsHistVec = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name: "vsphere_full_sync_ops_histogram",

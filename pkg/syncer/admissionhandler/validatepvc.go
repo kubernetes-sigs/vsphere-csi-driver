@@ -467,7 +467,7 @@ func validateVACCompatibility(ctx context.Context, pvc corev1.PersistentVolumeCl
 		return false, err
 	}
 
-	if existingPVC.Spec.VolumeAttributesClassName != nil {
+	if existingPVC.Spec.VolumeAttributesClassName != nil && *existingPVC.Spec.VolumeAttributesClassName != "" {
 		// VAC takes precedence over the storage class.
 		vac, err := kubeClient.StorageV1().VolumeAttributesClasses().Get(ctx,
 			*existingPVC.Spec.VolumeAttributesClassName, metav1.GetOptions{})
@@ -482,7 +482,7 @@ func validateVACCompatibility(ctx context.Context, pvc corev1.PersistentVolumeCl
 			log.Warn("unsupported operation as the policy is host local")
 			return false, nil
 		}
-	} else if existingPVC.Spec.StorageClassName != nil {
+	} else if existingPVC.Spec.StorageClassName != nil && *existingPVC.Spec.StorageClassName != "" {
 		sc, err := kubeClient.StorageV1().StorageClasses().Get(ctx, *existingPVC.Spec.StorageClassName,
 			metav1.GetOptions{})
 		if err != nil {

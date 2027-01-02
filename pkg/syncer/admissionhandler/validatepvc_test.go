@@ -1735,6 +1735,22 @@ func TestValidateVACCompatibility(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("empty VAC uses storage class", func(t *testing.T) {
+		empty := ""
+		useFakeK8sClient(t, testPVC(&empty, &oldSC), testSC(oldSC, false), testVAC(newVAC, false))
+		compatible, err := validateVACCompatibility(ctx, modifiedPVC)
+		require.NoError(t, err)
+		require.True(t, compatible)
+	})
+
+	t.Run("empty storage class cannot supply a policy", func(t *testing.T) {
+		empty := ""
+		useFakeK8sClient(t, testPVC(nil, &empty), testVAC(newVAC, false))
+		compatible, err := validateVACCompatibility(ctx, modifiedPVC)
+		require.Error(t, err)
+		require.False(t, compatible)
+	})
+
 	t.Run("WhenPVCHasNeitherVACNorSC", func(t *testing.T) {
 		// Setup
 		useFakeK8sClient(t, testPVC(nil, nil), testVAC(newVAC, false))

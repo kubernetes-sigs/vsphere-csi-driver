@@ -30,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	cnsvolumemetadatav1alpha1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsvolumemetadata/v1alpha1"
-	cnsconfig "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/config"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/logger"
@@ -43,7 +42,7 @@ import (
 func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	volumeHandle string, metadataSyncer *metadataSyncInformer) {
 	log := logger.GetLogger(ctx)
-	supervisorNamespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI VolumeUpdated: Unable to fetch supervisor namespace. Err: %v", err)
 		return
@@ -53,17 +52,17 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	switch resource := resourceType.(type) {
 	case *v1.PersistentVolume:
 		entityReference := cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(
-			resource.Spec.CSI.VolumeHandle, supervisorNamespace, cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, "")
+			resource.Spec.CSI.VolumeHandle, sv.namespace, cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, "")
 		newMetadata = cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec([]string{volumeHandle},
-			metadataSyncer.configInfo.GetCfg().GC, string(resource.GetUID()), resource.Name,
+			sv.gc, string(resource.GetUID()), resource.Name,
 			cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV, resource.Labels, "",
 			[]cnsvolumemetadatav1alpha1.CnsOperatorEntityReference{entityReference})
 	case *v1.PersistentVolumeClaim:
 		entityReference := cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(
 			resource.Spec.VolumeName, "", cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV,
-			metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID)
+			sv.gc.TanzuKubernetesClusterUID)
 		newMetadata = cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec([]string{volumeHandle},
-			metadataSyncer.configInfo.GetCfg().GC, string(resource.GetUID()), resource.Name,
+			sv.gc, string(resource.GetUID()), resource.Name,
 			cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, resource.Labels, resource.Namespace,
 			[]cnsvolumemetadatav1alpha1.CnsOperatorEntityReference{entityReference})
 	default:
@@ -71,11 +70,11 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	// Check if cnsvolumemetadata object exists for this entity in the supervisor
 	// cluster.
 	currentMetadata := &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{}
-	key := types.NamespacedName{Namespace: supervisorNamespace, Name: newMetadata.Name}
-	if err := metadataSyncer.cnsOperatorClient.Get(ctx, key, currentMetadata); err != nil {
+	key := types.NamespacedName{Namespace: sv.namespace, Name: newMetadata.Name}
+	if err := sv.cns.Get(ctx, key, currentMetadata); err != nil {
 		if apierrors.IsNotFound(err) {
-			newMetadata.Namespace = supervisorNamespace
-			if err := metadataSyncer.cnsOperatorClient.Create(ctx, newMetadata); err != nil {
+			newMetadata.Namespace = sv.namespace
+			if err := sv.cns.Create(ctx, newMetadata); err != nil {
 				log.Errorf("pvCSI VolumeUpdated: Failed to create CnsVolumeMetadata: %v. Error: %v", newMetadata.Name, err)
 			}
 			return
@@ -85,9 +84,9 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 	}
 	original := currentMetadata.DeepCopy()
 	newMetadata.ResourceVersion = currentMetadata.ResourceVersion
-	newMetadata.Namespace = supervisorNamespace
+	newMetadata.Namespace = sv.namespace
 	log.Debugf("pvCSI VolumeUpdated: Invoking patch on CnsVolumeMetadata with spec: %+v", spew.Sdump(newMetadata))
-	if err := k8s.PatchObject(ctx, metadataSyncer.cnsOperatorClient, original, newMetadata); err != nil {
+	if err := k8s.PatchObject(ctx, sv.cns, original, newMetadata); err != nil {
 		log.Errorf("pvCSI VolumeUpdated: Failed to patch CnsVolumeMetadata: %v. Error: %v", newMetadata.Name, err)
 		return
 	}
@@ -99,17 +98,17 @@ func pvcsiVolumeUpdated(ctx context.Context, resourceType interface{},
 func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadataSyncInformer,
 	pv *v1.PersistentVolume) {
 	log := logger.GetLogger(ctx)
-	supervisorNamespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI VolumeDeleted: Unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
 	if pv.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimRetain {
-		svPVC, err := metadataSyncer.supervisorClient.CoreV1().PersistentVolumeClaims(supervisorNamespace).
+		svPVC, err := sv.core.CoreV1().PersistentVolumeClaims(sv.namespace).
 			Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
 		if err == nil {
-			labelKey := fmt.Sprintf("%s/%s", metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
-				metadataSyncer.configInfo.GetCfg().GC.ClusterDistribution)
+			labelKey := fmt.Sprintf("%s/%s", sv.gc.TanzuKubernetesClusterName,
+				sv.gc.ClusterDistribution)
 
 			// Check if we need to clean up labels or annotations
 			needsCleanup := false
@@ -148,9 +147,7 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 			if needsCleanup {
 				log.Infof("PVC %q deleted from guest cluster, Removing annotation and label from supervisor", svPVC.Name)
 				// Create controller-runtime client for supervisor cluster
-				supervisorRestConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-					metadataSyncer.configInfo.GetCfg().GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-				supervisorRuntimeClient, err := client.New(supervisorRestConfig, client.Options{})
+				supervisorRuntimeClient, err := client.New(sv.restConfig, client.Options{})
 				if err != nil {
 					log.Errorf("failed to create controller-runtime client for supervisor cluster. Error: %+v", err)
 					return
@@ -159,22 +156,22 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 				err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
 				if err != nil {
 					log.Errorf("failed to patch supervisor PVC: %q in %q namespace. Error: %+v",
-						pv.Spec.CSI.VolumeHandle, supervisorNamespace, err)
+						pv.Spec.CSI.VolumeHandle, sv.namespace, err)
 				}
 			}
 		} else {
 			log.Warnf("failed to retrieve supervisor PVC %q in %q namespace. Error: %+v",
-				pv.Spec.CSI.VolumeHandle, supervisorNamespace, err)
+				pv.Spec.CSI.VolumeHandle, sv.namespace, err)
 		}
 	}
 
 	volumeMetadataName := cnsvolumemetadatav1alpha1.GetCnsVolumeMetadataName(
-		metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID, uID)
+		sv.gc.TanzuKubernetesClusterUID, uID)
 	log.Debugf("pvCSI VolumeDeleted: Invoking delete on CnsVolumeMetadata : %v", volumeMetadataName)
-	err = metadataSyncer.cnsOperatorClient.Delete(ctx, &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+	err = sv.cns.Delete(ctx, &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      volumeMetadataName,
-			Namespace: supervisorNamespace,
+			Namespace: sv.namespace,
 		},
 	})
 	if err != nil {
@@ -188,7 +185,7 @@ func pvcsiVolumeDeleted(ctx context.Context, uID string, metadataSyncer *metadat
 // supervisor cluster when pod has been created/deleted on the guest cluster.
 func pvcsiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSyncInformer, deleteFlag bool) {
 	log := logger.GetLogger(ctx)
-	supervisorNamespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI PODUpdatedDeleted: Unable to fetch supervisor namespace. Err: %v", err)
 		return
@@ -210,7 +207,7 @@ func pvcsiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSy
 				entityReferences = append(entityReferences,
 					cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(pvc.Name, pvc.Namespace,
 						cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC,
-						metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID))
+						sv.gc.TanzuKubernetesClusterUID))
 				volumes = append(volumes, pv.Spec.CSI.VolumeHandle)
 			}
 		}
@@ -218,23 +215,23 @@ func pvcsiUpdatePod(ctx context.Context, pod *v1.Pod, metadataSyncer *metadataSy
 	if len(volumes) > 0 {
 		if !deleteFlag {
 			newMetadata := cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec(volumes,
-				metadataSyncer.configInfo.GetCfg().GC, string(pod.GetUID()), pod.Name,
+				sv.gc, string(pod.GetUID()), pod.Name,
 				cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePOD, nil, pod.Namespace, entityReferences)
 			log.Debugf("pvCSI PodUpdated: Invoking create CnsVolumeMetadata : %v", newMetadata)
-			newMetadata.Namespace = supervisorNamespace
-			if err := metadataSyncer.cnsOperatorClient.Create(ctx, newMetadata); err != nil {
+			newMetadata.Namespace = sv.namespace
+			if err := sv.cns.Create(ctx, newMetadata); err != nil {
 				log.Errorf("pvCSI PodUpdated: Failed to create CnsVolumeMetadata: %v. Error: %v", newMetadata.Name, err)
 				return
 			}
 			log.Infof("pvCSI PodUpdated: Successfully created CnsVolumeMetadata: %v", newMetadata.Name)
 		} else {
 			volumeMetadataName := cnsvolumemetadatav1alpha1.GetCnsVolumeMetadataName(
-				metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID, string(pod.GetUID()))
+				sv.gc.TanzuKubernetesClusterUID, string(pod.GetUID()))
 			log.Debugf("pvCSI PodDeleted: Invoking delete on CnsVolumeMetadata : %v", volumeMetadataName)
-			err = metadataSyncer.cnsOperatorClient.Delete(ctx, &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
+			err = sv.cns.Delete(ctx, &cnsvolumemetadatav1alpha1.CnsVolumeMetadata{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      volumeMetadataName,
-					Namespace: supervisorNamespace,
+					Namespace: sv.namespace,
 				},
 			})
 			if err != nil {
@@ -260,21 +257,21 @@ func pvcsiSnapshotDeleted(ctx context.Context, vs *snapv1.VolumeSnapshot, metada
 		return
 	}
 
-	supervisorNamespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("pvCSI SnapshotDeleted: unable to fetch supervisor namespace. Err: %v", err)
 		return
 	}
 
 	guestSnapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient, err :=
-		getCachedSnapshotClients(ctx, metadataSyncer)
+		getCachedSnapshotClients(ctx, sv)
 	if err != nil {
 		log.Errorf("pvCSI SnapshotDeleted: failed to create snapshotter clients. Err: %v", err)
 		return
 	}
 
 	snapshotDeletedRemoveAnnotation(ctx, vs, guestSnapshotterClient, supervisorSnapshotterClient,
-		supervisorRuntimeClient, supervisorNamespace)
+		supervisorRuntimeClient, sv.namespace)
 }
 
 // snapshotDeletedRemoveAnnotation is the testable core of pvcsiSnapshotDeleted. It resolves the

@@ -88,7 +88,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	guestCnsVolumeMetadataList := cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
 
 	// Get the supervisor namespace in which the guest cluster is deployed.
-	supervisorNamespace, err := cnsconfig.GetSupervisorNamespace(ctx)
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
 	if err != nil {
 		log.Errorf("FullSync: could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
 		return err
@@ -96,7 +96,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 
 	// Populate guestCnsVolumeMetadataList with cnsvolumemetadata objects created
 	// from the guest cluster.
-	err = createCnsVolumeMetadataList(ctx, metadataSyncer, supervisorNamespace, &guestCnsVolumeMetadataList)
+	err = createCnsVolumeMetadataList(ctx, metadataSyncer, sv, &guestCnsVolumeMetadataList)
 	if err != nil {
 		log.Errorf("FullSync: Failed to create CnsVolumeMetadataList from guest cluster. Err: %v", err)
 		return err
@@ -105,18 +105,18 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Get list of cnsvolumemetadata objects that exist in the given supervisor
 	// cluster namespace.
 	supervisorNamespaceList := &cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
-	err = metadataSyncer.cnsOperatorClient.List(ctx, supervisorNamespaceList, client.InNamespace(supervisorNamespace))
+	err = sv.cns.List(ctx, supervisorNamespaceList, client.InNamespace(sv.namespace))
 	if err != nil {
 		log.Warnf("FullSync: Failed to get CnsVolumeMetadatas from supervisor cluster. Err: %v", err)
 		return err
 	}
 	// cleanup remaining duplicate cnsvolumemetadata post migration from legacy to non-legacy clusters.
-	cleanUpCnsVolumeMetadata(ctx, metadataSyncer, supervisorNamespaceList)
+	cleanUpCnsVolumeMetadata(ctx, sv, supervisorNamespaceList)
 	supervisorCnsVolumeMetadataList := cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
 	// Remove cnsvolumemetadata object from supervisorCnsVolumeMetadataList that
 	// do not belong to this guest cluster.
 	for _, object := range supervisorNamespaceList.Items {
-		if object.Spec.GuestClusterID == metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID {
+		if object.Spec.GuestClusterID == sv.gc.TanzuKubernetesClusterUID {
 			supervisorCnsVolumeMetadataList.Items = append(supervisorCnsVolumeMetadataList.Items, object)
 		}
 	}
@@ -144,8 +144,8 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 			// Create objects that do not exist.
 			log.Infof("FullSync: Creating CnsVolumeMetadata %v on the supervisor cluster for entity type %q",
 				guestObject.Name, guestObject.Spec.EntityType)
-			guestObject.Namespace = supervisorNamespace
-			if err := metadataSyncer.cnsOperatorClient.Create(ctx, &guestObject); err != nil {
+			guestObject.Namespace = sv.namespace
+			if err := sv.cns.Create(ctx, &guestObject); err != nil {
 				log.Warnf("FullSync: Failed to create CnsVolumeMetadata %v. Err: %v", guestObject.Name, err)
 			}
 		} else {
@@ -156,7 +156,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 				log.Infof("FullSync: Patching CnsVolumeMetadata %v on the supervisor cluster", guestObject.Name)
 				original := supervisorObject.DeepCopy()
 				supervisorObject.Spec = guestObject.Spec
-				if err := k8s.PatchObject(ctx, metadataSyncer.cnsOperatorClient, original, supervisorObject); err != nil {
+				if err := k8s.PatchObject(ctx, sv.cns, original, supervisorObject); err != nil {
 					log.Warnf("FullSync: Failed to patch CnsVolumeMetadata %v. Err: %v", supervisorObject.Name, err)
 				}
 			}
@@ -169,7 +169,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 		if _, exists := guestObjectsMap[supervisorObject.Name]; !exists {
 			log.Infof("FullSync: Deleting CnsVolumeMetadata %v on the supervisor cluster for entity type %q",
 				supervisorObject.Name, supervisorObject.Spec.EntityType)
-			if err := metadataSyncer.cnsOperatorClient.Delete(ctx, &supervisorObject); err != nil {
+			if err := sv.cns.Delete(ctx, &supervisorObject); err != nil {
 				log.Warnf("FullSync: Failed to delete CnsVolumeMetadata %v. Err: %v", supervisorObject.Name, err)
 			}
 		}
@@ -177,7 +177,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 
 	// Set csi.vsphere-volume labels and CNS finalizer(if SVPVCSnapshotProtectionFinalizer FSS enabled)
 	// on the Supervisor PVC, which is requested from TKC Cluster
-	err = setGuestClusterDetailsOnSupervisorPVC(ctx, metadataSyncer, supervisorNamespace)
+	err = setGuestClusterDetailsOnSupervisorPVC(ctx, metadataSyncer, sv)
 	if err != nil {
 		log.Warnf("FullSync: Failed to set Guest Cluster data on SupervisorPVC. Err: %v", err)
 	}
@@ -185,7 +185,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Supervisor VolumeSnapshot which is requested from the TKC Cluster.
 	// The finalizer is added only if the supervisor removes it on guest cluster deletion.
 	if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.SVPVCSnapshotProtectionFinalizer) {
-		err = setGuestClusterDetailsOnSupervisorSnapshot(ctx, metadataSyncer, supervisorNamespace,
+		err = setGuestClusterDetailsOnSupervisorSnapshot(ctx, sv,
 			commonco.IsSVPVCSnapshotFinalizerAddEnabled(ctx, metadataSyncer.coCommonInterface))
 		if err != nil {
 			log.Warnf("FullSync: Failed to set Guest Cluster label/finalizer on SupervisorSnapshot. Err: %v", err)
@@ -194,7 +194,7 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Reconcile (add and remove) the guest-cluster-snapshot annotation on the Supervisor
 	// VolumeSnapshot requested from the TKC Cluster (ImprovedVolumeVisibility FSS).
 	if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.ImprovedVolumeVisibility) {
-		err = syncSupervisorSnapshotAnnotations(ctx, metadataSyncer, supervisorNamespace)
+		err = syncSupervisorSnapshotAnnotations(ctx, sv)
 		if err != nil {
 			log.Warnf("FullSync: Failed to reconcile guest-cluster-snapshot annotation on SupervisorSnapshot. Err: %v", err)
 		}
@@ -202,14 +202,14 @@ func PvcsiFullSync(ctx context.Context, metadataSyncer *metadataSyncInformer) er
 	// Add change-id annotation on guest cluster VolumeSnapshots from corresponding supervisor VolumeSnapshots,
 	// if it is not present yet and CSI_Backup_API FSS is enabled.
 	if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.CSI_Backup_API_FSS) {
-		err = setChangeIDAnnotationOnGuestClusterSnapshot(ctx, metadataSyncer, supervisorNamespace)
+		err = setChangeIDAnnotationOnGuestClusterSnapshot(ctx, sv)
 		if err != nil {
 			log.Warnf("FullSync: Failed to set change-id annotation on guest cluster snapshot. Err: %v", err)
 		}
 
 		// Mirror the cns.vmware.com/cbt-active label from each Supervisor PVC onto the
 		// corresponding guest cluster PVC, keeping CBT visibility in sync across both clusters.
-		if err1 := syncGuestPvcCBTLabel(ctx, metadataSyncer, supervisorNamespace); err1 != nil {
+		if err1 := syncGuestPvcCBTLabel(ctx, metadataSyncer, sv); err1 != nil {
 			log.Warnf("FullSync: Failed to mirror CBT label to guest PVCs. Err: %v", err1)
 		}
 	}
@@ -263,13 +263,13 @@ func belongsToThisGuestCluster(cvm *cnsvolumemetadatav1alpha1.CnsVolumeMetadata,
 // Only CRs belonging to this guest cluster are considered: the supervisor namespace can host
 // several guest clusters, and entity names are only unique within a guest cluster, so
 // counting duplicates across clusters would delete another cluster's live metadata.
-func cleanUpCnsVolumeMetadata(ctx context.Context, metadataSyncer *metadataSyncInformer,
+func cleanUpCnsVolumeMetadata(ctx context.Context, sv *guestSupervisor,
 	cnsVolumeMetadataList *cnsvolumemetadatav1alpha1.CnsVolumeMetadataList) {
 	log := logger.GetLogger(ctx)
 	log.Info("cleanUpCnsVolumeMetadata: deleting the CnsVolumeMetadata CRs " +
 		"created on legacy vsphere kubernetes releases")
-	guestClusterID := metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID
-	guestClusterName := metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName
+	guestClusterID := sv.gc.TanzuKubernetesClusterUID
+	guestClusterName := sv.gc.TanzuKubernetesClusterName
 	toDeleteCnsVolumeMetadataList := cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
 	cnsVolMetadataMap := make(map[string]int)
 	for i := range cnsVolumeMetadataList.Items {
@@ -289,7 +289,7 @@ func cleanUpCnsVolumeMetadata(ctx context.Context, metadataSyncer *metadataSyncI
 	}
 	for _, cvm := range toDeleteCnsVolumeMetadataList.Items {
 		if cnsVolMetadataMap[cnsVolumeMetadataEntityKey(cvm.Spec)] > 1 {
-			if err := metadataSyncer.cnsOperatorClient.Delete(ctx, &cvm); err != nil {
+			if err := sv.cns.Delete(ctx, &cvm); err != nil {
 				log.Warnf("FullSync: Failed to delete CnsVolumeMetadata %v. Err: %v", cvm.Name, err)
 			}
 		}
@@ -303,7 +303,7 @@ func cleanUpCnsVolumeMetadata(ctx context.Context, metadataSyncer *metadataSyncI
 // All objects that can be created are added to returnList. This includes
 // PERSISTENT_VOLUME, PERSISTENT_VOLUME_CLAIM and POD entity types.
 func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string, returnList *cnsvolumemetadatav1alpha1.CnsVolumeMetadataList) error {
+	sv *guestSupervisor, returnList *cnsvolumemetadatav1alpha1.CnsVolumeMetadataList) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("FullSync: Querying guest cluster API server for all PV objects.")
 	pvList, err := getPVsInBoundAvailableOrReleased(ctx, metadataSyncer)
@@ -339,9 +339,9 @@ func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSy
 		// Get the cnsvolumemetadata object for this pv and add it to the return
 		// list.
 		entityReference := cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(
-			pv.Spec.CSI.VolumeHandle, supervisorNamespace, cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, "")
+			pv.Spec.CSI.VolumeHandle, sv.namespace, cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, "")
 		pvObject := cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec(
-			volumeNames, metadataSyncer.configInfo.GetCfg().GC, string(pv.UID), pv.Name,
+			volumeNames, sv.gc, string(pv.UID), pv.Name,
 			cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV, pv.Labels, "",
 			[]cnsvolumemetadatav1alpha1.CnsOperatorEntityReference{entityReference})
 		returnList.Items = append(returnList.Items, *pvObject)
@@ -358,9 +358,9 @@ func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSy
 			}
 			entityReference := cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(
 				pvc.Spec.VolumeName, "", cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePV,
-				metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID)
+				sv.gc.TanzuKubernetesClusterUID)
 			pvcObject := cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec(
-				volumeNames, metadataSyncer.configInfo.GetCfg().GC, string(pvc.UID), pvc.Name,
+				volumeNames, sv.gc, string(pvc.UID), pvc.Name,
 				cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC, pvc.GetLabels(), pvc.Namespace,
 				[]cnsvolumemetadatav1alpha1.CnsOperatorEntityReference{entityReference})
 			returnList.Items = append(returnList.Items, *pvcObject)
@@ -392,13 +392,13 @@ func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSy
 				cnsvolumemetadatav1alpha1.GetCnsOperatorEntityReference(
 					volume.VolumeSource.PersistentVolumeClaim.ClaimName, pod.Namespace,
 					cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePVC,
-					metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID))
+					sv.gc.TanzuKubernetesClusterUID))
 			volumeNames = append(volumeNames, volumeName)
 		}
 		if len(volumeNames) > 0 {
 			log.Debugf("Pod %q claims vsphere volumes %v", pod.Name, volumeNames)
 			podObject := cnsvolumemetadatav1alpha1.CreateCnsVolumeMetadataSpec(
-				volumeNames, metadataSyncer.configInfo.GetCfg().GC, string(pod.UID), pod.Name,
+				volumeNames, sv.gc, string(pod.UID), pod.Name,
 				cnsvolumemetadatav1alpha1.CnsOperatorEntityTypePOD, nil, pod.Namespace, entityReferences)
 			returnList.Items = append(returnList.Items, *podObject)
 		}
@@ -411,6 +411,13 @@ func createCnsVolumeMetadataList(ctx context.Context, metadataSyncer *metadataSy
 func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncInformer) {
 	log := logger.GetLogger(ctx)
 	log.Info("AddNodeAffinityRulesOnPV Start.")
+	// Get the supervisor namespace in which the guest cluster is deployed.
+	sv, err := metadataSyncer.guestSupervisorForSync(ctx)
+	if err != nil {
+		log.Errorf("FullSync: could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
+		return
+	}
+
 	pvList, err := getPVsInBoundAvailableOrReleased(ctx, metadataSyncer)
 	if err != nil {
 		log.Errorf("FullSync: Failed to get PVs from guest cluster. Err: %v", err)
@@ -418,13 +425,6 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 	}
 	// Guest-local NFS volumes have no Supervisor PVC.
 	pvList = excludeGuestNFSPVs(pvList)
-
-	// Get the supervisor namespace in which the guest cluster is deployed.
-	supervisorNamespace, err := cnsconfigGetSupervisorNamespace(ctx)
-	if err != nil {
-		log.Errorf("FullSync: could not get supervisor namespace in which guest cluster was deployed. Err: %v", err)
-		return
-	}
 
 	// Create the kubernetes client from config.
 	k8sClient, err := k8sNewClient(ctx)
@@ -436,12 +436,12 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 	pvsWithoutSupervisorPvcTopologyAnnotation := make(map[string]*v1.PersistentVolume)
 	addNodeAffinityOnPVInternal := func(pv *v1.PersistentVolume) error {
 		if pv.Spec.NodeAffinity == nil {
-			supervisorPVClaim, err := metadataSyncer.supervisorClient.CoreV1().
-				PersistentVolumeClaims(supervisorNamespace).Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
+			supervisorPVClaim, err := sv.core.CoreV1().
+				PersistentVolumeClaims(sv.namespace).Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
 			if err != nil {
 				log.Errorf("AddNodeAffinityRulesOnPV: failed to get supervisor PVC: %v "+
 					"for the TKG PV %v in the supervisor namespace: %v. Err: %v",
-					pv.Spec.CSI.VolumeHandle, pv.Name, supervisorNamespace, err)
+					pv.Spec.CSI.VolumeHandle, pv.Name, sv.namespace, err)
 				return err
 			}
 			// If volume accessible topology annotation is not yet available on the supervisor PVC, then add
@@ -496,7 +496,7 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 				return err
 			}
 			_, err = k8sClient.CoreV1().PersistentVolumes().Patch(
-				context.TODO(), pv.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
+				ctx, pv.Name, types.StrategicMergePatchType, patchBytes, metav1.PatchOptions{})
 			if err != nil {
 				log.Errorf("error patching PV %q error : %v", pv.Name, err)
 				return err
@@ -514,27 +514,22 @@ func AddNodeAffinityRulesOnPV(ctx context.Context, metadataSyncer *metadataSyncI
 	// was missing from associated supervisor PVC. We will iterate over all such PVs again and will check if
 	// PVC annotation is added now. We will retry this until all PVs get node affinity rules added or until
 	// timeout of 5 minutes is reached.
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), timeoutAddNodeAffinityOnPVs)
+	timeoutCtx, cancel := context.WithTimeout(ctx, timeoutAddNodeAffinityOnPVs)
 	defer cancel()
 	for len(pvsWithoutSupervisorPvcTopologyAnnotation) != 0 {
+		for pvName, pv := range pvsWithoutSupervisorPvcTopologyAnnotation {
+			if err := addNodeAffinityOnPVInternal(pv); err == nil {
+				delete(pvsWithoutSupervisorPvcTopologyAnnotation, pvName)
+			}
+		}
+		if len(pvsWithoutSupervisorPvcTopologyAnnotation) == 0 {
+			break
+		}
 		select {
 		case <-timeoutCtx.Done():
-			log.Infof("Timeout exceeded for adding node affinity rules on PVs. Waited 5 minutes to get " +
-				"volume accessibility topology annotation added on supervisor PVCs.")
-			// Make pvsWithoutSupervisorPvcTopologyAnnotation nil once timeout is hit
-			// to exit from the outer for loop
-			pvsWithoutSupervisorPvcTopologyAnnotation = nil
-		default:
-			for pvName, pv := range pvsWithoutSupervisorPvcTopologyAnnotation {
-				err := addNodeAffinityOnPVInternal(pv)
-				if err == nil {
-					delete(pvsWithoutSupervisorPvcTopologyAnnotation, pvName)
-				}
-			}
-			if len(pvsWithoutSupervisorPvcTopologyAnnotation) != 0 {
-				// Sleep for some time before retrying
-				time.Sleep(10 * time.Second)
-			}
+			log.Infof("Stopped waiting for topology annotations on Supervisor PVCs: %v", timeoutCtx.Err())
+			return
+		case <-time.After(10 * time.Second):
 		}
 	}
 	log.Info("AddNodeAffinityRulesOnPV End.")
@@ -572,7 +567,7 @@ func GenerateVolumeNodeAffinity(accessibleTopology []*csi.Topology) *v1.VolumeNo
 }
 
 func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string) error {
+	sv *guestSupervisor) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("FullSync: Querying guest cluster API server for all PV objects.")
 	pvList, err := getPVsInBoundAvailableOrReleased(ctx, metadataSyncer)
@@ -585,9 +580,7 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 	pvList = excludeGuestNFSPVs(pvList)
 
 	// Create controller-runtime client for supervisor cluster once, outside the loop
-	supervisorRestConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-		metadataSyncer.configInfo.GetCfg().GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-	supervisorRuntimeClient, err := client.New(supervisorRestConfig, client.Options{})
+	supervisorRuntimeClient, err := client.New(sv.restConfig, client.Options{})
 	if err != nil {
 		msg := fmt.Sprintf("failed to create controller-runtime client for supervisor cluster. Error: %+v", err)
 		log.Error(msg)
@@ -602,11 +595,11 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 
 	for _, pv := range pvList {
 		if pv.Spec.ClaimRef != nil && pv.Status.Phase == v1.VolumeBound {
-			svPVC, err := metadataSyncer.supervisorClient.CoreV1().PersistentVolumeClaims(supervisorNamespace).
+			svPVC, err := sv.core.CoreV1().PersistentVolumeClaims(sv.namespace).
 				Get(ctx, pv.Spec.CSI.VolumeHandle, metav1.GetOptions{})
 			if err != nil {
 				msg := fmt.Sprintf("failed to retrieve supervisor PVC %q in %q namespace. Error: %+v",
-					pv.Spec.CSI.VolumeHandle, supervisorNamespace, err)
+					pv.Spec.CSI.VolumeHandle, sv.namespace, err)
 				log.Error(msg)
 				continue
 			}
@@ -627,24 +620,24 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 			}
 
 			// Add label to Supervisor PVC that contains guest cluster details, if not present already.
-			key := fmt.Sprintf("%s/%s", metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
-				metadataSyncer.configInfo.GetCfg().GC.ClusterDistribution)
+			key := fmt.Sprintf("%s/%s", sv.gc.TanzuKubernetesClusterName,
+				sv.gc.ClusterDistribution)
 			val, ok := svPVC.Labels[key]
 			original := svPVC.DeepCopy()
 			patchNeeded := false
-			if !ok || val != metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID {
+			if !ok || val != sv.gc.TanzuKubernetesClusterUID {
 				patchNeeded = true
 				if svPVC.Labels == nil {
 					svPVC.Labels = make(map[string]string)
 				}
-				svPVC.Labels[key] = metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID
+				svPVC.Labels[key] = sv.gc.TanzuKubernetesClusterUID
 			}
 
 			if metadataSyncer.coCommonInterface.IsFSSEnabled(ctx, common.ImprovedVolumeVisibility) {
 				if _, ok := svPVC.Annotations[common.AnnKeyGuestClusterPvc]; !ok {
 					guestPvcAnnot := common.BuildGuestPvcAnnotation(
-						metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID,
-						metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
+						sv.gc.TanzuKubernetesClusterUID,
+						sv.gc.TanzuKubernetesClusterName,
 						pv.Spec.ClaimRef.Name, pv.Spec.ClaimRef.Namespace, svPVC.Spec.VolumeName)
 					// Marshal the guest cluster annotation to JSON
 					jsonAnnotation, err := json.Marshal(guestPvcAnnot)
@@ -660,11 +653,16 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 				}
 			}
 
-			if patchNeeded {
-				err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
+			// A reload can change the guest UID while keeping the same PVC.
+			// Since later syncs preserve an existing annotation, check that the
+			// configuration is still current before recording ownership. The
+			// resource version guards against concurrent PVC updates.
+			if patchNeeded && metadataSyncer.isCurrentGuestSupervisor(sv) {
+				patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
+				err = supervisorRuntimeClient.Patch(ctx, svPVC, patch)
 				if err != nil {
 					msg := fmt.Sprintf("failed to patch supervisor PVC: %q with guest cluster labels in %q namespace."+
-						"Error: %+v", pv.Spec.CSI.VolumeHandle, supervisorNamespace, err)
+						"Error: %+v", pv.Spec.CSI.VolumeHandle, sv.namespace, err)
 					log.Error(msg)
 					continue
 				}
@@ -682,7 +680,7 @@ func setGuestClusterDetailsOnSupervisorPVC(ctx context.Context, metadataSyncer *
 					err = k8s.PatchObject(ctx, supervisorRuntimeClient, original, svPVC)
 					if err != nil {
 						msg := fmt.Sprintf("failed to patch supervisor PVC: %q with guest cluster labels in %q namespace."+
-							" Error: %+v", pv.Spec.CSI.VolumeHandle, supervisorNamespace, err)
+							" Error: %+v", pv.Spec.CSI.VolumeHandle, sv.namespace, err)
 						log.Error(msg)
 						continue
 					}
@@ -723,58 +721,34 @@ func isReadyVolumeSnapshotContent(vsc *snapv1.VolumeSnapshotContent) bool {
 	return vsc.Status.ReadyToUse != nil && *vsc.Status.ReadyToUse
 }
 
-// getGuestAndSupervisorSnapshotClients creates snapshotter clients for both the guest cluster
-// and the supervisor cluster, returning the supervisor's REST config alongside so callers can
-// reuse it (e.g. to build a controller-runtime client against the supervisor).
-func getGuestAndSupervisorSnapshotClients(ctx context.Context, metadataSyncer *metadataSyncInformer) (
-	snapshotterClientSet.Interface, snapshotterClientSet.Interface, *restclient.Config, error) {
-	log := logger.GetLogger(ctx)
-	guestClient, err := k8s.NewSnapshotterClient(ctx)
-	if err != nil {
-		log.Errorf("failed to create guest snapshotter client. Error: %v", err)
-		return nil, nil, nil, err
-	}
-	supervisorRestConfig := k8s.GetRestClientConfigForSupervisor(ctx,
-		metadataSyncer.configInfo.GetCfg().GC.Endpoint, metadataSyncer.configInfo.GetCfg().GC.Port)
-	supervisorClient, err := k8s.NewSupervisorSnapshotClient(ctx, supervisorRestConfig)
-	if err != nil {
-		log.Errorf("failed to create supervisor snapshotter client. Error: %v", err)
-		return nil, nil, nil, err
-	}
-	return guestClient, supervisorClient, supervisorRestConfig, nil
-}
-
-// getCachedSnapshotClients returns the guest snapshotter client, supervisor snapshotter client, and a
-// supervisor controller-runtime client, lazily creating and caching them on the metadataSyncInformer
-// on first use. Subsequent calls — from full sync and from the pvcsiSnapshotDeleted event handler —
-// reuse the cached instances instead of constructing fresh HTTP clients each time. It is safe for
-// concurrent callers; creation is serialized under snapClientMu.
-func getCachedSnapshotClients(ctx context.Context, metadataSyncer *metadataSyncInformer) (
+// getCachedSnapshotClients shares snapshot clients across events and full sync
+// for the lifetime of one Supervisor connection.
+func getCachedSnapshotClients(ctx context.Context, sv *guestSupervisor) (
 	snapshotterClientSet.Interface, snapshotterClientSet.Interface, client.Client, error) {
-	metadataSyncer.snapClientMu.Lock()
-	defer metadataSyncer.snapClientMu.Unlock()
-
-	if metadataSyncer.guestSnapClient == nil || metadataSyncer.supervisorSnapClient == nil ||
-		metadataSyncer.supervisorSnapRestConf == nil {
-		guestClient, supervisorClient, supervisorRestConfig, err :=
-			getGuestAndSupervisorSnapshotClients(ctx, metadataSyncer)
+	sv.snapClientMu.Lock()
+	defer sv.snapClientMu.Unlock()
+	if sv.guestSnapClient == nil {
+		guest, err := k8s.NewSnapshotterClient(ctx)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		metadataSyncer.guestSnapClient = guestClient
-		metadataSyncer.supervisorSnapClient = supervisorClient
-		metadataSyncer.supervisorSnapRestConf = supervisorRestConfig
+		sv.guestSnapClient = guest
 	}
-	if metadataSyncer.supervisorSnapRuntimeClient == nil {
-		runtimeClient, err := newRuntimeClientWithSnapshotScheme(metadataSyncer.supervisorSnapRestConf)
+	if sv.supervisorSnapClient == nil {
+		supervisor, err := k8s.NewSupervisorSnapshotClient(ctx, sv.restConfig)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create controller-runtime client for "+
-				"supervisor cluster. Error: %w", err)
+			return nil, nil, nil, err
 		}
-		metadataSyncer.supervisorSnapRuntimeClient = runtimeClient
+		sv.supervisorSnapClient = supervisor
 	}
-	return metadataSyncer.guestSnapClient, metadataSyncer.supervisorSnapClient,
-		metadataSyncer.supervisorSnapRuntimeClient, nil
+	if sv.supervisorSnapRuntimeClient == nil {
+		runtimeClient, err := newRuntimeClientWithSnapshotScheme(sv.restConfig)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create supervisor snapshot client: %w", err)
+		}
+		sv.supervisorSnapRuntimeClient = runtimeClient
+	}
+	return sv.guestSnapClient, sv.supervisorSnapClient, sv.supervisorSnapRuntimeClient, nil
 }
 
 // vscProcessFunc is a function that processes a single VSC with its supervisor snapshot.
@@ -989,12 +963,11 @@ func clearSupervisorSnapshotAnnotation(ctx context.Context, svVS *snapv1.VolumeS
 // NOTE: the guest-cluster-snapshot annotation (ImprovedVolumeVisibility FSS) is intentionally NOT
 // handled here; that lives in reconcileSupervisorSnapshotAnnotations so the annotation add/remove
 // logic stays self-contained and decoupled from the label/finalizer protection workflow.
-func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string, addFinalizer bool) error {
+func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, sv *guestSupervisor, addFinalizer bool) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("Fullsync: Querying guest cluster API server for all VSC objects.")
 	snapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient, err :=
-		getCachedSnapshotClients(ctx, metadataSyncer)
+		getCachedSnapshotClients(ctx, sv)
 	if err != nil {
 		log.Errorf("setGuestClusterDetailsOnSupervisorSnapshot: failed to create snapshotter clients. Error: %v", err)
 		return err
@@ -1007,13 +980,13 @@ func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, metadataSyn
 		patchNeeded := false
 
 		// Add label to Supervisor Snapshot that contains guest cluster details, if not present already.
-		key := fmt.Sprintf("%s/%s", metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName,
-			metadataSyncer.configInfo.GetCfg().GC.ClusterDistribution)
-		if val, ok := svVS.Labels[key]; !ok || val != metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID {
+		key := fmt.Sprintf("%s/%s", sv.gc.TanzuKubernetesClusterName,
+			sv.gc.ClusterDistribution)
+		if val, ok := svVS.Labels[key]; !ok || val != sv.gc.TanzuKubernetesClusterUID {
 			if svVS.Labels == nil {
 				svVS.Labels = make(map[string]string)
 			}
-			svVS.Labels[key] = metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID
+			svVS.Labels[key] = sv.gc.TanzuKubernetesClusterUID
 			patchNeeded = true
 		}
 		// Add finalizer "cns.vmware.com/volumesnapshot-protection" to Supervisor snapshot, if not present
@@ -1026,33 +999,32 @@ func setGuestClusterDetailsOnSupervisorSnapshot(ctx context.Context, metadataSyn
 		if patchNeeded {
 			if err := k8s.PatchObject(ctx, supervisorRuntimeClient, original, svVS); err != nil {
 				return fmt.Errorf("failed to patch supervisor Snapshot %q with guest cluster details in %q namespace. Error: %w",
-					*vsc.Status.SnapshotHandle, supervisorNamespace, err)
+					*vsc.Status.SnapshotHandle, sv.namespace, err)
 			}
 		}
 		return nil
 	}
 
-	return processVSCsFromGuestCluster(ctx, snapshotterClient, supervisorSnapshotterClient, supervisorNamespace,
+	return processVSCsFromGuestCluster(ctx, snapshotterClient, supervisorSnapshotterClient, sv.namespace,
 		processFunc)
 }
 
 // syncSupervisorSnapshotAnnotations wires up the snapshotter clients and delegates the
 // guest-cluster-snapshot annotation reconcile to reconcileSupervisorSnapshotAnnotations. It is
 // gated by the ImprovedVolumeVisibility FSS by its caller.
-func syncSupervisorSnapshotAnnotations(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string) error {
+func syncSupervisorSnapshotAnnotations(ctx context.Context, sv *guestSupervisor) error {
 	log := logger.GetLogger(ctx)
 	guestSnapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient, err :=
-		getCachedSnapshotClients(ctx, metadataSyncer)
+		getCachedSnapshotClients(ctx, sv)
 	if err != nil {
 		log.Errorf("syncSupervisorSnapshotAnnotations: failed to create snapshotter clients. Error: %v", err)
 		return err
 	}
 	return reconcileSupervisorSnapshotAnnotations(ctx,
 		guestSnapshotterClient, supervisorSnapshotterClient, supervisorRuntimeClient,
-		supervisorNamespace,
-		metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterUID,
-		metadataSyncer.configInfo.GetCfg().GC.TanzuKubernetesClusterName)
+		sv.namespace,
+		sv.gc.TanzuKubernetesClusterUID,
+		sv.gc.TanzuKubernetesClusterName)
 }
 
 // reconcileSupervisorSnapshotAnnotations performs a single-pass, two-way reconcile of ONLY the
@@ -1235,9 +1207,9 @@ func reconcileGuestSnapshotAnnotation(
 //
 // Failures per PVC are logged at Warn and skipped; the next fullsync tick re-converges.
 func syncGuestPvcCBTLabel(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string) error {
+	sv *guestSupervisor) error {
 	log := logger.GetLogger(ctx)
-	log.Debugf("syncGuestPvcCBTLabel: starting CBT label mirror for supervisor namespace %q", supervisorNamespace)
+	log.Debugf("syncGuestPvcCBTLabel: starting CBT label mirror for supervisor namespace %q", sv.namespace)
 
 	pvList, err := getPVsInBoundAvailableOrReleased(ctx, metadataSyncer)
 	if err != nil {
@@ -1277,11 +1249,11 @@ func syncGuestPvcCBTLabel(ctx context.Context, metadataSyncer *metadataSyncInfor
 
 	// Fetch all supervisor PVCs for the guest namespace in a single List call and index them by name
 	// so the per-PV loop below is O(1) with no additional round-trips to the API server.
-	svPVCList, err := metadataSyncer.supervisorClient.CoreV1().
-		PersistentVolumeClaims(supervisorNamespace).List(ctx, metav1.ListOptions{})
+	svPVCList, err := sv.core.CoreV1().
+		PersistentVolumeClaims(sv.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("syncGuestPvcCBTLabel: failed to list supervisor PVCs in namespace %q: %w",
-			supervisorNamespace, err)
+			sv.namespace, err)
 	}
 	svPVCByName := make(map[string]*v1.PersistentVolumeClaim, len(svPVCList.Items))
 	for i := range svPVCList.Items {
@@ -1298,7 +1270,7 @@ func syncGuestPvcCBTLabel(ctx context.Context, metadataSyncer *metadataSyncInfor
 		svPVC, ok := svPVCByName[e.svPVCName]
 		if !ok {
 			log.Warnf("syncGuestPvcCBTLabel: supervisor PVC %q not found in namespace %q; skipping",
-				e.svPVCName, supervisorNamespace)
+				e.svPVCName, sv.namespace)
 			skipped++
 			continue
 		}
@@ -1350,12 +1322,11 @@ func syncGuestPvcCBTLabel(ctx context.Context, metadataSyncer *metadataSyncInfor
 // This handles the case where the change-id annotation on the supervisor is available later after
 // the initial CreateSnapshot call, or when annotation attempt failed on the guest side during
 // the initial snapshot creation but succeeded on the supervisor side.
-func setChangeIDAnnotationOnGuestClusterSnapshot(ctx context.Context, metadataSyncer *metadataSyncInformer,
-	supervisorNamespace string) error {
+func setChangeIDAnnotationOnGuestClusterSnapshot(ctx context.Context, sv *guestSupervisor) error {
 	log := logger.GetLogger(ctx)
 	log.Debugf("Fullsync: setChangeIDAnnotationOnGuestClusterSnapshot called")
 	guestSnapshotterClient, supervisorSnapshotterClient, _, err :=
-		getGuestAndSupervisorSnapshotClients(ctx, metadataSyncer)
+		getCachedSnapshotClients(ctx, sv)
 	if err != nil {
 		log.Errorf("setChangeIDAnnotationOnGuestClusterSnapshot: failed to create snapshotter clients. Error: %v", err)
 		return err
@@ -1387,7 +1358,7 @@ func setChangeIDAnnotationOnGuestClusterSnapshot(ctx context.Context, metadataSy
 		return reconcileGuestSnapshotAnnotation(ctx, supervisorVS, guestVS, guestRuntimeClient)
 	}
 
-	if err := processVSCsFromGuestCluster(ctx, guestSnapshotterClient, supervisorSnapshotterClient, supervisorNamespace,
+	if err := processVSCsFromGuestCluster(ctx, guestSnapshotterClient, supervisorSnapshotterClient, sv.namespace,
 		processFunc); err != nil {
 		return err
 	}

@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apitypes "k8s.io/apimachinery/pkg/types"
@@ -48,16 +49,73 @@ const (
 	eventReasonUnmatchedVolumeIDs  = "UnmatchedVolumeIDs"
 )
 
-// listItemsForSync lists all items belonging to syncCR by LabelSyncUID (never LabelSync, so a
-// recreated sweep with the same name never adopts items from a deleting predecessor).
-// Use limit zero with the manager cache. Only a live reader supports pagination.
+// listItemsForSync uses the tracking label for cached progress updates.
 func listItemsForSync(
 	ctx context.Context,
 	reader client.Reader,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 	limit client.Limit,
 ) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	selector := client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)}
+	inScope := volumeFilter(syncCR)
+	return listSelectedItemsForSync(ctx, reader, limit,
+		client.MatchingLabels{policysyncv1alpha1.LabelSyncUID: string(syncCR.UID)},
+		func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+			return itemBelongsToSweep(item, syncCR) && inScope(item.Spec.VolumeID)
+		})
+}
+
+// A mutable tracking label can disappear between scan attempts or during retirement.
+// Use the immutable sweep UID for every live inventory, including items pending deletion.
+func (r *Reconciler) listItemsBySyncUID(
+	ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
+	return listSelectedItemsForSync(ctx, r.apiReader, itemListPageSize,
+		client.MatchingFields{"spec.syncUID": string(syncCR.UID)},
+		func(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+			// Keep damaged requests visible on both verification passes. Only
+			// the controller reference can authorize ordinary work.
+			if item.Spec.SyncUID != string(syncCR.UID) {
+				return false
+			}
+			if itemBelongsToSweep(item, syncCR) || activeGuestRequest(item) {
+				return true
+			}
+			// A finished orphan needs no retirement. On a live sweep, count it only
+			// beside its PVC so that a copy restored elsewhere is not an excess item.
+			// Keep what this abort retired, or verification would lose its outcome.
+			return orphanForRetirement(item, syncCR) && (!syncCR.DeletionTimestamp.IsZero() ||
+				!item.Status.State.IsFinal(syncCR.Spec.DryRun) ||
+				(syncCR.IsAborting() && item.Status.Reason == policysyncv1alpha1.ReasonSweepAborted) ||
+				r.besideItsPVC(item))
+		})
+}
+
+// A prepared guest can act without reading the sweep. Native patches
+// require a live controller reference in checkPatchAuthorized.
+func activeGuestRequest(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	return item.Status.State == policysyncv1alpha1.VolumeSyncStateAwaitingGuest ||
+		(item.Status.State == policysyncv1alpha1.VolumeSyncStateInProgress &&
+			(item.Spec.GuestCluster != "" || item.Spec.GuestClusterID != "" || item.Spec.GuestPVCUID != "" ||
+				item.Status.GuestRequestedTime != nil || item.Status.Guest != nil))
+}
+
+// An unreadable PVC keeps the item counted: inventory must not shrink on doubt.
+func (r *Reconciler) besideItsPVC(item *policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	if r.pvcLister == nil {
+		return false
+	}
+	pvc, err := r.pvcLister.PersistentVolumeClaims(item.Namespace).Get(item.Spec.PVCName)
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return string(pvc.UID) == item.Spec.PVCUID
+}
+
+// Use limit zero with the manager cache. Only a live reader supports pagination.
+func listSelectedItemsForSync(
+	ctx context.Context, reader client.Reader, limit client.Limit, selector client.ListOption,
+	include func(*policysyncv1alpha1.CnsVolumePolicySyncItem) bool,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
 	var items []policysyncv1alpha1.CnsVolumePolicySyncItem
 	var token client.Continue
 	for {
@@ -71,7 +129,7 @@ func listItemsForSync(
 		}
 		for i := range page.Items {
 			item := &page.Items[i]
-			if itemBelongsToSweep(item, syncCR) || orphanForRetirement(item, syncCR) {
+			if include(item) {
 				items = append(items, *item)
 			}
 		}
@@ -83,31 +141,81 @@ func listItemsForSync(
 	}
 }
 
-// listNonDeletingItemsForSync treats items pending deletion as missing after the scan.
-// Keep them visible to the sweep finalizer so it can retire outstanding requests.
-func listNonDeletingItemsForSync(
-	ctx context.Context,
-	reader client.Reader,
-	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
-	limit client.Limit,
-) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, error) {
-	items, err := listItemsForSync(ctx, reader, syncCR, limit)
-	if err != nil {
-		return nil, err
+// Older controllers could retire items before recording the abort on the
+// parent. Recover those sweeps even if all tracking labels have been restored.
+func hasAbortedItem(items []policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+	for i := range items {
+		if items[i].Status.Reason == policysyncv1alpha1.ReasonSweepAborted {
+			return true
+		}
 	}
-	return slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
-		return !item.DeletionTimestamp.IsZero()
-	}), nil
+	return false
 }
 
-// Orphan propagation can strip the owner before the sweep finalizer runs.
-// Only retirement may use the immutable sweep identity and deterministic name
-// in place of a controller reference. Never use this check to authorize a patch.
+type inventoryMismatch struct {
+	message  string
+	observed int
+}
+
+// Verify both the live inventory and the labels used for cached tracking. Extra
+// items can hide a missing label even when the cache contains the expected count.
+func (r *Reconciler) liveInventory(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync,
+) ([]policysyncv1alpha1.CnsVolumePolicySyncItem, *inventoryMismatch, error) {
+	items, err := r.listItemsBySyncUID(ctx, syncCR)
+	if err != nil {
+		return nil, nil, err
+	}
+	// A deleting item no longer counts toward progress, but still proves
+	// the inventory exceeded the scan if another item has taken its place.
+	observed := len(items)
+	items = nonDeletingItems(items)
+	inScope := volumeFilter(syncCR)
+	tracked := 0
+	for i := range items {
+		if itemBelongsToSweep(&items[i], syncCR) && inScope(items[i].Spec.VolumeID) &&
+			items[i].Labels[policysyncv1alpha1.LabelSyncUID] == string(syncCR.UID) {
+			tracked++
+		}
+	}
+	expected := expectedItemCount(syncCR)
+	if tracked != expected || observed != expected {
+		return nil, &inventoryMismatch{
+			message:  fmt.Sprintf("expected %d items from the completed scan, found %d by label", expected, tracked),
+			observed: observed,
+		}, nil
+	}
+	if hasAbortedItem(items) {
+		return nil, &inventoryMismatch{
+			message:  fmt.Sprintf("retirement already started, found %d items by label", tracked),
+			observed: observed,
+		}, nil
+	}
+	return items, nil, nil
+}
+
+func nonDeletingItems(items []policysyncv1alpha1.CnsVolumePolicySyncItem) []policysyncv1alpha1.CnsVolumePolicySyncItem {
+	return slices.DeleteFunc(items, func(item policysyncv1alpha1.CnsVolumePolicySyncItem) bool {
+		return !item.DeletionTimestamp.IsZero()
+	})
+}
+
+// A lost controller reference must trigger cancellation, never authorize work.
+// A matching non-controller reference is safe for retirement only.
 func orphanForRetirement(item *policysyncv1alpha1.CnsVolumePolicySyncItem,
 	syncCR *policysyncv1alpha1.CnsVolumePolicySync,
 ) bool {
-	return !syncCR.DeletionTimestamp.IsZero() && len(item.OwnerReferences) == 0 &&
-		item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
+	if metav1.GetControllerOfNoCopy(item) != nil {
+		return false
+	}
+	// Orphan propagation removes only this sweep's reference. Unrelated
+	// non-controller references may remain, but never adopt another sweep's item.
+	for _, owner := range item.OwnerReferences {
+		if owner.Kind == "CnsVolumePolicySync" && (owner.UID != syncCR.UID ||
+			owner.Name != syncCR.Name || owner.APIVersion != apis.SchemeGroupVersion.String()) {
+			return false
+		}
+	}
+	return item.Spec.SyncUID == string(syncCR.UID) && item.Spec.SyncName == syncCR.Name && item.Spec.PVCUID != "" &&
 		item.Name == policysyncv1alpha1.ItemName(item.Spec.SyncUID, item.Spec.PVCUID)
 }
 

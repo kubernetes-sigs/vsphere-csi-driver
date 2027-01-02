@@ -335,6 +335,8 @@ spec:
           rule: self.status.state != 'AwaitingGuest' || (has(self.spec.targetVAC)
             && size(self.spec.targetVAC) > 0 && has(self.spec.toStoragePolicyID) &&
             size(self.spec.toStoragePolicyID) > 0)
+    selectableFields:
+    - jsonPath: .spec.syncUID
     served: true
     storage: true
     subresources: {}

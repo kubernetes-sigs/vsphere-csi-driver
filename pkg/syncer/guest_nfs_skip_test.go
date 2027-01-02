@@ -141,7 +141,8 @@ func TestCreateCnsVolumeMetadataListSkipsGuestNFSVolumes(t *testing.T) {
 	}
 
 	list := &cnsvolumemetadatav1alpha1.CnsVolumeMetadataList{}
-	require.NoError(t, createCnsVolumeMetadataList(ctx, ms, "sv-ns", list))
+	require.NoError(t, createCnsVolumeMetadataList(ctx, ms,
+		&guestSupervisor{namespace: "sv-ns", gc: ms.configInfo.GetCfg().GC}, list))
 
 	names := map[string]bool{}
 	for _, item := range list.Items {
@@ -162,7 +163,7 @@ func TestAddNodeAffinityRulesOnPVSkipsGuestNFS(t *testing.T) {
 	nfsPV := makeGuestNFSPV("pv-nfs")
 	svClient := k8sfake.NewClientset()
 	guestClient := k8sfake.NewClientset(nfsPV)
-	ms := &metadataSyncInformer{supervisorClient: svClient}
+	ms := &metadataSyncInformer{guestSupervisor: &guestSupervisor{core: svClient}}
 
 	origK8s := k8sNewClient
 	defer func() { k8sNewClient = origK8s }()

@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -25,11 +26,11 @@ const (
 	// CnsVolumePolicySync, so an admin can list a sweep's items with a label selector. A sweep
 	// that is deleted and recreated with the same name has the same value, and the old items
 	// linger until the garbage collector removes them, so the controller must not use this label:
-	// it lists by LabelSyncUID.
+	// it selects by sweep UID.
 	LabelSync = "cns.vmware.com/volume-policy-sync"
 	// LabelSyncUID is set on every CnsVolumePolicySyncItem to the UID of its parent
-	// CnsVolumePolicySync. The controller lists a sweep's items, and rebuilds its summary, by
-	// this label only.
+	// CnsVolumePolicySync. The controller uses the label for tracking and the immutable
+	// spec.syncUID for retirement during deletion, even if the label has been lost.
 	LabelSyncUID = "cns.vmware.com/volume-policy-sync-uid"
 	// LabelState is set on every CnsVolumePolicySyncItem to status.state. It is written in the
 	// same update as the status, so it never disagrees with it.
@@ -66,6 +67,9 @@ func (p SyncPhase) IsTerminal() bool {
 const (
 	// ConditionScanComplete is True once every item of the sweep has been created.
 	ConditionScanComplete = "ScanComplete"
+	// ConditionInventoryAmbiguous stays True once the sweep has seen more items than
+	// the completed scan accounts for, even if some items disappear during retirement.
+	ConditionInventoryAmbiguous = "InventoryAmbiguous"
 	// ConditionReady summarizes the sweep. It is False while the sweep is running or queued and
 	// True when the sweep is Completed (for a dry run: once the scan is done).
 	ConditionReady = "Ready"
@@ -85,8 +89,10 @@ const (
 	ReasonInvalidSpec = "InvalidSpec"
 	// ReasonScanFailed is the reason of Ready=False on a Failed sweep whose scan kept failing.
 	ReasonScanFailed = "ScanFailed"
-	// ReasonItemsMissing is the reason of Ready=False when items from a completed scan are missing.
+	// ReasonItemsMissing records a mismatch with the completed scan, including during retirement.
 	ReasonItemsMissing = "ItemsMissing"
+	// ReasonExcessItems means the original set of scanned items cannot be identified.
+	ReasonExcessItems = "ExcessItems"
 )
 
 // CnsVolumePolicySyncSpec selects what one sweep covers and how it runs. The spec is immutable:
@@ -277,6 +283,20 @@ type CnsVolumePolicySync struct {
 	// +kubebuilder:validation:Required
 	Spec   CnsVolumePolicySyncSpec   `json:"spec"`
 	Status CnsVolumePolicySyncStatus `json:"status,omitempty"`
+}
+
+// IsAborting reports whether a sweep must finish retiring items before it can fail.
+func (s *CnsVolumePolicySync) IsAborting() bool {
+	ready := meta.FindStatusCondition(s.Status.Conditions, ConditionReady)
+	return !s.Status.Phase.IsTerminal() && ready != nil && ready.Status == metav1.ConditionFalse &&
+		ready.Reason == ReasonItemsMissing
+}
+
+// AllowsModification reports whether a live sweep is accepting work. Callers
+// must separately verify that its UID matches the request.
+func (s *CnsVolumePolicySync) AllowsModification() bool {
+	return s.DeletionTimestamp.IsZero() && !s.Spec.DryRun && s.Status.Phase == SyncPhaseModifying &&
+		meta.IsStatusConditionTrue(s.Status.Conditions, ConditionScanComplete) && !s.IsAborting()
 }
 
 // CnsVolumePolicySyncList contains a list of CnsVolumePolicySync.

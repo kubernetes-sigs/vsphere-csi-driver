@@ -375,9 +375,19 @@ func (im *InformerManager) GetPVLister() corelisters.PersistentVolumeLister {
 	return im.informerFactory.Core().V1().PersistentVolumes().Lister()
 }
 
+// GetPVInformer returns the shared PV informer for callers that need a custom index.
+func (im *InformerManager) GetPVInformer() cache.SharedIndexInformer {
+	return im.informerFactory.Core().V1().PersistentVolumes().Informer()
+}
+
 // GetPVCLister returns PVC Lister for the calling informer manager.
 func (im *InformerManager) GetPVCLister() corelisters.PersistentVolumeClaimLister {
 	return im.informerFactory.Core().V1().PersistentVolumeClaims().Lister()
+}
+
+// GetPVCInformer returns the shared PVC informer for callers that manage their listener's lifetime.
+func (im *InformerManager) GetPVCInformer() cache.SharedIndexInformer {
+	return im.informerFactory.Core().V1().PersistentVolumeClaims().Informer()
 }
 
 // GetConfigMapLister returns ConfigMap Lister for the calling informer manager.

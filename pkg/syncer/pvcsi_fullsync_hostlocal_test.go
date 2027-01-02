@@ -132,7 +132,7 @@ func TestAddNodeAffinityRulesOnPV_HostLocal_TranslatesHostKey(t *testing.T) {
 	guestClient := k8sfake.NewClientset(guestPV)
 
 	metadataSyncer := &metadataSyncInformer{
-		supervisorClient: supervisorClient,
+		guestSupervisor: &guestSupervisor{core: supervisorClient},
 	}
 	metadataSyncer.configInfo = cnsconfig.NewConfigurationInfo(&cnsconfig.Config{
 		GC: cnsconfig.GCConfig{

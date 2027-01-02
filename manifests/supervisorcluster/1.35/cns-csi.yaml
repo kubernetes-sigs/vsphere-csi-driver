@@ -875,6 +875,18 @@ webhooks:
         operations: ["CREATE", "DELETE"]
         resources:   ["cnsfileaccessconfigs"]
         scope:       "Namespaced"
+      - apiGroups:   ["cns.vmware.com"]
+        apiVersions: ["v1alpha1"]
+        operations:  ["UPDATE"]
+        resources:   ["cnsvolumepolicysyncitems"]
+        scope:       "Namespaced"
+    # Let the Supervisor retire items during an outage. Keep all other resources and callers covered.
+    matchConditions:
+      - name: controller-item-updates
+        expression: >-
+          !(request.resource.group == 'cns.vmware.com' &&
+            request.resource.resource == 'cnsvolumepolicysyncitems' &&
+            request.userInfo.username == 'system:serviceaccount:vmware-system-csi:vsphere-csi-controller')
     sideEffects: None
     admissionReviewVersions: ["v1"]
     failurePolicy: Fail
@@ -959,6 +971,9 @@ rules:
   - apiGroups: ["encryption.vmware.com"]
     resources: ["encryptionclasses"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["cns.vmware.com"]
+    resources: ["cnsvolumepolicysyncs"]
+    verbs: ["get"]
   - apiGroups: ["cns.vmware.com"]
     resources: ["cnsfileaccessconfigs"]
     verbs: ["get", "list", "update"]

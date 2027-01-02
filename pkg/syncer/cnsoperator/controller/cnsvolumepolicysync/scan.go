@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/flowcontrol"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -82,6 +83,16 @@ func normalizeVolumeIDs(ids []string) []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+// Recovered items bypass candidate selection. Apply the same normalized
+// volume filter to them and to items used for tracking and scheduling.
+func volumeFilter(syncCR *policysyncv1alpha1.CnsVolumePolicySync) func(string) bool {
+	if syncCR.Spec.AllVolumes {
+		return func(string) bool { return true }
+	}
+	requested := sets.New(normalizeVolumeIDs(syncCR.Spec.VolumeIDs)...)
+	return func(id string) bool { return requested.Has(common.CanonicalVolumeID(id)) }
 }
 
 // collectScanCandidates selects the bound vSphere CSI PVCs in scope for sync and, when scoped to
@@ -261,7 +272,7 @@ func queryCNSVolumes(
 
 // runScan executes the Scanning phase for syncCR: collects candidates, queries CNS, classifies
 // each PVC, creates CnsVolumePolicySyncItems idempotently, and marks ScanComplete=True.
-func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync) error {
+func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.CnsVolumePolicySync, resumed bool) error {
 	log := logger.GetLogger(ctx).With("sync", syncCR.Name, "syncUID", string(syncCR.UID))
 
 	candidates, unmatched, err := collectScanCandidates(syncCR, r.pvLister, r.pvcLister)
@@ -289,26 +300,30 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 
 	// List any items already created by an earlier interrupted scan pass of this same sweep so we
 	// neither recreate them nor count a PVC that already has an item as inSync.
-	existingItems, err := listItemsForSync(ctx, r.apiReader, syncCR, itemListPageSize)
+	existingItems, err := r.listItemsBySyncUID(ctx, syncCR)
 	if err != nil {
 		return fmt.Errorf("failed to list existing items for sweep %q: %w", syncCR.Name, err)
 	}
-	existingByPVCUID := make(map[string]struct{}, len(existingItems))
-	for i := range existingItems {
-		existingByPVCUID[existingItems[i].Spec.PVCUID] = struct{}{}
-	}
-	candidatePVCUIDs := make(map[string]struct{}, len(candidates))
-	for _, c := range candidates {
-		candidatePVCUIDs[string(c.pvc.UID)] = struct{}{}
-	}
-	// Count any items already created on an earlier interrupted scan pass whose PVC was deleted
-	// before this pass so scanned = inSync + totalItems continues to hold.
-	var deletedPreExisting int32
-	for uid := range existingByPVCUID {
-		if _, present := candidatePVCUIDs[uid]; !present {
-			deletedPreExisting++
+	// Retain the identities already accounted for even if the corresponding
+	// PVC or item disappears before the end of this pass.
+	inScope := volumeFilter(syncCR)
+	existingByPVCUID := sets.New[string]()
+	inSync := sets.New[string]()
+	mergeScanItems := func(items []policysyncv1alpha1.CnsVolumePolicySyncItem) {
+		for i := range items {
+			item := &items[i]
+			uid := item.Spec.PVCUID
+			if uid == "" || !itemBelongsToSweep(item, syncCR) || !inScope(item.Spec.VolumeID) ||
+				item.Name != policysyncv1alpha1.ItemName(string(syncCR.UID), uid) ||
+				(item.Status.State != policysyncv1alpha1.VolumeSyncStatePlanned &&
+					item.Status.State != policysyncv1alpha1.VolumeSyncStateSkipped) {
+				continue
+			}
+			existingByPVCUID.Insert(uid)
+			inSync.Delete(uid)
 		}
 	}
+	mergeScanItems(existingItems)
 
 	namespaces := make([]string, 0, len(candidates))
 	for _, c := range candidates {
@@ -329,10 +344,9 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 		limiter = flowcontrol.NewTokenBucketRateLimiter(itemCreateQPS, itemCreateBurst)
 	}
 
-	var inSyncCount int32
 	guestVolumesByNamespace := make(map[string]map[string]struct{})
 	for _, c := range candidates {
-		if _, exists := existingByPVCUID[string(c.pvc.UID)]; exists {
+		if existingByPVCUID.Has(string(c.pvc.UID)) {
 			continue
 		}
 
@@ -363,7 +377,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 			allowVKSPath:     r.allowVKSPath,
 		})
 		if res.inSync {
-			inSyncCount++
+			inSync.Insert(string(c.pvc.UID))
 			continue
 		}
 
@@ -376,20 +390,31 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 			return buildErr
 		}
 		if createErr := r.client.Create(ctx, item); createErr != nil {
-			if apierrors.IsAlreadyExists(createErr) {
-				log.Debugf("Item %s/%s already exists; treating as created", item.Namespace, item.Name)
-				continue
+			if !apierrors.IsAlreadyExists(createErr) {
+				return fmt.Errorf("failed to create CnsVolumePolicySyncItem %s/%s: %w",
+					item.Namespace, item.Name, createErr)
 			}
-			return fmt.Errorf("failed to create CnsVolumePolicySyncItem %s/%s: %w",
-				item.Namespace, item.Name, createErr)
+			// A previous pass may also have created items for other PVCs.
+			resumed = true
 		}
-		existingByPVCUID[string(c.pvc.UID)] = struct{}{}
+		existingByPVCUID.Insert(string(c.pvc.UID))
+	}
+
+	// A create from an interrupted pass may commit after the first list.
+	// Merge only scan-created plans and skips. Never shrink the expected
+	// set to hide a lost item, or count an in-sync PVC a second time.
+	if resumed {
+		current, err := r.listItemsBySyncUID(ctx, syncCR)
+		if err != nil {
+			return fmt.Errorf("failed to verify resumed scan %q: %w", syncCR.Name, err)
+		}
+		mergeScanItems(current)
 	}
 
 	// Update parent status with scan totals and ScanComplete=True.
 	updated := syncCR.DeepCopy()
-	updated.Status.Summary.Scanned = int32(len(candidates)) + deletedPreExisting
-	updated.Status.Summary.InSync = inSyncCount
+	updated.Status.Summary.Scanned = int32(len(existingByPVCUID) + len(inSync))
+	updated.Status.Summary.InSync = int32(len(inSync))
 	updated.Status.Summary.Unmatched = int32(len(unmatched))
 	updated.Status.UnmatchedVolumeIDs = unmatched
 
@@ -400,7 +425,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 		ObservedGeneration: updated.Generation,
 		LastTransitionTime: now,
 		Reason:             policysyncv1alpha1.ReasonScanned,
-		Message:            fmt.Sprintf("scanned %d PVCs (%d in sync)", len(candidates), inSyncCount),
+		Message:            fmt.Sprintf("scanned %d PVCs (%d in sync)", updated.Status.Summary.Scanned, len(inSync)),
 	})
 
 	if !updated.Spec.DryRun {
@@ -420,7 +445,7 @@ func (r *Reconciler) runScan(ctx context.Context, syncCR *policysyncv1alpha1.Cns
 	}
 	*syncCR = *updated
 	log.Infof("Scan completed: scanned=%d inSync=%d unmatched=%d",
-		len(candidates), inSyncCount, len(unmatched))
+		updated.Status.Summary.Scanned, len(inSync), len(unmatched))
 	return nil
 }
 
