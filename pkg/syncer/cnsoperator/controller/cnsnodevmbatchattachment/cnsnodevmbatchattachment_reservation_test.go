@@ -284,7 +284,7 @@ func TestProcessBatchAttachNoResultMarksEveryVolumeFailedWithItsOwnMessage(t *te
 			useReservationTestPVCs(t)
 			stubReservePvcForAttach(t, nil)
 
-			err := r.processBatchAttach(ctx, k8sFake.NewClientset(), testVM(), &instance,
+			err := r.processBatchAttach(ctx, k8sFake.NewClientset(), testVM(), testVMCR(), &instance,
 				map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 			require.Error(t, err)
 
@@ -362,7 +362,7 @@ func TestProcessBatchAttachReservesBeforeAttach(t *testing.T) {
 		pvcOfVolume: map[string]string{"vol-1": "pvc-1", "vol-2": "pvc-2"}}
 	r.volumeManager = volumeManager
 
-	err := r.processBatchAttach(ctx, clientset, testVM(), &instance,
+	err := r.processBatchAttach(ctx, clientset, testVM(), testVMCR(), &instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 	require.ErrorIs(t, err, errPvcBeingDeleted)
 
@@ -397,7 +397,7 @@ func TestProcessBatchAttachSkipsRecreatedPVC(t *testing.T) {
 	clientset := k8sFake.NewClientset(bindPVCs(t, map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2-new"},
 		live1, live2)...)
 
-	err := r.processBatchAttach(ctx, clientset, testVM(), &instance,
+	err := r.processBatchAttach(ctx, clientset, testVM(), testVMCR(), &instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 	require.ErrorIs(t, err, errPvcChanged)
 
@@ -421,7 +421,7 @@ func TestProcessBatchAttachNoAttachWhenNothingReserved(t *testing.T) {
 	reserveErr := errors.New("patch failed")
 	stubReservePvcForAttach(t, map[string]error{"pvc-1": reserveErr, "pvc-2": reserveErr})
 
-	err := r.processBatchAttach(ctx, k8sFake.NewClientset(), testVM(), &instance,
+	err := r.processBatchAttach(ctx, k8sFake.NewClientset(), testVM(), testVMCR(), &instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 	require.ErrorIs(t, err, reserveErr)
 	assert.Empty(t, volumeManager.attachedIDs)
@@ -441,7 +441,7 @@ func TestProcessBatchAttachMarksVolumesWithoutResultFailed(t *testing.T) {
 		batchTestPVC("pvc-1", false), batchTestPVC("pvc-2", false))...)
 	removed := stubRemovePvcFinalizer(t)
 
-	err := r.processBatchAttach(ctx, clientset, testVM(), &instance,
+	err := r.processBatchAttach(ctx, clientset, testVM(), testVMCR(), &instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 	require.Error(t, err)
 
@@ -776,7 +776,7 @@ func TestReconcileWithDeletionTimestampSweepsAfterDetach(t *testing.T) {
 		released := stubRemovePvcFinalizer(t)
 
 		err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(), clientset, &instance,
-			map[string]volumeToDetach{"vol-orphan": {}}, disksOnVM(), testVM())
+			map[string]volumeToDetach{"vol-orphan": {}}, disksOnVM(), testVM(), testVMCR())
 		require.NoError(t, err)
 		assert.Equal(t, []string{"orphan"}, released.names(), "only the PVC of the detached disk is released")
 		assert.NotContains(t, instance.Finalizers, cnsoperatortypes.CNSFinalizer)
@@ -795,7 +795,7 @@ func TestReconcileWithDeletionTimestampSweepsAfterDetach(t *testing.T) {
 		}
 
 		err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(), clientset, &instance,
-			map[string]volumeToDetach{"vol-orphan": {}}, disksOnVM(), testVM())
+			map[string]volumeToDetach{"vol-orphan": {}}, disksOnVM(), testVM(), testVMCR())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "patch failed")
 		assert.Contains(t, instance.Finalizers, cnsoperatortypes.CNSFinalizer)
@@ -809,7 +809,7 @@ func TestReconcileWithDeletionTimestampSweepsAfterDetach(t *testing.T) {
 		released := stubRemovePvcFinalizer(t)
 
 		err := r.reconcileInstanceWithDeletionTimestamp(context.TODO(), clientset, &instance,
-			nil, map[string]bool{}, testVM())
+			nil, map[string]bool{}, testVM(), testVMCR())
 		require.NoError(t, err)
 		assert.Empty(t, released.names())
 	})

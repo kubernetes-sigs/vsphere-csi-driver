@@ -214,6 +214,18 @@ func setTestVMLabels(t *testing.T, r *Reconciler, labels map[string]string) {
 	require.NoError(t, r.vmOperatorClient.Update(context.TODO(), vm))
 }
 
+// vmCRfromClient reads the VM CR of the test instance the way Reconcile does, so a phase called
+// directly in a test is given the same object. Use it instead of testVMCR when the test set labels
+// on the VM with setTestVMLabels, as those labels are what mark a VKS node.
+func vmCRfromClient(t *testing.T, r *Reconciler) *vmoperatortypes.VirtualMachine {
+	t.Helper()
+	vm, err := getVmInSameNamespace(context.TODO(), r.vmOperatorClient, testCnsNodeVMBatchAttachmentName,
+		"test-uuid", testNamespace)
+	require.NoError(t, err)
+	require.NotNil(t, vm)
+	return vm
+}
+
 // pvcWithAnnotations returns a test PVC with the given annotations and finalizers.
 func pvcWithAnnotations(name string, annotations map[string]string, finalizers ...string) *v1.PersistentVolumeClaim {
 	pvc := batchTestPVC(name, false, finalizers...)
@@ -497,7 +509,7 @@ func TestProcessBatchAttachWaitsForSnapshotOnDependentAttach(t *testing.T) {
 		[]runtime.Object{liveVSC(liveVSCName)},
 		pvcWithAnnotations("pvc-1", map[string]string{liveMarkerKey: ""}), batchTestPVC("pvc-2", false))
 
-	err := r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	err := r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
 
 	var waitErr *waitingForSnapshotError
@@ -519,7 +531,7 @@ func TestProcessBatchAttachRemovesStaleMarkerWithTheValue(t *testing.T) {
 		pvcWithAnnotations("pvc-1", map[string]string{staleMarkerKey: ""}))
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: "dependent_persistent", finalizer: true}},
 		volumeManager.atAttach)
@@ -534,7 +546,7 @@ func TestProcessBatchAttachVKSNodeDoesNotWaitForSnapshot(t *testing.T) {
 		pvcWithAnnotations("pvc-1", map[string]string{liveMarkerKey: ""}))
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), vmCRfromClient(t, r), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{
 		"vol-1": {usedBy: "dependent_persistent,vks-node", finalizer: true}}, volumeManager.atAttach)
@@ -549,7 +561,7 @@ func TestProcessBatchAttachIndependentDiskDoesNotWaitForSnapshot(t *testing.T) {
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 	instance.Spec.Volumes[0].PersistentVolumeClaim.DiskMode = v1alpha1.IndependentPersistent
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: "independent_persistent", finalizer: true}},
 		volumeManager.atAttach)
@@ -562,7 +574,7 @@ func TestProcessBatchAttachOverwritesDifferentValue(t *testing.T) {
 			cnsoperatortypes.CNSPvcFinalizer))
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: "dependent_persistent", finalizer: true}},
 		volumeManager.atAttach, "the value written before the attach is the mode of this attach")
@@ -576,7 +588,7 @@ func TestProcessBatchAttachProtectionDisabledIgnoresMarkers(t *testing.T) {
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 	require.False(t, isAttachedDiskSnapshotProtectionEnabled)
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: "", finalizer: true}}, volumeManager.atAttach)
 }
@@ -587,7 +599,8 @@ func TestProcessBatchAttachProtectionEnabledWithoutSnapshotClient(t *testing.T) 
 	instance.Spec.Volumes = instance.Spec.Volumes[:1]
 	r.snapshotClient = nil
 
-	err := r.processBatchAttach(context.TODO(), clientset, testVM(), instance, map[string]string{"pvc-1": "vol-1"})
+	err := r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
+		map[string]string{"pvc-1": "vol-1"})
 	require.Error(t, err)
 	assert.Empty(t, volumeManager.attachedIDs, "a running snapshot cannot be ruled out, so nothing is attached")
 	assertVolumeCondition(t, instance, "disk-1", "pvc-1", v1alpha1.ConditionAttached, metav1.ConditionFalse,
@@ -767,7 +780,8 @@ func TestProcessBatchAttachKeepsBlockingValueWhileEarlierAttachIsUnknown(t *test
 	volumeManager.batchErr = errors.New("task monitoring lost")
 	lowered := recordLowering(t, nil)
 
-	err := r.processBatchAttach(context.TODO(), clientset, testVM(), instance, map[string]string{"pvc-1": "vol-1"})
+	err := r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
+		map[string]string{"pvc-1": "vol-1"})
 	require.Error(t, err)
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: dependentValue, finalizer: true}},
 		volumeManager.atAttach, "the blocking value is kept while the attach is sent")
@@ -781,7 +795,8 @@ func TestProcessBatchAttachKeepsBlockingValueWhenAttachFails(t *testing.T) {
 	volumeManager.failVolumes = map[string]bool{"vol-1": true}
 	lowered := recordLowering(t, nil)
 
-	_ = r.processBatchAttach(context.TODO(), clientset, testVM(), instance, map[string]string{"pvc-1": "vol-1"})
+	_ = r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
+		map[string]string{"pvc-1": "vol-1"})
 	assertVolumeCondition(t, instance, "disk-1", "pvc-1", v1alpha1.ConditionAttached, metav1.ConditionFalse,
 		v1alpha1.ReasonAttachFailed, "CNS failed to attach")
 	assert.Empty(t, lowered)
@@ -791,7 +806,7 @@ func TestProcessBatchAttachKeepsBlockingValueWhenAttachFails(t *testing.T) {
 func TestProcessBatchAttachLowersValueOnceAttached(t *testing.T) {
 	instance, r, volumeManager, clientset := newModeChangeTestSetup(t)
 
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
+	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
 		map[string]string{"pvc-1": "vol-1"}))
 	assert.Equal(t, map[string]reservationAtAttach{"vol-1": {usedBy: dependentValue, finalizer: true}},
 		volumeManager.atAttach, "the value is lowered only after the attach")
@@ -803,7 +818,8 @@ func TestProcessBatchAttachLoweringFailureKeepsVolumeAttached(t *testing.T) {
 	instance, r, _, clientset := newModeChangeTestSetup(t)
 	recordLowering(t, errors.New("etcd unavailable"))
 
-	err := r.processBatchAttach(context.TODO(), clientset, testVM(), instance, map[string]string{"pvc-1": "vol-1"})
+	err := r.processBatchAttach(context.TODO(), clientset, testVM(), testVMCR(), instance,
+		map[string]string{"pvc-1": "vol-1"})
 	require.ErrorContains(t, err, "etcd unavailable", "the reconcile fails so the lowering is retried")
 	assertVolumeCondition(t, instance, "disk-1", "pvc-1", v1alpha1.ConditionAttached, metav1.ConditionTrue, "", "")
 	assert.Equal(t, dependentValue, getTestPVC(t, clientset, "pvc-1").Annotations[testUsedByKey])
@@ -873,7 +889,8 @@ func TestLowerAttachIntentsOfAttachedDisks(t *testing.T) {
 			setVolumeIDs(t, map[string]string{"pvc-1": "vol-1"})
 			lowered := recordLowering(t, nil)
 
-			require.NoError(t, r.lowerAttachIntentsOfAttachedDisks(context.TODO(), clientset, instance, tc.attached))
+			require.NoError(t, r.lowerAttachIntentsOfAttachedDisks(context.TODO(), clientset, instance, tc.attached,
+				vmCRfromClient(t, r)))
 			assert.Equal(t, tc.wantLowered, lowered)
 			if len(tc.wantLowered) == 0 {
 				assert.Empty(t, clientset.Actions(), "a PVC that needs no change costs no API call")
@@ -893,7 +910,7 @@ func TestReconcileRetriesLoweringOfAttachedDisk(t *testing.T) {
 
 	err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), clientset, instance,
 		map[string]volumeToDetach{}, map[string]string{}, map[string]FCDBackingDetails{"vol-1": independentBacking(1)},
-		testVM())
+		testVM(), testVMCR())
 	require.NoError(t, err)
 	assert.Empty(t, volumeManager.attachedIDs)
 	assert.Equal(t, independentValue, getTestPVC(t, clientset, "pvc-1").Annotations[testUsedByKey])
@@ -909,7 +926,7 @@ func TestReconcileDoesNotLowerWithProtectionDisabled(t *testing.T) {
 
 	require.NoError(t, r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(), clientset, instance,
 		map[string]volumeToDetach{}, map[string]string{}, map[string]FCDBackingDetails{"vol-1": independentBacking(1)},
-		testVM()))
+		testVM(), testVMCR()))
 	assert.Empty(t, clientset.Actions())
 }
 
