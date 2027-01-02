@@ -53,6 +53,10 @@ func (s *volumeInfoCaseService) VolumeInfoCrExistsForVolume(context.Context, str
 	return true, nil
 }
 
+func (s *volumeInfoCaseService) LiveVolumeInfoExists(context.Context, string) (bool, error) {
+	return true, nil
+}
+
 func (s *volumeInfoCaseService) DeleteVolumeInfo(_ context.Context, volumeID string) error {
 	s.deleted = append(s.deleted, volumeID)
 	return nil

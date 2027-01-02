@@ -1317,36 +1317,6 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			falseCondition(cnsregistervolumev1alpha1.ConditionReady, cnsregistervolumev1alpha1.ReasonFinalizing,
 				"Applying CnsVolumeInfo and storage quota accounting"))
 		if syncer.IsPodVMOnStretchSupervisorFSSEnabled {
-			if isRestore {
-				// The restored CnsVolumeInfo is created already carrying the snapshot size of the deleted
-				// volume, so the snapshot usage of the namespace does not drop during the restore.
-				err = r.reconcileRestoreMetadata(ctx, instance, pvName, cnsvolumeinfo.RestoredVolumeInfo{
-					VolumeID:         volumeID,
-					Namespace:        instance.Namespace,
-					StoragePolicyID:  volume.StoragePolicyId,
-					StorageClassName: storageClassName,
-					VCenter:          vc.Config.Host.String(),
-					Capacity:         &pvCapacity,
-					RestoredBy:       string(instance.UID),
-				})
-				if err != nil {
-					msg := fmt.Sprintf("failed to create the CnsVolumeInfo of restored volume %s: %v", volumeID, err)
-					log.Error(msg)
-					setInstanceError(ctx, r, instance, msg)
-					return reconcile.Result{RequeueAfter: timeout}, nil
-				}
-			} else {
-				// Create CNSVolumeInfo CR for static pv (pvCapacity set earlier from PVC or backend)
-				err = r.volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeID, instance.Namespace,
-					volume.StoragePolicyId, storageClassName, "", vc.Config.Host.String(), &pvCapacity, false)
-				if err != nil {
-					log.Errorf("failed to store volumeID %q namespace %s StoragePolicyID %q StorageClassName %q "+
-						"and vCenter %q in CNSVolumeInfo CR. Error: %+v", volumeID, instance.Namespace,
-						volume.StoragePolicyId, storageClassName, vc.Config.Host, err)
-					return reconcile.Result{RequeueAfter: timeout}, nil
-				}
-			}
-
 			restConfig, err := clientConfig.GetConfig()
 			if err != nil {
 				log.Errorf("failed to get Kubernetes config. Err: %+v", err)
@@ -1379,8 +1349,24 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 			// updates, and a failure between them leaves Reserved inflated, which full sync does not
 			// correct. Reserved is left untouched, so reservations of other in-flight operations on
 			// this StoragePolicyUsage are not affected.
+			//
+			// The full sync creates the CnsVolumeInfo of any Bound PV that lacks one and then sets
+			// Used to the total of the Bound PVs that have one, so an existing CnsVolumeInfo means
+			// the full sync already counts this volume and adding here would count it twice
+			// (UBMCNS-2973). The CnsVolumeInfo is read from the API server inside the mutate
+			// function, after the StoragePolicyUsage whose resourceVersion the update carries, and
+			// so runs again on every conflict. If the full sync counts the volume after the
+			// CnsVolumeInfo was found missing, either its write makes this update conflict and the
+			// retry sees the CnsVolumeInfo, or this update makes the full sync's write conflict and
+			// the full sync skips this StoragePolicyUsage for that cycle.
+			var countedByFullSync bool
+			var lookupErr error
 			err = syncer.UpdateStoragePolicyUsage(ctx, cnsOperatorClient, storagePolicyUsageCR,
 				func(patchedStoragePolicyUsageCR *storagepolicyusagev1alpha3.StoragePolicyUsage) bool {
+					countedByFullSync, lookupErr = r.volumeInfoService.LiveVolumeInfoExists(ctx, volumeID)
+					if lookupErr != nil || countedByFullSync {
+						return false
+					}
 					quotaUsage := patchedStoragePolicyUsageCR.Status.ResourceTypeLevelQuotaUsage
 					if quotaUsage == nil {
 						quotaUsage = &storagepolicyusagev1alpha3.QuotaUsageDetails{}
@@ -1394,6 +1380,11 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 					}
 					return true
 				})
+			if lookupErr != nil {
+				log.Errorf("failed to check whether the full sync already counts volume %q: %v",
+					volumeID, lookupErr)
+				return reconcile.Result{RequeueAfter: timeout}, nil
+			}
 			if err != nil {
 				// Requeue so the volume's usage is not left unaccounted. If the update committed but
 				// its response was lost, Used may be counted twice until full sync recomputes it.
@@ -1401,9 +1392,45 @@ func (r *ReconcileCnsRegisterVolume) Reconcile(ctx context.Context,
 					storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace, err)
 				return reconcile.Result{RequeueAfter: timeout}, nil
 			}
-			log.Infof("Successfully increased the used field by %s "+
-				"for storagepolicyusage CR: %q in namespace: %q",
-				pvCapacity.String(), storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace)
+			if countedByFullSync {
+				log.Infof("CnsVolumeInfo of volume %q already exists, so the full sync counts it; not "+
+					"increasing the used field of storagepolicyusage CR: %q in namespace: %q",
+					volumeID, storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace)
+			} else {
+				log.Infof("Successfully increased the used field by %s "+
+					"for storagepolicyusage CR: %q in namespace: %q",
+					pvCapacity.String(), storagePolicyUsageCR.Name, storagePolicyUsageCR.Namespace)
+			}
+
+			if isRestore {
+				// The restored CnsVolumeInfo is created already carrying the snapshot size of the deleted
+				// volume, so the snapshot usage of the namespace does not drop during the restore.
+				err = r.reconcileRestoreMetadata(ctx, instance, pvName, cnsvolumeinfo.RestoredVolumeInfo{
+					VolumeID:         volumeID,
+					Namespace:        instance.Namespace,
+					StoragePolicyID:  volume.StoragePolicyId,
+					StorageClassName: storageClassName,
+					VCenter:          vc.Config.Host.String(),
+					Capacity:         &pvCapacity,
+					RestoredBy:       string(instance.UID),
+				})
+				if err != nil {
+					msg := fmt.Sprintf("failed to create the CnsVolumeInfo of restored volume %s: %v", volumeID, err)
+					log.Error(msg)
+					setInstanceError(ctx, r, instance, msg)
+					return reconcile.Result{RequeueAfter: timeout}, nil
+				}
+			} else {
+				// Create CNSVolumeInfo CR for static pv (pvCapacity set earlier from PVC or backend)
+				err = r.volumeInfoService.CreateVolumeInfoWithPolicyInfo(ctx, volumeID, instance.Namespace,
+					volume.StoragePolicyId, storageClassName, "", vc.Config.Host.String(), &pvCapacity, false)
+				if err != nil {
+					log.Errorf("failed to store volumeID %q namespace %s StoragePolicyID %q StorageClassName %q "+
+						"and vCenter %q in CNSVolumeInfo CR. Error: %+v", volumeID, instance.Namespace,
+						volume.StoragePolicyId, storageClassName, vc.Config.Host, err)
+					return reconcile.Result{RequeueAfter: timeout}, nil
+				}
+			}
 		}
 	}
 
